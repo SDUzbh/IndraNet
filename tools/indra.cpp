@@ -2,6 +2,7 @@
 // using the tfi engine (include/tfi).
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 
 #include "tfi/analysis.h"
 #include "tfi/generate.h"
+#include "tfi/jlens.h"
 #include "tfi/json.h"
 #include "tfi/model.h"
 #include "tfi/safetensors.h"
@@ -34,6 +36,14 @@ Commands
   info       config, parameter count and hook point names
   run        next-token predictions                           --tokens
   lens       logit lens over the residual stream               --tokens [--pos] [--target] [--top]
+             --jlens FILE: a Jacobian lens from jlens-fit instead
+  jlens-fit  fit a Jacobian lens, by d_model backward passes   --out FILE --text-file F | --random N
+             per prompt (use a GPU; about 100 prompts do)      [--chunk] [--prompts N] [--layers 3,7,...]
+             --text-file: one prompt a line, or with --chunk   [--max-len 128] [--skip-first 16]
+             the text in pieces of --max-len tokens            [--checkpoint FILE] [--fp32-multiplies] [--save-fp32]
+             Progress goes to the checkpoint (FILE.checkpoint by default) every 5 minutes, and the same command
+             resumes from it. With fp16 weights on the GPU, multiplies take fp16 inputs unless --fp32-multiplies;
+             the lens is saved in fp16 unless --save-fp32
   dla        direct logit attribution per head / MLP           --tokens --target [--other] [--pos] [--top]
   heads      attention-head pattern scores on repeated text    [--seg 24] [--samples 8] [--seed 0]
   patch      activation patching, clean -> corrupted           --clean --corrupt --target [--other] [--pos]
@@ -99,6 +109,11 @@ Precision
                                holds fp16 weights: --fp16 loads them as they are, --fp32 widens them.
 )";
 
+// What limited precision did to the command, and its advice: main() adds the GPU's fp16 counts and prints them at the
+// end.
+NumericReport numeric_report;
+NumericAdvice numeric_advice{"--fp32", "--fp32"};
+
 struct Args {
     std::string command, model;
     std::map<std::string, std::string> opts;
@@ -144,7 +159,10 @@ const std::map<std::string, std::set<std::string>>& command_options() {
         return std::map<std::string, std::set<std::string>>{
             {"info", {}},
             {"run", with_input({"top"})},
-            {"lens", with_input({"pos", "target", "top"})},
+            {"lens", with_input({"pos", "target", "top", "jlens"})},
+            {"jlens-fit",
+             {"text-file", "chunk", "random", "seed", "prompts", "max-len", "skip-first", "layers", "out", "checkpoint",
+              "fp32-multiplies", "save-fp32", "no-special-tokens"}},
             {"dla", with_input({"pos", "target", "other", "top"})},
             {"heads", {"seg", "samples", "seed"}},
             {"patch",
@@ -394,8 +412,13 @@ int cmd_lens(const Args& a, const Model& m) {
     const Tokens t = input_tokens(a, m);
     const int64_t pos = resolve_pos(a, t);
     const int64_t target = token_opt(a, m, "target", pos + 1 < (int64_t)t.size() ? t[pos + 1] : -1);
-    const auto lens = logit_lens(m, t, pos, target, a.get_int("top", 5));
-    std::printf("logit lens at position %lld (token %s)", (long long)pos, tok(m, t[pos]).c_str());
+    std::optional<JacobianLens> jl;
+    if (a.has("jlens")) jl = JacobianLens::load(a.get("jlens"));
+    const auto lens = jl ? jacobian_lens(m, *jl, t, pos, target, a.get_int("top", 5))
+                         : logit_lens(m, t, pos, target, a.get_int("top", 5));
+    if (jl) std::printf("Jacobian lens (fitted on %lld prompts)", (long long)jl->n_prompts);
+    else std::printf("logit lens");
+    std::printf(" at position %lld (token %s)", (long long)pos, tok(m, t[pos]).c_str());
     if (target >= 0) std::printf(", tracking token %s", tok(m, target).c_str());
     std::printf("\n\n%-9s %-10s %-8s  top predictions (prob)\n", "stage", target >= 0 ? "p(target)" : "",
                 target >= 0 ? "rank" : "");
@@ -406,6 +429,97 @@ int cmd_lens(const Args& a, const Model& m) {
         for (size_t i = 0; i < e.top_tokens.size(); ++i)
             std::printf(" %s (%.3f)", tok(m, e.top_tokens[i]).c_str(), e.top_probs[i]);
         std::printf("\n");
+    }
+    return 0;
+}
+
+std::string duration(double s) {
+    const long long n = std::llround(s);
+    if (n < 60) return std::format("{} s", n);
+    if (n < 3600) return std::format("{} min {} s", n / 60, n % 60);
+    return std::format("{} h {} min", n / 3600, n % 3600 / 60);
+}
+
+// jlens-fit's prompts: the lines of --text-file, or with --chunk its text in pieces; or --random ones.
+std::vector<Tokens> jlens_prompts(const Args& a, const Model& m, int64_t max_len) {
+    if (a.has("text-file") == a.has("random")) throw std::invalid_argument("give --text-file F or --random N");
+    const int64_t most = a.get_int("prompts", -1);
+    const bool special = !a.has("no-special-tokens");
+    std::vector<Tokens> prompts;
+    auto full = [&] { return most >= 0 && std::ssize(prompts) >= most; };
+    if (a.has("random")) {
+        std::mt19937_64 rng(static_cast<uint64_t>(a.get_int("seed", 0)));
+        std::uniform_int_distribution<int64_t> dist(0, m.cfg().vocab_size - 1);
+        for (int64_t n = a.get_int("random", 0); n > 0 && !full(); --n) {
+            Tokens r(static_cast<size_t>(max_len));
+            for (auto& x : r) x = dist(rng);
+            prompts.push_back(std::move(r));
+        }
+        return prompts;
+    }
+    std::ifstream f(a.get("text-file"));
+    if (!f) throw std::runtime_error("cannot open " + a.get("text-file"));
+    auto ids = [&](const std::string& s) { return m.vocab().empty() ? parse_tokens(s) : m.tokenize(s, special); };
+    if (a.has("chunk")) {
+        std::stringstream text;
+        text << f.rdbuf();
+        const Tokens all = ids(text.str());
+        for (int64_t at = 0; at < std::ssize(all) && !full(); at += max_len)
+            prompts.emplace_back(all.begin() + at, all.begin() + std::min<int64_t>(std::ssize(all), at + max_len));
+        return prompts;
+    }
+    std::string line;
+    while (!full() && std::getline(f, line)) {
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+        if (!line.empty()) prompts.push_back(ids(line));
+    }
+    return prompts;
+}
+
+int cmd_jlens_fit(const Args& a, const Model& m) {
+    const std::string out = a.require("out");
+    JacobianLensOptions o;
+    o.max_len = a.get_int("max-len", o.max_len);
+    o.skip_first = a.get_int("skip-first", o.skip_first);
+    o.fp16 = !a.has("fp32-multiplies");
+    o.checkpoint = a.get("checkpoint", out + ".checkpoint");
+    if (a.has("layers")) o.layers = parse_tokens(a.get("layers"));
+    if (o.max_len < 1) throw std::invalid_argument("--max-len must be positive");
+    const std::vector<Tokens> prompts = jlens_prompts(a, m, o.max_len);
+    if (prompts.empty()) throw std::invalid_argument("no prompts");
+    if (std::ifstream(o.checkpoint).good()) std::printf("resuming from %s\n", o.checkpoint.c_str());
+    const auto start = std::chrono::steady_clock::now();
+    auto shown = start;
+    int64_t first = -1;
+    o.progress = [&](int64_t done, int64_t total) {
+        const auto now = std::chrono::steady_clock::now();
+        if (first < 0) first = done - 1;  // a resumed fit starts part way
+        if (done < total && done > first + 1 && std::chrono::duration<double>(now - shown).count() < 10) return;
+        shown = now;
+        const double each = std::chrono::duration<double>(now - start).count() / static_cast<double>(done - first);
+        std::printf("%lld of %lld prompts, %.2f s each, %s left\n", (long long)done, (long long)total, each,
+                    duration(each * static_cast<double>(total - done)).c_str());
+        std::fflush(stdout);
+    };
+    JacobianLensReport report;
+    o.report = &report;
+    const JacobianLens lens = fit_jacobian_lens(m, prompts, o);
+    const std::vector<int64_t> unfit = lens.save(out, a.has("save-fp32"));
+    std::remove(o.checkpoint.c_str());
+    std::printf("%s: %zu layers, fitted on %lld of %zu prompts", out.c_str(), lens.layers.size(),
+                (long long)lens.n_prompts, prompts.size());
+    if (report.too_short)
+        std::printf(" (%lld left out: fewer than %lld tokens)", (long long)report.too_short,
+                    (long long)o.skip_first + 2);
+    std::printf("\n");
+    std::fflush(stdout);
+    numeric_report.left_out = report.non_finite;
+    numeric_advice.faster = "--fp32-multiplies";
+    if (!unfit.empty()) {
+        std::string names;
+        for (const int64_t l : unfit) names += (names.empty() ? "" : ", ") + std::to_string(l);
+        std::fprintf(stderr, "note: saved in float32, as a value doesn't fit fp16: layer%s %s\n",
+                     unfit.size() > 1 ? "s" : "", names.c_str());
     }
     return 0;
 }
@@ -813,9 +927,11 @@ int cmd_generate(const Args& a, const Model& m) {
     o.trace.top_k = 3;
     o.trace.dla = additive;
     std::vector<TraceStep> steps;
-    int64_t clamped = 0;
-    o.kv_clamped = &clamped;
+    o.kv_clamped = &numeric_report.kv_clamped;
+    std::optional<HalfWatch> draft_watch;
+    if (draft) draft_watch.emplace(*draft);
     const Tokens out = generate(m, prompt, o, nullptr, tracing ? &steps : nullptr);
+    if (draft_watch) numeric_report.half += draft_watch->counts();
     std::printf("\n");
     if (tracing) {
         std::printf("\n%5s  %-14s %6s  %-12s %-40s %s\n", "pos", "token", "p", "top-1 from", "alternatives (p)",
@@ -853,11 +969,6 @@ int cmd_generate(const Args& a, const Model& m) {
         std::fprintf(stderr, "speculative: %lld steps for %zu tokens; %lld of %lld proposed tokens accepted\n",
                      static_cast<long long>(stats.steps), out.size(), static_cast<long long>(stats.accepted),
                      static_cast<long long>(stats.drafted));
-    if (clamped)
-        std::fprintf(stderr,
-                     "warning: %lld numbers in the KV cache were beyond fp16's range and were cut off at +-65504, so "
-                     "the output may differ from the model's; --fp32 keeps them\n",
-                     static_cast<long long>(clamped));
     return 0;
 }
 
@@ -899,10 +1010,17 @@ int main(int argc, char** argv) {
         }
         static const std::map<std::string, int (*)(const Args&, const Model&)> commands = {
             {"info", cmd_info},   {"run", cmd_run},           {"lens", cmd_lens},     {"dla", cmd_dla},
+            {"jlens-fit", cmd_jlens_fit},
             {"heads", cmd_heads}, {"patch", cmd_patch},       {"ablate", cmd_ablate}, {"circuits", cmd_circuits},
             {"attn", cmd_attn},   {"generate", cmd_generate},
         };
-        return commands.at(a.command)(a, m);  // check_options has refused other commands
+        const HalfWatch watch(m);
+        const int status = commands.at(a.command)(a, m);  // check_options has refused other commands
+        numeric_report.half += watch.counts();
+        std::fflush(stdout);
+        for (const NumericMessage& msg : numeric_messages(numeric_report, numeric_advice))
+            std::fprintf(stderr, "%s: %s\n", msg.warning ? "warning" : "note", msg.text.c_str());
+        return status;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "indra: %s\n\n%s", e.what(), kUsage);
         return 1;

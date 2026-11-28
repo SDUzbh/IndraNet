@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "tfi/config.h"
+#include "tfi/numerics.h"
 #include "tfi/tensor.h"
 #include "tfi/tokenizer.h"
 #include "tfi/weight.h"
@@ -20,6 +21,7 @@ namespace tfi {
 namespace detail {
 struct RowBatch;       // internal (src/model/ops.h)
 struct GradientOptions;  // internal (src/model/ops.h)
+struct PullBackOptions;  // internal (src/model/ops.h)
 struct KVRef;          // internal (src/model/ops.h): earlier keys or values for attention
 struct TokenizerSlot;  // a stored tokenizer.json and, once parsed, the Tokenizer (src/model/model.cpp)
 class Gpu;             // internal (src/gpu/gpu.h, macOS)
@@ -249,6 +251,8 @@ class Model {
     // kept with its copies of the weights; nullptr without a Metal device or on other systems.
     detail::Gpu* gpu() const;
     bool has_gpu() const;  // Internal: whether gpu() has created the context (its start-up is paid)
+    // The fp16 work done on this model's GPU so far, all threads' together (zeros without a GPU): see HalfWatch.
+    HalfCounts half_counts() const;
     // Like forward, but also stores activations (after `hooks` ran) for hooks the filter accepts.
     Tensor run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter = nullptr,
                           const Hooks* hooks = nullptr) const;
@@ -269,6 +273,16 @@ class Model {
     Tensor run_with_gradients(const Tokens& tokens, const std::function<Tensor(const Tensor& logits)>& dlogits,
                               ActivationCache& grads, NameFilter filter = nullptr, ActivationCache* acts = nullptr,
                               const Hooks* hooks = nullptr) const;
+
+    // Internal, for the Jacobian lens (tfi/jlens.h): one forward pass, then the backward passes of many directions at
+    // the last block's output. For each row u of U (N, d_model), F(u) = the sum over positions t in [first, last) of
+    // u . hook_resid_post of the last block at t. Adds to into[i] (N, d_model), row n: opt.scale times the mean over
+    // positions p in [first, last) of dF(u_n) / d(hook_resid_post of block layers[i]) at p. With U the identity
+    // that is the Jacobian of the last block's output, summed over later positions, averaged over earlier ones.
+    // On macOS the GPU does it where the work repays it; float32 but for opt.fp16.
+    void pull_back(const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
+                   const std::vector<int64_t>& layers, std::vector<Tensor>& into,
+                   const detail::PullBackOptions& opt) const;
 
     const Weight& weight(const std::string& name) const;  // throws, naming the missing tensor
     const Weight* weight_or_null(const std::string& name) const;
@@ -366,6 +380,19 @@ class Model {
     void use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64_t need, int64_t upload_to,
                        const Hooks* hooks) const;
     void check_cache(const KVCache& cache) const;  // the cache, if not empty, is this model's
+};
+
+// The fp16 work on a model's GPU from here on: make one before a computation and ask it after, e.g. for
+// NumericReport::half. Computations of the same model in other threads meanwhile are counted too. The model must
+// outlive it.
+class HalfWatch {
+  public:
+    explicit HalfWatch(const Model& model) : model_(model), start_(model.half_counts()) {}
+    HalfCounts counts() const { return model_.half_counts() - start_; }
+
+  private:
+    const Model& model_;
+    HalfCounts start_;
 };
 
 }  // namespace tfi

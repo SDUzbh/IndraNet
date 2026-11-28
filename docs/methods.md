@@ -160,6 +160,48 @@ fp16), so its activations can differ from a forward pass's by about 1e-3 relativ
 patching takes the clean and corrupted activations from forward passes alike, so positions the
 corruption can't reach still show no effect.
 
+## Jacobian lens
+
+The logit lens decodes a layer's residual stream as if it were the last layer's. The Jacobian lens
+(J-lens; Gurnee et al. 2026, *Verbalizable Representations Form a Global Workspace in Language
+Models*) first carries it there with the model's average Jacobian:
+
+```
+lens_l(h) = unembed(norm(J_l h)),   J_l = E[∂h_final / ∂h_l]
+```
+
+`h_l` is block l's output (`hook_resid_post`) and `h_final` the last block's. The fit follows the
+paper's [reference implementation](https://github.com/anthropics/jacobian-lens). For each output
+dimension, it takes the gradient of that dimension's sum over every valid target position, averages it over
+the valid source positions, then over prompts. Leaving out the first 16 positions (attention
+sinks) and the last one, and cutting prompts to 128 tokens, are its defaults too.
+
+```bash
+build/indra jlens-fit model.safetensors --fp16 --text-file prompts.txt --out lens.safetensors   # one prompt a line
+build/indra lens model.safetensors --jlens lens.safetensors --text "..." --pos -2
+python -m indranet_hf.jlens lens.pt lens.safetensors                                            # a published lens
+```
+
+- **Cost.** One prompt takes `d_model` backward passes, run in batches from one forward pass. It's slow
+  on the CPU and meant for the GPU. The reference's README finds about 100 prompts usable; the paper
+  uses 1,000. Progress is saved every 5 minutes, and the same command resumes a stopped fit.
+  `JacobianLens::merge` joins lenses fitted on different prompts.
+- **Precision.** With fp16 weights on the GPU, the backward passes' multiplies take fp16 inputs. On
+  random models of 0.13B and 0.9B parameters that moved the Jacobians by about 1e-4 relative, less
+  than saving them in fp16 does. `--fp32-multiplies` and `--save-fp32` avoid both.
+- **Overflow.** A backward pass with a gradient beyond fp16's range is repeated in float32, so the lens
+  is right but takes longer, and a matrix with a value beyond it is saved in float32. A prompt whose
+  Jacobian has a NaN or an infinity is left out. `jlens-fit` reports all three. In Python, `save`
+  returns the layers kept in float32 and left-out prompts give a `RuntimeWarning`; in C++ they are counted in
+  `JacobianLensReport`. Gradients too small for fp16 round towards 0 with no warning.
+- **Some tokens only.** `jacobian_token_vectors` gives chosen tokens' J-lens vectors (rows of
+  `W_U J_l`, for probing or steering) at one backward pass per token and prompt, without the whole
+  lens. `JacobianLens::token_vector` reads them from a fitted one.
+- **Limits.** J is one linear map per layer, averaged over contexts, and a Jacobian only describes small
+  changes. The tests check that it is the average Jacobian, against PyTorch's autograd. They don't
+  check that its readout is meaningful on your model: compare it with the logit lens. Published
+  results disagree on small models.
+
 ## Approximations and limits
 
 - **DLA** freezes the final norm's scale (standard practice). It is not defined for post-norm

@@ -112,6 +112,11 @@ bool gradient_runs_use_gpu(const Model& m, int64_t rows) {
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();
 }
 
+Gpu* pull_back_gpu(const Model& m, int64_t rows) {
+    if (rows < gpu_min_rows() || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
+    return gpu_for_work(m, static_cast<double>(rows) * block_weights(m));
+}
+
 int64_t min_gradient_batch_rows() { return std::max<int64_t>(1, gpu_min_rows() / 4); }
 
 #else  // no GPU: every pass on the CPU
@@ -127,6 +132,7 @@ bool batch_attention_on_gpu(const Model&, const RowBatch&, int64_t) { return fal
 bool gradient_attention_on_gpu(const Model&, Gpu&) { return false; }
 bool gradients_go_to_gpu(const Model&, int64_t) { return false; }
 bool gradient_runs_use_gpu(const Model&, int64_t) { return false; }
+Gpu* pull_back_gpu(const Model&, int64_t) { return nullptr; }
 int64_t min_gradient_batch_rows() { return 1; }
 
 #endif

@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -171,6 +172,62 @@ SafeTensors load_safetensors(const std::string& path, const TensorSink& take, co
         else out.tensors[name] = std::move(t);
     }
     return out;
+}
+
+namespace {
+std::string quoted(const std::string& s) {
+    std::string out = "\"";
+    for (const char ch : s) {
+        if (ch == '"' || ch == '\\') out += '\\', out += ch;
+        else if (static_cast<unsigned char>(ch) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned char>(ch));
+        else out += ch;
+    }
+    return out + "\"";
+}
+}  // namespace
+
+void save_safetensors(const std::string& path, const std::vector<TensorOut>& tensors,
+                      const std::map<std::string, std::string>& metadata) {
+    auto size_of = [&](const TensorOut& t) {
+        if (t.dtype != "F32" && t.dtype != "F16") throw std::runtime_error("save_safetensors: dtype " + t.dtype);
+        return static_cast<uint64_t>(shape_numel(t.shape)) * (t.dtype == "F32" ? 4 : 2);
+    };
+    std::string header = "{\"__metadata__\":{";
+    for (bool comma = false; const auto& [k, v] : metadata) {
+        header += (comma ? "," : "") + quoted(k) + ":" + quoted(v);
+        comma = true;
+    }
+    header += "}";
+    uint64_t offset = 0;
+    for (const TensorOut& t : tensors) {
+        std::string shape;
+        for (const int64_t d : t.shape) shape += (shape.empty() ? "" : ",") + std::to_string(d);
+        const uint64_t n = size_of(t);
+        header += std::format(",{}:{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}", quoted(t.name),
+                              t.dtype, shape, offset, offset + n);
+        offset += n;
+    }
+    header += "}";
+    header.append((8 - (8 + header.size()) % 8) % 8, ' ');  // spaces may pad the header; the data starts aligned
+    const size_t slash = path.rfind('/');
+    const std::string dir = slash == std::string::npos ? "" : path.substr(0, slash + 1);
+    const std::string tmp = std::format("{}.{}.{}.tmp", dir, path.substr(dir.size()), ::getpid());
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) throw std::runtime_error("cannot write " + tmp);
+    unsigned char len[8];
+    for (int i = 0; i < 8; ++i) len[i] = static_cast<unsigned char>(header.size() >> (8 * i));
+    bool ok = std::fwrite(len, 1, 8, f) == 8 && std::fwrite(header.data(), 1, header.size(), f) == header.size();
+    for (const TensorOut& t : tensors) {
+        const size_t n = static_cast<size_t>(size_of(t));
+        ok = ok && (n == 0 || std::fwrite(t.data, 1, n, f) == n);
+    }
+    ok = ok && std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+    ok = std::fclose(f) == 0 && ok;
+    ok = ok && std::rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) {
+        std::remove(tmp.c_str());
+        throw std::runtime_error("cannot write " + path);
+    }
 }
 
 }  // namespace tfi

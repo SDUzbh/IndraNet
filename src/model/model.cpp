@@ -1970,6 +1970,14 @@ bool Model::has_gpu() const {
     return gpu_.gpu != nullptr;
 }
 
+HalfCounts Model::half_counts() const {
+#ifdef TFI_USE_ACCELERATE
+    std::scoped_lock lock(g_gpu_mutex);
+    if (gpu_.gpu) return gpu_.gpu->half_counts();
+#endif
+    return {};
+}
+
 namespace {
 void check_rows(const Model& m, int64_t layer, const Tensor& x, const detail::RowBatch& batch) {
     if (layer < 0 || layer >= m.cfg().n_layers) throw std::out_of_range("forward_rows: layer out of range");

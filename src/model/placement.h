@@ -70,6 +70,9 @@ bool gpu_attention_tiled();
 // Whether Model::run_with_gradients of T tokens runs on the GPU (macOS, where a single pass of them would). Its
 // forward half then multiplies in float32 even with fp16 weights, unlike forward() there.
 bool gradients_go_to_gpu(const Model& m, int64_t T);
+// The GPU for Model::pull_back of `rows` rows in all (directions x tokens), or null: enough work, and the GPU's
+// attention takes every layer (except in GPU-only mode, where it says why it can't).
+Gpu* pull_back_gpu(const Model& m, int64_t rows);
 // Attribution patching's gradient runs, `rows` rows in all (steps x positions): whether the GPU takes part (enough
 // work to repay starting it; a forward and backward pass count as 3 passes), and the fewest rows of a batch that
 // goes to it: a quarter of gpu_min_rows (default 64), where one such sequence already runs faster there.

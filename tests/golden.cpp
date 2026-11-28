@@ -3,7 +3,8 @@
 //   tfi_golden model.safetensors reference.safetensors [tolerance] [fp16]
 //
 // Checks the logits and every cached activation, and, when the reference was written with a
-// metric, every hook point's gradient of it (PyTorch autograd vs. tfi's backward pass). A reference
+// metric, every hook point's gradient of it (PyTorch autograd vs. tfi's backward pass), and, when written with
+// `jacobian`, the Jacobian lens's matrices. A reference
 // with "partial" in its metadata checks only the tensors it holds. The tolerance is relative to each tensor's largest
 // magnitude. With fp16 the model is loaded with WeightFormat::fp16. Exit code 0 means everything matched.
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <string>
 
 #include "tfi/analysis.h"
+#include "tfi/jlens.h"
 #include "tfi/json.h"
 #include "tfi/model.h"
 #include "tfi/safetensors.h"
@@ -40,6 +42,14 @@ int main(int argc, char** argv) {
                              static_cast<int64_t>(m.array.at(1).as_number()),
                              static_cast<int64_t>(m.array.at(2).as_number()), grads);
             for (auto& [name, t] : grads) cache["grad." + name] = std::move(t);
+        }
+        // The Jacobian lens fitted on this one sequence, "jac.<layer>".
+        if (auto meta = ref.metadata.find("jacobian"); meta != ref.metadata.end()) {
+            JacobianLensOptions opt;
+            opt.skip_first = std::stoll(meta->second);
+            const JacobianLens lens = fit_jacobian_lens(model, {tok.data}, opt);
+            for (size_t i = 0; i < lens.layers.size(); ++i)
+                cache["jac." + std::to_string(lens.layers[i])] = lens.J[i].to_tensor();
         }
 
         int failures = 0, checked = 0;
@@ -70,7 +80,7 @@ int main(int argc, char** argv) {
         const bool partial = ref.metadata.contains("partial");
         for (const auto& [name, t] : cache) {
             if (partial) break;
-            const bool bare = name == "logits" || name.starts_with("grad.");
+            const bool bare = name == "logits" || name.starts_with("grad.") || name.starts_with("jac.");
             const std::string key = bare ? name : "cache." + name;
             if (!ref.tensors.contains(key)) {
                 std::printf("EXTRA    %s (produced by tfi, not in reference)\n", name.c_str());

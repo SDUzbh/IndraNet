@@ -105,7 +105,7 @@ def _golden(tools, tmp_path, model, tokens, metric, tol="1e-4"):
             b.attn.q_proj.weight.mul_(10)
             b.attn.k_proj.weight.mul_(10)
     export_model(model, tmp_path / "model.safetensors")
-    export_reference(model, tokens, tmp_path / "ref.safetensors", metric=metric)
+    export_reference(model, tokens, tmp_path / "ref.safetensors", metric=metric, jacobian=2)
     r = subprocess.run([str(tools / "tfi_golden"), str(tmp_path / "model.safetensors"), str(tmp_path / "ref.safetensors"), tol],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -333,3 +333,94 @@ def test_export_rejects_custom_components(tmp_path):
 
     with pytest.raises(ValueError, match="no C\\+\\+ implementation"):
         export_model(DecoderLM(tiny(norm="export_test_norm")), tmp_path / "m.safetensors")
+
+
+def test_cli_jlens(tools, tmp_path):
+    """indra jlens-fit and indra lens --jlens, and published .pt lenses through indranet_hf.jlens."""
+    from indranet.export import residual_jacobians
+    from indranet_hf.jlens import convert_lens, main
+    from indranet_hf.tensors import Shards
+
+    torch.manual_seed(0)
+    model = DecoderLM(tiny(n_layers=3))
+    path, lens = tmp_path / "model.safetensors", tmp_path / "lens.safetensors"
+    export_model(model, path)
+    ids = torch.randint(0, V, (3, 12))
+    (tmp_path / "prompts.txt").write_text("\n".join(",".join(map(str, r.tolist())) for r in ids) + "\n1,2\n")
+
+    def indra(*args, ok=True):
+        r = subprocess.run([str(tools / "indra"), *map(str, args)], capture_output=True, text=True)
+        assert (r.returncode == 0) == ok, r.stdout + r.stderr
+        return r.stdout + r.stderr
+
+    fit = ["jlens-fit", path, "--text-file", tmp_path / "prompts.txt", "--skip-first", 2, "--out", lens]
+    out = indra(*fit, "--save-fp32")
+    assert "fitted on 3 of 4 prompts" in out and "1 left out: fewer than 4 tokens" in out
+    assert not (tmp_path / "lens.safetensors.checkpoint").exists()
+
+    def load_file(f):
+        shards = Shards([f])
+        return {n: torch.from_numpy(shards.get(n).copy()) for n in shards.names()}
+
+    got = load_file(lens)
+    want = [torch.stack(J).mean(0) for J in zip(*[residual_jacobians(model, r, 2) for r in ids])]
+    for layer in range(2):
+        torch.testing.assert_close(got[f"J.{layer}"], want[layer], atol=1e-5, rtol=1e-4)
+    out = indra("lens", path, "--jlens", lens, "--tokens", "1,2,3,4,5")
+    assert "Jacobian lens (fitted on 3 prompts) at position 4" in out and "\nL0 " in out and "\nL2 " in out
+    assert "logit lens" in indra("lens", path, "--tokens", "1,2,3,4,5")
+    # --chunk: the text's 12 tokens as three prompts of 4; --layers; --random.
+    (tmp_path / "one.txt").write_text(",".join(map(str, ids[0].tolist())))
+    out = indra("jlens-fit", path, "--text-file", tmp_path / "one.txt", "--chunk", "--max-len", 4, "--skip-first", 2,
+                "--layers", 1, "--out", lens)
+    assert "1 layers, fitted on 3 of 3 prompts" in out
+    assert "fitted on 2 of 2" in indra("jlens-fit", path, "--random", 2, "--max-len", 8, "--skip-first", 2, "--out", lens)
+    # Errors.
+    assert "missing --out" in indra("jlens-fit", path, "--random", 2, ok=False)
+    assert "give --text-file F or --random N" in indra("jlens-fit", path, "--out", lens, ok=False)
+    assert "layers 0 to 1" in indra(*fit, "--layers", 2, ok=False)
+    assert "not a Jacobian lens file" in indra("lens", path, "--jlens", path, "--tokens", "1,2", ok=False)
+    export_model(DecoderLM(tiny(d_model=64)), tmp_path / "other.safetensors")
+    assert "d_model 32" in indra("lens", tmp_path / "other.safetensors", "--jlens", lens, "--tokens", "1,2", ok=False)
+
+    # Warnings: a prompt with a NaN in its Jacobian; fp16 multiplies with gradients beyond fp16's range.
+    nan = DecoderLM(tiny(n_layers=3))
+    with torch.no_grad():
+        nan.embed.weight[5] = float("nan")
+    export_model(nan, tmp_path / "nan.safetensors")
+    (tmp_path / "nan.txt").write_text("1,2,3,4,6,7\n1,5,3,4,6,7\n")
+    out = indra("jlens-fit", tmp_path / "nan.safetensors", "--text-file", tmp_path / "nan.txt", "--skip-first", 2,
+                "--out", tmp_path / "n.safetensors")
+    assert "fitted on 1 of 2 prompts" in out and "NaN or an infinity: 1" in out
+    if metal_device_available():
+        large = DecoderLM(tiny(n_layers=3))
+        with torch.no_grad():
+            large.blocks[2].mlp.down.weight.mul_(3e5)
+            for b in large.blocks:  # in the forward passes too, at the MLPs' hidden layers
+                b.mlp.up.weight.mul_(2e4)
+                b.mlp.gate.weight.mul_(2e4)
+        export_model(large, tmp_path / "large.safetensors")
+        args = ["jlens-fit", tmp_path / "large.safetensors", "--fp16", "--device", "gpu", "--random", 2, "--max-len", 12,
+                "--skip-first", 2, "--out", tmp_path / "n.safetensors"]
+        out = indra(*args)
+        assert "note: " in out and "GPU runs had values beyond fp16's range and were done in float32" in out
+        assert "--fp32-multiplies is probably faster" in out
+        assert "done in float32" not in indra(*args, "--fp32-multiplies")
+        # Every command says so, not only jlens-fit.
+        run = ["run", tmp_path / "large.safetensors", "--device", "gpu", "--tokens", "1,2,3,4,5,6"]
+        out = indra(*run, "--fp16")
+        assert "done in float32" in out and "--fp32 is probably faster" in out
+        assert "done in float32" not in indra(*run)
+        assert "done in float32" not in indra("run", path, "--device", "gpu", "--fp16", "--tokens", "1,2,3")
+
+    # A .pt file as jlens saves it: fp16 matrices.
+    torch.save({"J": {i: J.half() for i, J in enumerate(want)}, "n_prompts": 3, "source_layers": [0, 1], "d_model": 32},
+               tmp_path / "lens.pt")
+    assert main([str(tmp_path / "lens.pt"), str(tmp_path / "converted.safetensors")]) == 0
+    for layer in range(2):
+        assert torch.equal(load_file(tmp_path / "converted.safetensors")[f"J.{layer}"], want[layer].half())
+    assert "fitted on 3 prompts" in indra("lens", path, "--jlens", tmp_path / "converted.safetensors", "--tokens", "1,2,3")
+    torch.save({"jacobian_sum": {}}, tmp_path / "bad.pt")
+    with pytest.raises(ValueError):
+        convert_lens(tmp_path / "bad.pt", tmp_path / "x.safetensors")
+    assert main([str(tmp_path / "bad.pt"), str(tmp_path / "x.safetensors")]) == 1

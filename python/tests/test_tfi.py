@@ -538,3 +538,72 @@ def test_generate_speculative(tfi, tmp_path):
         tfi.generate(m, TOKENS, draft=draft)
     with pytest.raises(ValueError, match="ngram"):
         tfi.generate(m, TOKENS, speculate=2, ngram=0)
+
+
+def test_jacobian_lens(tfi, tmp_path):
+    from indranet.export import residual_jacobians
+
+    model, path = exported(tmp_path, n_layers=3)
+    m = tfi.Model.load(str(path))
+    prompts = [TOKENS, CORRUPT, [1, 2, 3, 4], TOKENS[:8]]  # the third has no valid position
+    ref = [residual_jacobians(model, torch.tensor(t), 3) for t in (prompts[0], prompts[1], prompts[3])]
+    want = [torch.stack([r[layer] for r in ref]).mean(0).numpy() for layer in range(2)]
+    seen = []
+    lens = tfi.fit_jacobian_lens(m, prompts, skip_first=3, max_len=9, progress=lambda i, n: seen.append((i, n)))
+    assert seen == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    assert lens.layers == [0, 1] and lens.n_prompts == 3 and lens.d_model == 32
+    for layer in range(2):
+        np.testing.assert_allclose(lens.jacobian(layer), want[layer], atol=1e-5)
+
+    lens.save(str(tmp_path / "lens.safetensors"))
+    loaded = tfi.JacobianLens.load(str(tmp_path / "lens.safetensors"))
+    np.testing.assert_allclose(loaded.jacobian(1), lens.jacobian(1), rtol=1e-3, atol=1e-6)
+
+    _, cache = m.run_with_cache(TOKENS, names=["blocks.1.hook_resid_post"])
+    h = cache["blocks.1.hook_resid_post"]
+    np.testing.assert_allclose(lens.transport(1, h), h @ want[1].T, atol=1e-4)
+    np.testing.assert_allclose(lens.transport(1, h[2]), want[1] @ h[2], atol=1e-4)
+    entries = tfi.jacobian_lens(m, lens, TOKENS, pos=-1, target=7, k=4)
+    assert [e["stage"] for e in entries] == ["L0", "L1", "L2"] and len(entries[0]["top_tokens"]) == 4
+    assert entries[-1]["top_tokens"] == tfi.logit_lens(m, TOKENS, pos=-1, k=4)[-1]["top_tokens"]
+    with torch.no_grad():
+        logits = model.ln_final(torch.tensor(want[1] @ h[-1])[None]) @ model.embed.weight.T
+    assert entries[1]["top_tokens"][0] == int(logits.argmax())
+
+    # Some tokens' vectors, without the whole lens: rows of W_U J.
+    v = tfi.jacobian_token_vectors(m, prompts, [7, 3], skip_first=3, max_len=9)
+    assert v.shape == (2, 2, 32)
+    np.testing.assert_allclose(v[1, 0], lens.token_vector(m, 1, 7), atol=1e-5)
+    np.testing.assert_allclose(v[1, 0], m.weight("embed.weight")[7] @ want[1], atol=1e-4)
+
+    halves = [tfi.fit_jacobian_lens(m, p, layers=[1], skip_first=3, max_len=9) for p in (prompts[:2], prompts[2:])]
+    merged = tfi.JacobianLens.merge(halves)
+    assert merged.n_prompts == 3 and merged.layers == [1]
+    np.testing.assert_allclose(merged.jacobian(1), want[1], atol=1e-5)
+
+    def stop(done, total):  # raising stops the fit; the checkpoint resumes it
+        if done == 2:
+            raise KeyError("stop")
+    ck = str(tmp_path / "fit.checkpoint")
+    with pytest.raises(KeyError):
+        tfi.fit_jacobian_lens(m, prompts, skip_first=3, max_len=9, checkpoint=ck, checkpoint_seconds=0, progress=stop)
+    resumed = []
+    again = tfi.fit_jacobian_lens(m, prompts, skip_first=3, max_len=9, checkpoint=ck,
+                                  progress=lambda i, n: resumed.append(i))
+    assert resumed == [3, 4]
+    np.testing.assert_array_equal(again.jacobian(0), lens.jacobian(0))
+    with pytest.raises(IndexError):
+        lens.jacobian(2)
+    # A prompt with a NaN in its Jacobian is left out, with a warning.
+    with torch.no_grad():
+        model.embed.weight[50] = float("nan")
+    export_model(model, tmp_path / "nan.safetensors")
+    bad = tfi.Model.load(str(tmp_path / "nan.safetensors"))
+    with pytest.warns(RuntimeWarning, match="NaN or an infinity: 1$"):
+        left = tfi.fit_jacobian_lens(bad, [TOKENS, [50] * 9, CORRUPT], skip_first=3)
+    assert left.n_prompts == 2 and np.isfinite(left.jacobian(0)).all()
+    assert left.save(str(tmp_path / "left.safetensors")) == []
+    runs, fell_back = m.half_counts  # an fp32 model: no fp16 work
+    assert (runs, fell_back) == (0, 0)
+    with pytest.raises(ValueError):
+        tfi.fit_jacobian_lens(m, [[1, 2]], skip_first=3)

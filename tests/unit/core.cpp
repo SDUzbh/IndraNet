@@ -646,3 +646,21 @@ void test_sampler() {
         CHECK((picks == std::vector<int64_t>{762, 411, 537, 56, 470, 52, 831, 37, 704, 751, 618, 408}));
     }
 }
+// numeric_messages: nothing for a clean run, a warning where the result may differ or leaves something out, a note
+// where only the time is affected, with the caller's advice, which is given only when most runs fell back.
+void test_numeric_messages() {
+    const NumericAdvice advice{"FASTER", "EXACT"};
+    CHECK(numeric_messages({}, advice).empty());
+    CHECK(numeric_messages({.half = {40, 0}}, advice).empty());
+    const auto some = numeric_messages({.half = {40, 3}}, advice);
+    CHECK(some.size() == 1 && !some[0].warning && some[0].text.starts_with("3 of 40 GPU runs"));
+    CHECK(some[0].text.find("FASTER") == std::string::npos);
+    CHECK(numeric_messages({.half = {40, 21}}, advice).at(0).text.ends_with("; FASTER is probably faster"));
+    const auto all = numeric_messages({.half = {1, 1}, .kv_clamped = 7, .left_out = 2}, advice);
+    CHECK(all.size() == 3 && all[0].warning && all[1].warning && !all[2].warning);
+    CHECK(all[0].text.ends_with("infinity: 2") && all[1].text.starts_with("7 numbers") &&
+          all[1].text.ends_with("EXACT keeps them"));
+    HalfCounts c{5, 1};
+    c += {2, 2};
+    CHECK(c.runs == 7 && c.fell_back == 3 && (c - HalfCounts{5, 1}).runs == 2);
+}

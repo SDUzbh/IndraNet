@@ -26,8 +26,9 @@ dicts of arrays and lists. Engine calls release the GIL. The functions mirror in
 """
 try:
     from ._tfi import (  # noqa: F401
-        KVCache, Model, PromptCache, Tokenizer, composition_random_baseline, composition_scores, device,
-        direct_logit_attribution, generate, generate_batch, head_ablation, head_scores, head_weights, lens_grid,
+        JacobianLens, KVCache, Model, PromptCache, Tokenizer, composition_random_baseline, composition_scores, device,
+        direct_logit_attribution, fit_jacobian_lens, generate, generate_batch, head_ablation, head_scores,
+        head_weights, jacobian_lens, jacobian_token_vectors, lens_grid,
         logit_lens, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch,
         read_metadata, set_device, set_num_threads,
     )
@@ -36,8 +37,9 @@ except ImportError as e:  # pragma: no cover - depends on the build
                       "or `make python` to build them in place (needs CMake and `pip install nanobind`)") from e
 
 __all__ = [
-    "KVCache", "Model", "PromptCache", "Tokenizer", "composition_random_baseline", "composition_scores", "device",
-    "direct_logit_attribution", "generate", "generate_batch", "head_ablation", "head_scores", "head_weights", "lens_grid",
+    "JacobianLens", "KVCache", "Model", "PromptCache", "Tokenizer", "composition_random_baseline",
+    "composition_scores", "device", "direct_logit_attribution", "fit_jacobian_lens", "generate", "generate_batch",
+    "head_ablation", "head_scores", "head_weights", "jacobian_lens", "jacobian_token_vectors", "lens_grid",
     "logit_lens", "logit_metric", "metric_gradients", "next_token_loss", "num_threads", "ov_copying_scores",
     "patch", "read_metadata", "set_device", "set_num_threads",
 ]

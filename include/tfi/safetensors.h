@@ -1,4 +1,5 @@
-// Reader for safetensors files (F32, F16, BF16 converted to float32; I64 kept as integers). Tensors whose
+// Reader and writer for safetensors files. Read: F32, F16, BF16 converted to float32; I64 kept as integers.
+// Tensors whose
 // name starts with "__padding" are skipped: writers (indranet_hf) use them to start each matrix on a
 // page boundary, so that a memory-mapped file's matrices can be used in place.
 #pragma once
@@ -47,5 +48,16 @@ struct RawTensor {
 // into its own storage, converting as it goes), and the tensor goes nowhere else.
 using RawSink = std::function<bool(const std::string& name, const RawTensor& t)>;
 SafeTensors load_safetensors(const std::string& path, const TensorSink& take, const RawSink& take_raw = nullptr);
+
+// A tensor to write: its values as stored (little-endian), dtype "F32" or "F16".
+struct TensorOut {
+    std::string name, dtype;
+    Shape shape;
+    const void* data = nullptr;
+};
+// Write a safetensors file: next to `path` under a temporary name, renamed to `path` only once complete, so a
+// failure part way leaves an existing file as it was. Throws std::runtime_error.
+void save_safetensors(const std::string& path, const std::vector<TensorOut>& tensors,
+                      const std::map<std::string, std::string>& metadata);
 
 }  // namespace tfi

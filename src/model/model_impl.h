@@ -23,6 +23,12 @@ bool gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<
                       ActivationCache& grads, const NameFilter& filter, ActivationCache* acts, const Hooks* hooks,
                       Tensor& logits);
 
+// Model::pull_back on the GPU (gpu_lowering.cpp), where placement.h sends it (pull_back_gpu); false, nothing done,
+// otherwise. `scale` is per position.
+bool pull_back_on_gpu(const Model& m, const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
+                      const std::vector<int64_t>& layers, float scale, std::vector<Tensor>& into,
+                      const PullBackOptions& opt);
+
 // Names of a block's hook points and parameters, by index (`using namespace detail::names` brings them in).
 namespace names {
 

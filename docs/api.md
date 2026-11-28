@@ -65,12 +65,18 @@ DecodeRuntime runtime(m, t, opt, &hooks);                    // tfi/runtime.h: t
 while (std::optional<int64_t> token = runtime.next()) { /* ... */ }
 std::string text = m.decode(more);
 
+JacobianLens lens = fit_jacobian_lens(m, prompts);           // tfi/jlens.h; also JacobianLens::load / save / merge
+std::vector<LensEntry> read = jacobian_lens(m, lens, t, pos);
+
 const Weight& Wq = m.weight("blocks.0.attn.q_proj.weight");  // float32 or fp16
 Tensor q_rows = Wq.rows(0, 16);                              // read as float32 either way (also cols, to_tensor)
 ```
 
 `set_num_threads` and `set_device` (where work runs, as `indra --device`) are declared in `tfi/device.h`, which
 `tfi/analysis.h` includes.
+
+`tfi/numerics.h` says what limited precision did to a computation (`NumericReport`) and words it
+(`numeric_messages`): the messages the CLI prints and Python warns with.
 
 `Model::weight` returns a `Weight`. Matrices (float32 or fp16) are read with `rows()`, `cols()`,
 `to_tensor()` and the `linear()` / `matmul()` overloads, which give float32 either way; they sit in
@@ -106,6 +112,8 @@ logits = m.forward(t, hooks={"blocks.15.attn.hook_z": knock_out})
 mary, john = m.tokenize(" Mary", False)[0], m.tokenize(" John", False)[0]
 dla = tfi.direct_logit_attribution(m, t, pos=-1, target=mary, other=john)     # labels, values, sum, actual
 lens = tfi.lens_grid(m, t)                 # the logit lens at every position, one forward pass
+jl = tfi.fit_jacobian_lens(m, prompts, checkpoint="fit.ck")   # or tfi.JacobianLens.load("lens.safetensors")
+tfi.jacobian_lens(m, jl, t, pos=-2)        # the Jacobian lens at a position; jl.transport(layer, h) for J h
 r = tfi.patch(m, clean, corrupt, "resid_pre", pos=-1, target=mary, other=john, method="mixed")
 
 new = tfi.generate(m, "The capital of France is", max_new_tokens=20)          # token ids, KV cache

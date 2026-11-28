@@ -9,7 +9,8 @@
   cover every norm × placement × positional encoding × MLP combination, GQA/MQA, sliding window,
   softcaps, parallel residual, every RoPE scaling type, per-layer overrides and all presets.
   Agreement is at float32 rounding level, about 3e-7 relative. The same configurations check the backward pass: the
-  gradient of a metric at every hook point must match PyTorch autograd's to 1e-4.
+  gradient of a metric at every hook point must match PyTorch autograd's to 1e-4, and so must the Jacobian lens's
+  matrices.
 - **Hugging Face golden tests** (`python/tests/test_hf.py`, with `transformers` installed) build a
   tiny random model of each supported family, convert it, and check the engine reproduces
   transformers' logits and every layer's residual stream, from float32 and bf16 checkpoints.
@@ -44,6 +45,10 @@
   loading with conversion. On the GPU, its batched passes and gradients must equal that float32
   model's bit for bit. The patching, attribution, DLA, lens and circuit invariants above are
   rerun on every configuration with fp16 weights.
+- **Jacobian lens**: the backward passes it is fitted with must be the same stacked as one at a time,
+  and on the GPU as on the CPU (every model type, fp32 and fp16). A fit resumed from a checkpoint must equal an
+  uninterrupted one bit for bit, merged parts must equal the whole, a prompt that gives a NaN must
+  change nothing, every fallback from fp16 to float32 must be counted, passes that overflow fp16 must give float32's result bit for bit, and a lens whose J is the identity must be the logit lens.
 - **Layers** (`tools/check_layers.py`, the ctest test `layers`; CI also links each layer on its own): no
   part of the library uses a layer above it ([architecture.md](architecture.md)).
 

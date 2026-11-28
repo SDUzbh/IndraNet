@@ -27,6 +27,7 @@
 
 #include "tfi/analysis.h"
 #include "tfi/generate.h"
+#include "tfi/jlens.h"
 #include "tfi/model.h"
 #include "tfi/safetensors.h"
 #include "tfi/tokenizer.h"
@@ -85,14 +86,11 @@ NameFilter names_filter(const Model& m, const std::optional<std::vector<std::str
     return [wanted](const std::string& n) { return wanted->count(n) > 0; };
 }
 
-// A RuntimeWarning when an fp16 KV cache cut values off at fp16's limit (KVCache::clamped), as the CLI's warning.
-void warn_kv_clamped(int64_t n) {
-    if (n == 0) return;
-    const std::string msg =
-        std::format("{} numbers in the KV cache were beyond fp16's range and were cut off at +-65504, so the output "
-                    "may differ from the model's; loading with fp16=False keeps them",
-                    n);
-    if (PyErr_WarnEx(PyExc_RuntimeWarning, msg.c_str(), 1) != 0) throw nb::python_error();
+// A RuntimeWarning for each way limited precision may have changed the result, as the CLI's warnings. Its notes, where
+// only the time is affected, are left to Model.half_counts.
+void warn_numerics(const NumericReport& r) {
+    for (const NumericMessage& msg : numeric_messages(r, {"fp16=False", "loading with fp16=False"}))
+        if (msg.warning && PyErr_WarnEx(PyExc_RuntimeWarning, msg.text.c_str(), 1) != 0) throw nb::python_error();
 }
 
 // Engine hooks calling Python functions fn(activation, name). Each gets a float32 copy of the
@@ -221,6 +219,39 @@ nb::list trace_list(std::vector<TraceStep>& steps, const TraceOptions& opt) {
     return list;
 }
 
+// Lens entries as dicts; target_prob and target_rank only with a target.
+nb::list lens_list(const std::vector<LensEntry>& entries, int64_t target) {
+    nb::list out;
+    for (const LensEntry& e : entries) {
+        nb::dict d;
+        d["stage"] = e.stage;
+        d["top_tokens"] = e.top_tokens;
+        d["top_probs"] = e.top_probs;
+        if (target >= 0) {
+            d["target_prob"] = e.target_prob;
+            d["target_rank"] = e.target_rank;
+        }
+        out.append(d);
+    }
+    return out;
+}
+
+// fit_jacobian_lens's options; a progress function may be None, and stops the fit by raising.
+JacobianLensOptions jlens_options(const std::vector<int64_t>& layers, int64_t max_len, int64_t skip_first, bool fp16,
+                                  const nb::object& progress) {
+    JacobianLensOptions o;
+    o.layers = layers;
+    o.max_len = max_len;
+    o.skip_first = skip_first;
+    o.fp16 = fp16;
+    if (!progress.is_none())
+        o.progress = [f = progress.ptr()](int64_t done, int64_t total) {
+            nb::gil_scoped_acquire acquire;
+            nb::borrow<nb::object>(f)(done, total);
+        };
+    return o;
+}
+
 // The logit-lens stages, as logit_lens defines them: (label, hook point of the residual stream).
 std::vector<std::pair<std::string, std::string>> lens_stages(const Model& m) {
     std::vector<std::pair<std::string, std::string>> stages = {{"embed", "blocks.0.hook_resid_pre"}};
@@ -330,6 +361,14 @@ NB_MODULE(_tfi, mod) {
         .def_prop_ro("weight_bytes", &Model::weight_bytes)
         .def_prop_ro("fp16", [](const Model& m) { return m.weight_format() == WeightFormat::fp16; })
         .def_prop_ro("vocab", &Model::vocab, "One string per token id, or empty.")
+        .def_prop_ro(
+            "half_counts",
+            [](const Model& m) {
+                const HalfCounts c = m.half_counts();
+                return nb::make_tuple(c.runs, c.fell_back);
+            },
+            "(runs, fell back): GPU runs with fp16 multiplies so far, and those of them done in float32 instead "
+            "because a value was beyond fp16's range: right, but slower.")
         .def_prop_ro("has_tokenizer", &Model::has_tokenizer)
         .def("token_str", &Model::token_str, "id"_a, "The token's text, or its id.")
         .def("tokenize", &Model::tokenize, "text"_a, "add_special_tokens"_a = true,
@@ -518,7 +557,7 @@ NB_MODULE(_tfi, mod) {
                 nb::gil_scoped_release release;
                 out = generate(m, tokens, o, h ? &*h : nullptr, trace ? &steps : nullptr);
             }
-            warn_kv_clamped(clamped);
+            warn_numerics({.half = {}, .kv_clamped = clamped, .left_out = 0});
             if (stats) {
                 (*stats)["steps"] = st.steps;
                 (*stats)["drafted"] = st.drafted;
@@ -612,7 +651,7 @@ NB_MODULE(_tfi, mod) {
                 nb::gil_scoped_release release;
                 out = generate_batch(m, ps, o, any ? ptrs : std::vector<const Hooks*>{}, trace ? &traces : nullptr);
             }
-            warn_kv_clamped(clamped);
+            warn_numerics({.half = {}, .kv_clamped = clamped, .left_out = 0});
             if (!trace) return nb::cast(out);
             nb::list tl;
             for (auto& t : traces) tl.append(trace_list(t, o.trace));
@@ -646,19 +685,7 @@ NB_MODULE(_tfi, mod) {
                 nb::gil_scoped_release release;
                 entries = logit_lens(m, tokens, resolve_pos(tokens, pos), target, k);
             }
-            nb::list out;
-            for (auto& e : entries) {
-                nb::dict d;
-                d["stage"] = e.stage;
-                d["top_tokens"] = e.top_tokens;
-                d["top_probs"] = e.top_probs;
-                if (target >= 0) {
-                    d["target_prob"] = e.target_prob;
-                    d["target_rank"] = e.target_rank;
-                }
-                out.append(d);
-            }
-            return out;
+            return lens_list(entries, target);
         },
         "model"_a, "tokens"_a, "pos"_a = -1, "target"_a = -1, "k"_a = 5,
         "The residual stream after every sublayer decoded at pos with the final norm and unembedding.");
@@ -786,6 +813,101 @@ NB_MODULE(_tfi, mod) {
         "Activation patching clean -> corrupted. site: resid_pre, resid_mid, resid_post, attn_out, mlp_out (rows "
         "layers, "
         "columns positions) or heads (rows layers, columns heads). method: exact, attribution or mixed.");
+
+    nb::class_<JacobianLens>(mod, "JacobianLens",
+                             "A fitted Jacobian lens: for each layer l of `layers`, J_l (d_model, d_model), the "
+                             "model's average Jacobian from block l's output to the last block's.")
+        .def_static("load", &JacobianLens::load, "path"_a, nb::call_guard<nb::gil_scoped_release>(),
+                    "A lens file from fit_jacobian_lens, indra jlens-fit or python -m indranet_hf.jlens.")
+        .def("save", &JacobianLens::save, "path"_a, "float32"_a = false, nb::call_guard<nb::gil_scoped_release>(),
+             "Write the lens, in fp16 unless float32. Returns the layers kept in float32 because a value doesn't fit "
+             "fp16.")
+        .def_static("merge", &JacobianLens::merge, "lenses"_a, nb::call_guard<nb::gil_scoped_release>(),
+                    "The prompt-weighted mean of lenses fitted on different prompts.")
+        .def_ro("layers", &JacobianLens::layers)
+        .def_ro("n_prompts", &JacobianLens::n_prompts)
+        .def_prop_ro("d_model", &JacobianLens::d_model)
+        .def(
+            "jacobian", [](const JacobianLens& l, int64_t layer) { return to_numpy(l.at(layer).to_tensor()); },
+            "layer"_a, "J_l, (d_model, d_model).")
+        .def(
+            "transport",
+            [](const JacobianLens& l, int64_t layer, const FloatIn& h) {
+                Tensor t = from_numpy(h);
+                const bool one = t.dim() == 1;
+                if (one) t = std::move(t).reshape({1, static_cast<int64_t>(h.size())});
+                if (t.dim() != 2 || t.shape[1] != l.d_model())
+                    throw std::invalid_argument("transport takes (d_model,) or (rows, d_model)");
+                Tensor out = l.transport(layer, t);
+                if (one) out = std::move(out).reshape({l.d_model()});
+                return to_numpy(std::move(out));
+            },
+            "layer"_a, "h"_a, "J_l h, for one residual-stream vector or each row.")
+        .def(
+            "token_vector",
+            [](const JacobianLens& l, const Model& m, int64_t layer, int64_t token) {
+                return to_numpy(l.token_vector(m, layer, token));
+            },
+            "model"_a, "layer"_a, "token"_a, "The token's J-lens vector at a layer: row `token` of W_U J_l.");
+
+    mod.def(
+        "fit_jacobian_lens",
+        [](const Model& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& layers, int64_t max_len,
+           int64_t skip_first, bool fp16, const std::string& checkpoint, double checkpoint_seconds,
+           const nb::object& progress) {
+            JacobianLensOptions o = jlens_options(layers, max_len, skip_first, fp16, progress);
+            o.checkpoint = checkpoint;
+            o.checkpoint_seconds = checkpoint_seconds;
+            JacobianLensReport report;
+            o.report = &report;
+            JacobianLens lens;
+            {
+                nb::gil_scoped_release release;
+                lens = fit_jacobian_lens(m, prompts, o);
+            }
+            warn_numerics({.half = {}, .kv_clamped = 0, .left_out = report.non_finite});
+            return lens;
+        },
+        "model"_a, "prompts"_a, "layers"_a = std::vector<int64_t>{}, "max_len"_a = 128, "skip_first"_a = 16,
+        "fp16"_a = true, "checkpoint"_a = "", "checkpoint_seconds"_a = 300.0, "progress"_a = nb::none(),
+        "Fit a JacobianLens on prompts (lists of token ids), at `layers` or every one but the last: about d_model "
+        "backward passes per prompt. progress(done, total) is called after each prompt. With a checkpoint file, saves "
+        "progress there and resumes from it. Prompts whose Jacobian has a NaN or an infinity are left out, with a "
+        "RuntimeWarning.");
+
+    mod.def(
+        "jacobian_token_vectors",
+        [](const Model& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& token_ids,
+           const std::vector<int64_t>& layers, int64_t max_len, int64_t skip_first, bool fp16,
+           const nb::object& progress) {
+            JacobianLensOptions o = jlens_options(layers, max_len, skip_first, fp16, progress);
+            JacobianLensReport report;
+            o.report = &report;
+            Tensor t;
+            {
+                nb::gil_scoped_release release;
+                t = jacobian_token_vectors(m, prompts, token_ids, o);
+            }
+            warn_numerics({.half = {}, .kv_clamped = 0, .left_out = report.non_finite});
+            return to_numpy(std::move(t));
+        },
+        "model"_a, "prompts"_a, "token_ids"_a, "layers"_a = std::vector<int64_t>{}, "max_len"_a = 128,
+        "skip_first"_a = 16, "fp16"_a = true, "progress"_a = nb::none(),
+        "Some tokens' J-lens vectors without fitting the whole lens: (layers, tokens, d_model), one backward pass per "
+        "token and prompt.");
+
+    mod.def(
+        "jacobian_lens",
+        [](const Model& m, const JacobianLens& lens, const Tokens& tokens, int64_t pos, int64_t target, int64_t k) {
+            std::vector<LensEntry> entries;
+            {
+                nb::gil_scoped_release release;
+                entries = jacobian_lens(m, lens, tokens, resolve_pos(tokens, pos), target, k);
+            }
+            return lens_list(entries, target);
+        },
+        "model"_a, "lens"_a, "tokens"_a, "pos"_a = -1, "target"_a = -1, "k"_a = 5,
+        "The Jacobian lens at pos: each fitted layer decoded after its Jacobian, then the model's own output.");
 
     mod.def(
         "metric_gradients",

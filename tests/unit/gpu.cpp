@@ -768,6 +768,176 @@ void test_gpu_gradients(const Model& m, const std::vector<int64_t>& lens) {
 #endif
 
 #ifdef TFI_USE_ACCELERATE
+// Model::pull_back on the GPU = on the CPU, at every layer, with several backward passes from one forward pass and a
+// last group of fewer directions: in GPU-only mode, in both mode, and with fp16 multiplies (a model with fp16 weights).
+void test_gpu_pull_back(const Model& m, int64_t T) {
+    if (!m.gpu()) {
+        std::printf("     (no Metal device: GPU path not tested)\n");
+        return;
+    }
+    const int64_t d = m.cfg().d_model, L = m.cfg().n_layers;
+    const int64_t first = T / 4, C = detail::kPullBackRows / (T - 1), N = 2 * C + 3;  // three backward passes
+    const Tokens t = seq(T, 41);
+    std::mt19937_64 rng(7);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    Tensor U({N, d});
+    for (float& v : U.data) v = normal(rng);
+    std::vector<int64_t> layers;
+    for (int64_t l = 0; l < L; ++l) layers.push_back(l);
+    auto run = [&](Device dev, bool fp16) {
+        set_device(dev);
+        detail::set_gpu_min_rows(1);
+        detail::set_gpu_min_work(1);
+        if (dev != Device::Cpu) CHECK(detail::pull_back_gpu(m, N * (T - 1)) != nullptr);  // the case under test
+        std::vector<Tensor> out(layers.size(), Tensor({N, d}));
+        m.pull_back(t, U, first, T - 1, layers, out, {.scale = 1.f, .fp16 = fp16});
+        detail::set_gpu_min_rows(0);
+        detail::set_gpu_min_work(0);
+        set_device(Device::Both);
+        return out;
+    };
+    const std::vector<Tensor> want = run(Device::Cpu, false);
+    auto near = [&](const std::vector<Tensor>& got, double tol, const char* what) {
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const bool ok = max_abs_diff(got[i], want[i]) <= tol * std::max(1.f, max_abs(want[i]));
+            CHECK(ok);
+            if (!ok)
+                std::printf("     %s, layer %zu: %g off (max %g)\n", what, i, max_abs_diff(got[i], want[i]),
+                            max_abs(want[i]));
+        }
+    };
+    const double tol = tol_for(m, 1e-3);  // (an fp16 model's forward pass may have been on the GPU in fp16)
+    near(run(Device::Gpu, false), tol, "gpu");
+    near(run(Device::Both, false), tol, "both");
+    if (m.weight_format() == WeightFormat::fp16) near(run(Device::Gpu, true), 2e-2, "fp16");
+}
+
+// Model::half_counts: each place that falls back to float32 counts its fp16 runs and its fallbacks, in fp16 only, per
+// model: single multiplies, whole passes, the circuits computations.
+void test_gpu_half_counts() {
+    const ModelConfig cfg = tiny([](ModelConfig& c) { c.mlp = "none"; });
+    const Model m = random_model(cfg, 75, WeightFormat::fp16);
+    CHECK(m.half_counts().runs == 0);
+    detail::Gpu* g = m.gpu();
+    if (!g) {
+        std::printf("     (no Metal device: GPU path not tested)\n");
+        return;
+    }
+    auto counted = [](const Model& model, const std::function<void()>& f) {
+        const HalfWatch watch(model);
+        f();
+        return watch.counts();
+    };
+    auto is = [](HalfCounts c, int64_t runs, int64_t fell_back) { return c.runs == runs && c.fell_back == fell_back; };
+    const Weight &W = m.weight("blocks.0.attn.q_proj.weight"), &V = m.weight("blocks.0.attn.v_proj.weight");
+    Tensor x({4, W.shape[1]});
+    for (int64_t i = 0; i < x.numel(); ++i) x.data[i] = 0.1f * static_cast<float>(i % 7);
+    CHECK(is(counted(m, [&] { g->linear(x, W, nullptr, true); }), 1, 0));
+    CHECK(is(counted(m, [&] { g->linear(x, W, nullptr, false); }), 0, 0));
+    CHECK(is(counted(m, [&] { g->linear_many(x, {&W, &V}, {}, true); }), 1, 0));
+    x.data[5] = 1e6f;
+    CHECK(is(counted(m, [&] { g->linear(x, W, nullptr, true); }), 1, 1));
+    CHECK(is(counted(m, [&] { g->linear(x, W, nullptr, false); }), 0, 0));
+    auto pass = [&](bool fp16) {
+        detail::Gpu::Seq s(*g);
+        std::ranges::copy(x.data, s.reserve(0, x.numel()));
+        s.reserve(1, 4 * W.shape[0]);
+        s.linear(0, 1, 4, W, nullptr);
+        s.run(fp16);
+        s.run(fp16);  // nothing recorded: not a run
+    };
+    CHECK(is(counted(m, [&] { pass(true); }), 1, 1));
+    CHECK(is(counted(m, [&] { pass(false); }), 0, 0));
+    x.data[5] = 1.f;
+    CHECK(is(counted(m, [&] { pass(true); }), 1, 0));
+    // Circuits: weights that fit fp16, with products that don't.
+    std::map<std::string, Tensor> w;
+    for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
+    for (auto& [name, t] : w)
+        if (name.find("v_proj.weight") != std::string::npos || name.find("o_proj.weight") != std::string::npos)
+            for (float& v : t.data) v *= 30000.f;
+    const Model big(cfg, w, WeightFormat::fp16);
+    set_device(Device::Gpu);
+    for (const Model* model : {&m, &big}) {
+        const int64_t over = model == &big;
+        CHECK(is(counted(*model, [&] { composition_scores(*model); }), 1, over));
+        CHECK(is(counted(*model, [&] { ov_copying_scores(*model); }), 1, over));
+        CHECK(is(counted(*model, [&] { ov_pair_copying_scores(*model); }), 1, over));
+    }
+    const Model full = random_model(cfg, 75);
+    CHECK(is(counted(full, [&] {
+                 full.forward(seq(8, 1));
+                 ov_copying_scores(full);
+             }),
+             0, 0));  // float32 weights
+    const HalfWatch watch(m);
+    m.forward(seq(8, 1));
+    const HalfCounts forward = watch.counts();
+    CHECK(forward.runs > 0 && forward.fell_back == 0);
+    CHECK(is(counted(big, [&] { m.forward(seq(8, 1)); }), 0, 0));  // another model's work
+    set_device(Device::Both);
+}
+
+// Gpu::Seq's linear_t in an fp16 run: the product with the inputs rounded to fp16, or in float32 when a value is
+// beyond fp16's range. Then a whole pull_back so: each attention backward pass's dq, dk and dv are multiplied as they
+// are now, not from an earlier layer's fp16 copies.
+void test_gpu_half_linear_t() {
+    const Model m = random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 73, WeightFormat::fp16);
+    detail::Gpu* g = m.gpu();
+    if (!g) {
+        std::printf("     (no Metal device: GPU path not tested)\n");
+        return;
+    }
+    const Weight& W = m.weight("blocks.0.attn.o_proj.weight");
+    const int64_t n = W.shape[0], k = W.shape[1], R = 5;
+    std::mt19937_64 rng(2);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    for (const bool big : {false, true}) {
+        Tensor dy({R, n});
+        for (float& v : dy.data) v = normal(rng);
+        if (big) dy.data[3] = 1e6f;
+        detail::Gpu::Seq s(*g);
+        std::ranges::copy(dy.data, s.reserve(0, R * n));
+        s.reserve(1, R * k);
+        s.linear_t(0, 1, R, W);
+        s.run(true);
+        Tensor in = dy;
+        if (!big)
+            for (float& v : in.data) v = detail::half_to_float(detail::float_to_half(v));
+        const Tensor want = matmul(in, W.to_tensor());
+        const Tensor got({R, k}, std::vector<float>(s.data(1), s.data(1) + R * k));
+        CHECK(max_abs_diff(got, want) <= 1e-5 * max_abs(want));
+    }
+    test_gpu_pull_back(m, 33);
+    // Gradients beyond fp16's range: every pass repeated in float32, counted, and the result that of float32 passes
+    // bit for bit (a repeat reads nothing its first attempt wrote).
+    const int64_t d = m.cfg().d_model, T = 33, N = 2 * (detail::kPullBackRows / (T - 1)) + 1;
+    Tensor U({N, d});
+    for (float& v : U.data) v = normal(rng);
+    const std::vector<int64_t> layers = {0, 2};
+    auto run = [&](const Tensor& u, bool fp16, int64_t& passes, int64_t& repeated) {
+        std::vector<Tensor> out(layers.size(), Tensor({N, d}));
+        set_device(Device::Gpu);
+        const HalfWatch watch(m);
+        m.pull_back(seq(T, 4), u, 5, T - 1, layers, out, {.scale = 1.f, .fp16 = fp16});
+        passes = watch.counts().runs;
+        repeated = watch.counts().fell_back;
+        set_device(Device::Both);
+        return out;
+    };
+    int64_t passes = 0, repeated = 0;
+    run(U, true, passes, repeated);
+    CHECK(passes == 3 && repeated == 0);
+    run(U, false, passes, repeated);
+    CHECK(passes == 0 && repeated == 0);
+    const Tensor large = scale(U, 1e6f);
+    const std::vector<Tensor> want = run(large, false, passes, repeated), got = run(large, true, passes, repeated);
+    CHECK(passes == 3 && repeated == 3);
+    for (size_t i = 0; i < layers.size(); ++i) CHECK(same_values(got[i], want[i]));
+}
+#endif
+
+#ifdef TFI_USE_ACCELERATE
 // run_with_gradients on the GPU = on the CPU, at every hook point, for a gradient on every row's logits: without
 // hooks, with hooks that edit every activation (q, k, v, the pattern, z and hook_final included), with hooks that
 // edit only the patterns, and with the activations wanted (captures). In GPU-only mode, and in both mode where a

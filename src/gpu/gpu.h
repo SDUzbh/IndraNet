@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gpu_chunks.h"
+#include "tfi/numerics.h"
 #include "tfi/tensor.h"
 #include "tfi/weight.h"
 
@@ -53,6 +54,11 @@ class Gpu {
     std::vector<Tensor> linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
                                     const std::vector<const Weight*>& bs, bool fp16 = false);
 
+    // fp16 work since this Gpu was made (linear_many, Seq::run), and what a caller that tries fp16 and then float32
+    // itself adds. Thread-safe.
+    HalfCounts half_counts() const;
+    void count_half(bool fell_back);
+
   private:
     Gpu();
     struct Impl;
@@ -92,7 +98,10 @@ class Gpu::Seq {
                    int64_t src_row = 0, bool half = false);
     // x[0, n) rounded to fp16 values (clamped to fp16's finite range), in place.
     void round_half(int x, int64_t n);
-    // Backward passes (fp32 inputs, whatever run() is given): dx = dy W, linear()'s input gradient for W (out, in);
+    // y (segments, d): the sum of rows first .. last - 1 of each segment of T consecutive rows of x.
+    void segment_sum(int x, int y, int64_t segments, int64_t T, int64_t first, int64_t last, int64_t d);
+    // Backward passes: dx = dy W, linear()'s input gradient for W (out, in), with fp16 inputs in an fp16 run as
+    // linear(); the rest float32 whatever run() is given:
     // norm()'s input gradient given its input x and output gradient dy (as grad.cpp's norm_backward);
     // dpre = dpost * act'(pre); and for a GLU, post = act(pre) * up: dpre = dpost * up * act'(pre),
     // dup = dpost * act(pre).
@@ -160,8 +169,8 @@ class Gpu::Seq {
 
     // Run everything recorded since the last run in one submission and wait. With fp16, linear()
     // inputs and weights go in half precision, as in Gpu::linear; if any input is outside fp16's
-    // range the whole run is repeated in fp32. So the recorded operations must not overwrite a slot
-    // that they read before writing it (anything the CPU or an earlier run left there).
+    // range the whole run is repeated in fp32 (Gpu::half_counts). So the recorded operations must not
+    // overwrite a slot that they read before writing it (anything the CPU or an earlier run left there).
     void run(bool fp16);
 
   private:

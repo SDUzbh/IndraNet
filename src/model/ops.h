@@ -97,6 +97,18 @@ struct GradientOptions {
     std::vector<Tensor>* logits = nullptr;  // receives the logits dmetric got, per segment
 };
 
+// Model::pull_back's options.
+struct PullBackOptions {
+    float scale = 1.f;  // of what is added
+    // macOS, the backward passes on the GPU: multiply with fp16 inputs (the gradients and the weights rounded to
+    // fp16; sums and outputs float32), faster, with errors around 1e-3 relative. A pass with a gradient beyond fp16's
+    // range is repeated in float32 (Model::half_counts).
+    bool fp16 = false;
+};
+// Rows Model::pull_back runs backward together (copies of the sequence, one per direction). Not larger: the GPU's
+// time per row is the same from here on, and the forward pass's activations are kept for each.
+constexpr int64_t kPullBackRows = 1024;
+
 // Rows of several sequences stacked into one (R, d) activation, so that many patched passes run
 // through the blocks together and every linear layer is one large matrix multiply
 // (Model::forward_rows). Segment s is rows [offset[s], offset[s] + len[s]) of the stack: positions

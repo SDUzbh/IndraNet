@@ -38,7 +38,8 @@ macOS builds use Accelerate and the GPU (macOS 26 or newer, built with Xcode 26)
 |---|---|
 | `info` | Architecture, parameter count, hook point names |
 | `run` | Next-token predictions and loss |
-| `lens` | Logit lens: what the residual stream predicts after each sublayer |
+| `lens` | Logit lens: what the residual stream predicts after each sublayer; or with `--jlens`, the Jacobian lens |
+| `jlens-fit` | Fit a Jacobian lens for `lens --jlens` |
 | `dla` | Direct logit attribution: which heads and MLPs write the answer |
 | `heads` | Per-head pattern scores (previous-token, induction, ...) and two-hop induction pairs |
 | `patch` | Activation patching, per layer × position or per head: exact, attribution or mixed |
@@ -147,7 +148,7 @@ hook names.
 | [docs/api.md](docs/api.md) | Building (make, CMake, devices), the C++ API and the Python bindings in full |
 | [docs/models.md](docs/models.md) | fp16 and bf16 files, memory mapping, the Hugging Face converter, the tokenizer |
 | [docs/generation.md](docs/generation.md) | Sampling, the KV cache, `--trace`, batches, the prompt cache, speculative decoding |
-| [docs/methods.md](docs/methods.md) | The full induction walkthrough, attribution and mixed patching, every method's limits |
+| [docs/methods.md](docs/methods.md) | The full induction walkthrough, attribution and mixed patching, the Jacobian lens, every method's limits |
 | [docs/testing.md](docs/testing.md) | What the tests check (golden tests against PyTorch and transformers), test groups, CI, releases |
 | [docs/architecture.md](docs/architecture.md) | The engine's layers, how they are checked, where CPU-or-GPU is decided |
 

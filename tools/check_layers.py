@@ -14,6 +14,7 @@ import sys
 # The layer whose sources implement each public header.
 PUBLIC_OWNER = {
     "json.h": "support",
+    "numerics.h": "support",
     "device.h": "support",  # set_num_threads in support; set_device in gpu, which may read it
     "tokenizer.h": "text",
     "tensor.h": "core",
@@ -22,6 +23,7 @@ PUBLIC_OWNER = {
     "safetensors.h": "core",
     "model.h": "model",
     "analysis.h": "analysis",
+    "jlens.h": "analysis",
     "generate.h": "generation",
     "runtime.h": "generation",
 }

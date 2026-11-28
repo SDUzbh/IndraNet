@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "analysis/lens.h"
 #include "analysis/testing.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_chunks.h"
@@ -160,6 +161,26 @@ std::vector<std::pair<std::string, std::string>> lens_stages(const Model& m) {
 }
 }  // namespace
 
+std::vector<LensEntry> detail::decode_stages(const Model& m, const std::vector<std::string>& labels,
+                                             const Tensor& stack, int64_t target, int64_t k) {
+    Tensor probs = m.logits_from_final(m.final_norm(stack));
+    std::vector<LensEntry> out;
+    for (int64_t s = 0; s < std::ssize(labels); ++s) {
+        const std::span<float> p = probs.row_view(s);
+        softmax_(p);
+        LensEntry e;
+        e.stage = labels[static_cast<size_t>(s)];
+        e.top_tokens = topk(p, k);
+        for (int64_t t : e.top_tokens) e.top_probs.push_back(p[t]);
+        if (target >= 0) {
+            e.target_prob = p[target];
+            e.target_rank = rank_of(p, target);
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
 std::vector<std::string> lens_hook_points(const Model& m) {
     std::vector<std::string> out;
     for (const auto& [label, hook] : lens_stages(m)) out.push_back(hook);
@@ -179,22 +200,9 @@ std::vector<LensEntry> logit_lens_from(const Model& m, const ActivationCache& ca
             throw std::out_of_range(std::format("logit lens: row {} is outside {}", row, stages[s].second));
         std::copy(a.ptr() + row * d, a.ptr() + (row + 1) * d, stack.ptr() + s * d);
     }
-    Tensor probs = m.logits_from_final(m.final_norm(stack));
-    std::vector<LensEntry> out;
-    for (int64_t s = 0; s < S; ++s) {
-        const std::span<float> p = probs.row_view(s);
-        softmax_(p);
-        LensEntry e;
-        e.stage = stages[s].first;
-        e.top_tokens = topk(p, k);
-        for (int64_t t : e.top_tokens) e.top_probs.push_back(p[t]);
-        if (target >= 0) {
-            e.target_prob = p[target];
-            e.target_rank = rank_of(p, target);
-        }
-        out.push_back(std::move(e));
-    }
-    return out;
+    std::vector<std::string> labels;
+    for (const auto& [label, hook] : stages) labels.push_back(label);
+    return detail::decode_stages(m, labels, stack, target, k);
 }
 
 std::vector<LensEntry> logit_lens(const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t k) {
@@ -1257,6 +1265,17 @@ int64_t circuits_run_bytes() {
 // large for fp16 inputs (it runs again in float32).
 enum class GpuRun { NotWorth, Done, Overflow };
 
+// run(fp16): with fp16 inputs for a model with fp16 weights, then again in float32 if a value is too large for them
+// (counted, as the GPU's own fallbacks: Gpu::half_counts). Whether the GPU did it.
+template <std::invocable<bool> F>
+bool done_on_gpu(const Model& m, F&& run) {
+    const bool half = m.weight_format() == WeightFormat::fp16;
+    GpuRun r = run(half);
+    if (half && r != GpuRun::NotWorth) m.gpu()->count_half(r == GpuRun::Overflow);
+    if (r == GpuRun::Overflow) r = run(false);
+    return r == GpuRun::Done;
+}
+
 // Writes n float32 values into a batch buffer at `offset`: as they are, or into an fp16 buffer
 // rounded, counting into `bad` the values that don't fit fp16.
 void put(detail::Gpu::Batch& batch, int buf, int64_t offset, const float* src, int64_t n, std::atomic<int64_t>& bad) {
@@ -1401,9 +1420,7 @@ Composition composition_scores(const Model& m) {
             if (ids[a].first < ids[b].first) pairs.emplace_back(a, b);
 #ifdef TFI_USE_ACCELERATE
     try {
-        GpuRun r = composition_gpu(m, ids, heads, c, m.weight_format() == WeightFormat::fp16);
-        if (r == GpuRun::Overflow) r = composition_gpu(m, ids, heads, c, false);
-        if (r == GpuRun::Done) return c;
+        if (done_on_gpu(m, [&](bool half) { return composition_gpu(m, ids, heads, c, half); })) return c;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
@@ -1739,9 +1756,7 @@ Tensor ov_copying_scores(const Model& m, int64_t max_tokens) {
 #ifdef TFI_USE_ACCELERATE
     try {
         Tensor out({L, H}, kNaN);
-        GpuRun r = ov_copying_gpu(m, max_tokens, out, m.weight_format() == WeightFormat::fp16);
-        if (r == GpuRun::Overflow) r = ov_copying_gpu(m, max_tokens, out, false);
-        if (r == GpuRun::Done) return out;
+        if (done_on_gpu(m, [&](bool half) { return ov_copying_gpu(m, max_tokens, out, half); })) return out;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
@@ -1767,9 +1782,7 @@ Tensor ov_pair_copying_scores(const Model& m, int64_t max_tokens) {
 #ifdef TFI_USE_ACCELERATE
     try {
         Tensor out({N, N}, kNaN);
-        GpuRun r = ov_pair_copying_gpu(m, max_tokens, ids, out, m.weight_format() == WeightFormat::fp16);
-        if (r == GpuRun::Overflow) r = ov_pair_copying_gpu(m, max_tokens, ids, out, false);
-        if (r == GpuRun::Done) return out;
+        if (done_on_gpu(m, [&](bool half) { return ov_pair_copying_gpu(m, max_tokens, ids, out, half); })) return out;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }

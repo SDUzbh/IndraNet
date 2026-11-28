@@ -27,8 +27,13 @@ With fp16 weights the CPU still computes in float32: a model gives, bit for bit,
 holding the same rounded values give. On the GPU its matrix multiplies take fp16 inputs (the
 activations rounded to fp16, sums in float32), several times faster, with errors around 1e-3
 relative, and so does attention (queries, keys, values and attention weights in fp16), except when
-the attention pattern is captured or gradients are taken; a run with a value beyond fp16's range is
+the attention pattern is captured or gradients are taken. Gradient passes multiply in float32, but for fitting a
+Jacobian lens ([methods.md](methods.md#jacobian-lens)). A run with a value beyond fp16's range is
 repeated with float32 inputs. Weights in float32 always multiply in float32.
+
+Those fallbacks don't change results, but they take longer. Every `indra` command ends with a note when some
+of its GPU runs fell back, and advises `--fp32` when most did. From code, `HalfWatch` (C++) counts them for
+one computation, and `Model.half_counts` (Python) since the model was loaded.
 
 The KV cache of an fp16 model holds its keys and values in fp16 too. A value beyond fp16's range
 (above 65,504 in size) can't be kept: it is cut off to ±65,504, which can change the output by far

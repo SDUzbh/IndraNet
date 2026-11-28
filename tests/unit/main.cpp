@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
         std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", name.c_str());
     };
     run("core", "json", test_json);
+    run("core", "safetensors written = read back", test_save_safetensors);
+    run("core", "messages about limited precision", test_numeric_messages);
     run("core", "reshape + linear", test_reshape_and_linear);
     run("core", "matmul", test_matmul);
     for (const auto& [name, cfg] : configs()) {
@@ -76,6 +78,8 @@ int main(int argc, char** argv) {
         run("analysis", "mean ablation has no future leak: " + name, [&] { test_mean_ablation(m); });
         run("grad", "gradients = finite differences: " + name, [&] { test_gradients(m); });
         run("grad", "attribution patching: " + name, [&] { test_attribution_patching(m); });
+        run("grad", "pull back: stacked directions = one at a time: " + name, [&] { test_pull_back(m); });
+        run("grad", "Jacobian lens: fit, file, checkpoint, vectors, apply: " + name, [&] { test_jacobian_lens(m); });
         run("grad", "mixed patching: " + name, [&] { test_mixed_patching(m); });
         if (cfg.kv_heads() == cfg.n_heads)
             run("analysis", "composition = direct: " + name, [&] { test_composition_matches_direct(m); });
@@ -127,6 +131,7 @@ int main(int argc, char** argv) {
         });
         run("fp16", "fp16 weights: gradients, attribution, mixed, circuits: " + name, [&] {
             test_gradients(m16);
+            test_jacobian_lens(m16);
             test_attribution_patching(m16);
             test_mixed_patching(m16);
             test_circuits_fast_paths(m16);
@@ -248,6 +253,16 @@ int main(int argc, char** argv) {
         run("gpu",
             "run_with_gradients on the GPU = CPU: every hook point, every row's logits, editing hooks (macOS): " + name,
             [&] { test_gpu_run_with_gradients(random_model(cfg, 58), 9); });
+    for (const auto& [name, cfg] : gpu_block_configs())
+        for (const WeightFormat f : {WeightFormat::fp32, WeightFormat::fp16})
+            run("gpu",
+                std::format("pull back on the GPU = CPU{} (macOS): {}", f == WeightFormat::fp16 ? ", fp16" : "", name),
+                [&] { test_gpu_pull_back(random_model(cfg, 61, f), 9); });
+    run("gpu", "pull back on the GPU = CPU: long sequences (macOS)", [&] {
+        for (const auto& [name, cfg] : long_attention_configs()) test_gpu_pull_back(random_model(cfg, 62), 48);
+    });
+    run("gpu", "fp16 back-multiplies on the GPU (macOS)", test_gpu_half_linear_t);
+    run("gpu", "fp16 runs done in float32 are counted (macOS)", test_gpu_half_counts);
     run("gpu", "run_with_gradients on the GPU = CPU: long sequences, editing hooks (macOS)", [&] {
         for (const auto& [name, cfg] : long_attention_configs()) test_gpu_run_with_gradients(random_model(cfg, 59), 48);
     });
@@ -267,6 +282,8 @@ int main(int argc, char** argv) {
     run("analysis", "NaN never matches", test_nan_never_matches);
     run("analysis", "patch gap threshold", test_patch_gap_threshold);
     run("analysis", "per-layer head counts", test_heterogeneous_heads);
+    run("grad", "Jacobian lens: several layers",
+        [] { test_jacobian_lens(random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 64)); });
     run("grad", "attribution patching exact when linear", test_attribution_exact_when_linear);
     if (selected == 0) {  // a typo in --filter must not pass as a clean run
         std::fprintf(stderr, "no tests match\n");

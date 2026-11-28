@@ -36,6 +36,7 @@
 #include "text/unicode.h"          // internal: UTF-8, categories, NFC
 #include "tfi/analysis.h"
 #include "tfi/generate.h"
+#include "tfi/jlens.h"
 #include "tfi/json.h"
 #include "tfi/model.h"
 #include "tfi/runtime.h"

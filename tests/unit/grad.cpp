@@ -141,3 +141,217 @@ void test_mixed_patching(const Model& m) {
         check_mixed(mixed_patch_heads(m, clean, corrupt, pos, 1, -1, verify), atp, exact, verify, -1);
     CHECK_THROWS(mixed_patch_heads(m, clean, corrupt, pos, 1, -1, -1));
 }
+// Model::pull_back on the CPU: several directions together = one at a time (kPullBackRows rows at once); with one
+// valid position and one direction, the gradient at that position of run_with_gradients' backward pass; results added
+// to what is there, and scaled.
+void test_pull_back(const Model& m) {
+    const int64_t d = m.cfg().d_model, L = m.cfg().n_layers, T = 12, N = 100;  // more than one group: 85 copies of 12
+    const Tokens t = seq(T, 4);
+    std::mt19937_64 rng(3);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    Tensor U({N, d});
+    for (float& v : U.data) v = normal(rng);
+    std::vector<int64_t> layers = {0};
+    if (L > 1) layers.push_back(L - 1);  // the last block's own output: the direction itself
+    set_device(Device::Cpu);
+    const std::vector<Tensor> zero(layers.size(), Tensor({N, d}));
+    std::vector<Tensor> all = zero;
+    m.pull_back(t, U, 3, T - 1, layers, all, {});
+    if (L > 1) check_close(all[1], U);
+    for (const int64_t n : {int64_t(0), int64_t(84), int64_t(85), N - 1}) {
+        Tensor u({1, d}, std::vector<float>(U.ptr() + n * d, U.ptr() + (n + 1) * d));
+        std::vector<Tensor> one(layers.size(), Tensor({1, d}));
+        m.pull_back(t, u, 3, T - 1, layers, one, {});
+        for (size_t i = 0; i < layers.size(); ++i)
+            check_close(Tensor({1, d}, std::vector<float>(all[i].ptr() + n * d, all[i].ptr() + (n + 1) * d)), one[i]);
+    }
+    std::vector<Tensor> more = all;
+    m.pull_back(t, U, 3, T - 1, layers, more, {.scale = 0.5f});
+    for (size_t i = 0; i < layers.size(); ++i) check_close(more[i], scale(all[i], 1.5f));
+    // Positions from `last` on change nothing.
+    Tokens other = t;
+    other.back() = (other.back() + 1) % m.cfg().vocab_size;
+    std::vector<Tensor> same = zero;
+    m.pull_back(other, U, 3, T - 1, layers, same, {});
+    for (size_t i = 0; i < layers.size(); ++i) CHECK(same_values(same[i], all[i]));
+    std::vector<Tensor> bad = zero;
+    CHECK_THROWS(m.pull_back(t, U, 3, T + 1, layers, bad, {}));
+    CHECK_THROWS(m.pull_back(t, U, 3, 3, layers, bad, {}));
+    CHECK_THROWS(m.pull_back(t, Tensor({N, d + 1}), 3, 5, layers, bad, {}));
+    CHECK_THROWS(m.pull_back(t, U, 3, 5, {L}, bad, {}));
+    set_device(Device::Both);
+}
+
+// The Jacobian lens: fitting, the file, checkpoints, merging, tokens' vectors, applying.
+void test_jacobian_lens(const Model& m) {
+    const int64_t d = m.cfg().d_model, L = m.cfg().n_layers, V = m.cfg().vocab_size;
+    if (L < 2) return;
+    const std::string path = std::format("/tmp/tfi_unit_jlens_{}.safetensors", ::getpid()), ck = path + ".ck";
+    std::remove(ck.c_str());
+    std::vector<Tokens> prompts = {seq(12, 1), seq(4, 2), seq(9, 3), seq(12, 5)};  // the second is too short
+    JacobianLensOptions o;
+    o.skip_first = 3;
+    o.max_len = 10;
+    const JacobianLens lens = fit_jacobian_lens(m, prompts, o);
+    CHECK(lens.n_prompts == 3 && std::ssize(lens.layers) == L - 1 && lens.d_model() == d);
+    auto equal = [&](const JacobianLens& a, const JacobianLens& b, double tol) {
+        CHECK(a.layers == b.layers && a.n_prompts == b.n_prompts && a.n_layers == b.n_layers);
+        for (size_t i = 0; i < std::min(a.J.size(), b.J.size()); ++i) {
+            const Tensor x = a.J[i].to_tensor(), y = b.J[i].to_tensor();
+            CHECK(max_abs_diff(x, y) <= tol * std::max(1.f, max_abs(y)));
+        }
+    };
+    // The file: every bit in float32; rounded in fp16.
+    lens.save(path, true);
+    equal(JacobianLens::load(path), lens, 0);
+    lens.save(path);
+    const JacobianLens half = JacobianLens::load(path);
+    CHECK(half.J[0].is_fp16());
+    equal(half, lens, 5e-4);
+    half.save(path, true);  // fp16 values kept in float32
+    equal(JacobianLens::load(path), half, 0);
+    // A checkpoint: stopped after two prompts and resumed = all at once; not with other prompts or options.
+    JacobianLensOptions c = o;
+    c.checkpoint = ck;
+    c.checkpoint_seconds = 0;
+    struct Stop {};
+    c.progress = [](int64_t done, int64_t) {
+        if (done == 2) throw Stop{};
+    };
+    bool stopped = false;
+    try {
+        fit_jacobian_lens(m, prompts, c);
+    } catch (const Stop&) { stopped = true; }
+    CHECK(stopped);
+    int64_t calls = 0;
+    c.progress = [&](int64_t, int64_t) { ++calls; };
+    equal(fit_jacobian_lens(m, prompts, c), lens, 0);
+    CHECK(calls == 2);
+    std::vector<Tokens> others = prompts;
+    others[0][0] = (others[0][0] + 1) % V;
+    CHECK_THROWS(fit_jacobian_lens(m, others, c));
+    JacobianLensOptions c2 = c;
+    c2.skip_first = 2;
+    CHECK_THROWS(fit_jacobian_lens(m, prompts, c2));
+    CHECK_THROWS(fit_jacobian_lens(random_model(m.cfg(), 999), prompts, c));
+    std::remove(ck.c_str());
+    // Merged from parts = all at once.
+    equal(JacobianLens::merge({fit_jacobian_lens(m, {prompts[0], prompts[1]}, o),
+                               fit_jacobian_lens(m, {prompts[2], prompts[3]}, o)}),
+          lens, 1e-5);
+    // Tokens' vectors: rows of W_U J, without the lens and from it.
+    const Tensor vec = jacobian_token_vectors(m, prompts, {7, 3}, o);
+    CHECK(vec.shape == (Shape{L - 1, 2, d}));
+    for (int64_t l = 0; l < L - 1; ++l) {
+        const Tensor want = lens.token_vector(m, l, 3);
+        const Tensor got({d}, std::vector<float>(vec.ptr() + (2 * l + 1) * d, vec.ptr() + (2 * l + 2) * d));
+        CHECK(max_abs_diff(got, want) <= tol_for(m, 1e-4) * std::max(1.f, max_abs(want)));
+    }
+    // Applying: the last stage is the model's output; each other one decodes J h; with J = the identity, the
+    // logit lens at the same hook point.
+    const Tokens t = prompts[0];
+    const auto entries = jacobian_lens(m, lens, t, 6, 5, 3);
+    CHECK(std::ssize(entries) == L && entries.back().stage == std::format("L{}", L - 1));
+    ActivationCache cache;
+    m.run_with_cache(t, cache, [](const std::string& n) { return n.ends_with("hook_resid_post"); });
+    const Tensor& h = cache.at("blocks.0.hook_resid_post");
+    const Tensor row({1, d}, std::vector<float>(h.ptr() + 6 * d, h.ptr() + 7 * d));
+    const Tensor logits = m.logits_from_final(m.final_norm(lens.transport(0, row)));
+    CHECK(entries[0].top_tokens == topk(std::span<const float>(logits.ptr(), static_cast<size_t>(V)), 3));
+    CHECK(std::fabs(std::log(entries[0].target_prob) - log_softmax_at(logits.row_view(0), 5)) < 1e-3);
+    JacobianLens id = lens;
+    Tensor I({d, d});
+    for (int64_t i = 0; i < d; ++i) I.data[i * d + i] = 1.f;
+    for (Weight& J : id.J) J = Weight(I);
+    const auto plain = logit_lens(m, t, 6, 5, 3);
+    const auto same = jacobian_lens(m, id, t, 6, 5, 3);
+    for (const LensEntry& e : same)
+        for (const LensEntry& p : plain)
+            if (p.stage == e.stage + (m.layer_cfg(std::stoll(e.stage.substr(1))).has_mlp() ? ".mlp" : ".attn")) {
+                CHECK(p.top_tokens == e.top_tokens);
+                CHECK_NEAR(p.target_prob, e.target_prob, 1e-5);
+            }
+    // A prompt whose Jacobian isn't finite (a token's embedding is NaN) is left out, and counted; as if it weren't
+    // there. Not when the token is the last one, which no valid position sees.
+    {
+        std::map<std::string, Tensor> w;
+        for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
+        const int64_t tk = 11;
+        for (int64_t j = 0; j < d; ++j) w.at("embed.weight").data[tk * d + j] = std::numeric_limits<float>::quiet_NaN();
+        const Model bad(m.cfg(), w, m.weight_format());
+        std::vector<Tokens> clean = prompts;
+        for (Tokens& t : clean)
+            for (int64_t& x : t) x = x == tk ? tk + 1 : x;
+        std::vector<Tokens> with_nan = clean, with_last = clean;
+        with_nan.insert(with_nan.begin() + 1, Tokens(clean[0].size(), tk));
+        with_last[2].back() = tk;  // 9 tokens: not cut
+        JacobianLensReport r;
+        JacobianLensOptions n = o;
+        n.report = &r;
+        const JacobianLens want = fit_jacobian_lens(bad, clean, n);
+        CHECK(r.non_finite == 0 && r.too_short == 1);
+        equal(fit_jacobian_lens(bad, with_nan, n), want, 0);
+        CHECK(r.non_finite == 1 && r.too_short == 1);
+        equal(fit_jacobian_lens(bad, with_last, n), want, 0);
+        CHECK(r.non_finite == 0);
+        // The count survives a checkpoint.
+        JacobianLensOptions c3 = n;
+        c3.checkpoint = ck;
+        c3.checkpoint_seconds = 0;
+        c3.progress = [](int64_t done, int64_t) {
+            if (done == 3) throw Stop{};
+        };
+        try {
+            fit_jacobian_lens(bad, with_nan, c3);
+        } catch (const Stop&) {}
+        c3.progress = nullptr;
+        equal(fit_jacobian_lens(bad, with_nan, c3), want, 0);
+        CHECK(r.non_finite == 1 && r.too_short == 1);
+        std::remove(ck.c_str());
+        CHECK_THROWS(fit_jacobian_lens(bad, {with_nan[1], seq(4, 2)}, n));
+        CHECK(r.non_finite == 1 && r.too_short == 1);
+    }
+    // A value beyond fp16's range keeps its matrix in float32, and says so; a file with a NaN is refused.
+    JacobianLens large = lens;
+    Tensor big = lens.J[0].to_tensor();
+    big.data[1] = 1e6f;
+    large.J[0] = Weight(big);
+    CHECK(large.save(path) == (std::vector<int64_t>{0}) && lens.save(path).empty());
+    large.save(path);
+    CHECK(same_values(JacobianLens::load(path).J[0].to_tensor(), big));
+    big.data[1] = std::numeric_limits<float>::quiet_NaN();
+    save_safetensors(path, {{"J.0", "F32", {d, d}, big.ptr()}}, {{"format", "indranet-jlens"}});
+    CHECK_THROWS(JacobianLens::load(path));
+    // Refused: no valid position, layers that don't exist, another model's lens, not a lens file.
+    CHECK_THROWS(fit_jacobian_lens(m, {seq(4, 2)}, o));
+    o.layers = {L - 1};
+    CHECK_THROWS(fit_jacobian_lens(m, prompts, o));
+    JacobianLens wrong = lens;
+    wrong.n_layers = L + 1;
+    CHECK_THROWS(jacobian_lens(m, wrong, t, 6));
+    CHECK_THROWS(jacobian_lens(m, lens, t, std::ssize(t)));
+    CHECK_THROWS(lens.at(L));
+    save_safetensors(path, {{"J.0", "F32", {d, d}, I.ptr()}}, {{"format", "other"}});
+    CHECK_THROWS(JacobianLens::load(path));
+    std::remove(path.c_str());
+}
+
+// save_safetensors: what load_safetensors reads back, metadata with characters JSON escapes, and nothing left behind
+// when the file can't be written.
+void test_save_safetensors() {
+    const std::string path = std::format("/tmp/tfi_unit_save_{}.safetensors", ::getpid());
+    const Tensor a({2, 3}, {1.f, -2.f, 3.5f, 0.f, 1e-30f, -1e30f});
+    const std::vector<uint16_t> h = {0x3C00, 0xC000};  // 1, -2
+    const std::map<std::string, std::string> meta = {{"k", "a \"quoted\" \\ line\nbreak"}, {"empty", ""}};
+    save_safetensors(path, {{"a", "F32", a.shape, a.ptr()}, {"h", "F16", {2}, h.data()}, {"none", "F32", {0}, nullptr}},
+                     meta);
+    const SafeTensors f = load_safetensors(path);
+    CHECK(f.metadata == meta);
+    CHECK(same_values(f.tensors.at("a"), a));
+    CHECK(f.tensors.at("h").data == (std::vector<float>{1.f, -2.f}));
+    CHECK(f.tensors.at("none").numel() == 0);
+    CHECK_THROWS(save_safetensors(path, {{"x", "I8", {1}, h.data()}}, {}));
+    CHECK(load_safetensors(path).tensors.size() == 3);  // the failed write left the file as it was
+    CHECK_THROWS(save_safetensors("/nonexistent/folder/x.safetensors", {}, {}));
+    std::remove(path.c_str());
+}

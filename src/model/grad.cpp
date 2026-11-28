@@ -4,12 +4,15 @@
 // pass reads them from the cache and recomputes the few intermediates that are not hook points
 // (pre-norm values, pre-softcap scores, the MLP's up projection). Only activation gradients are
 // computed, no weight gradients, so it costs about as much as one forward pass.
+#include <algorithm>
 #include <cmath>
 #include <format>
 #include <stdexcept>
 
 #include "model/model_impl.h"
 #include "model/ops.h"
+#include "model/placement.h"
+#include "support/parallel.h"
 #include "support/vmath.h"
 #include "tfi/model.h"
 
@@ -165,10 +168,24 @@ struct Backward {
     const ActivationCache& a;
     ActivationCache& grads;
     const NameFilter& filter;
+    // Gradients of this many functions of the same forward pass at once, their rows stacked (copies * T, width):
+    // the linear layers then multiply larger matrices. (pull_back; hook points inside attention are not reported.)
+    int64_t copies = 1;
 
     const Tensor& act(const std::string& name) const { return a.at(name); }
     void report(const std::string& name, const Tensor& g) const {
         if (!filter || filter(name)) grads[name] = g;
+    }
+    // A (T, width) value of the forward pass against the stacked gradients: each function's rows read the same.
+    Tensor stacked(Tensor t) const {
+        if (copies == 1) return t;
+        Tensor out({copies * t.shape[0], t.shape[1]});
+        for (int64_t c = 0; c < copies; ++c) std::ranges::copy(t.data, out.ptr() + c * t.numel());
+        return out;
+    }
+    Tensor norm_bwd(const std::string& prefix, const ModelConfig& c, const Tensor& x, const Tensor& dy) const {
+        if (c.norm == "none") return dy;
+        return copies == 1 ? norm_backward(m, prefix, c, x, dy) : norm_backward(m, prefix, c, stacked(x), dy);
     }
 
     // dL/d(attention input) from dL/d(attention output before any sandwich norm), (T, d_model).
@@ -179,7 +196,7 @@ struct Backward {
         const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim(), T = q.shape[1];
 
         Tensor dz = linear_backward(dout, m.weight(p + "o_proj.weight"));  // (T, H*D)
-        report(p + "hook_z", dz.reshape({T, H, D}));
+        if (copies == 1) report(p + "hook_z", dz.reshape({T, H, D}));
         Tensor q0, k0;  // the projections before qk_norm
         const Tensor& x = act(layer_prefix(layer) + "hook_attn_in");
         if (c.qk_norm) {
@@ -188,12 +205,27 @@ struct Backward {
             k0 = detail::split_heads(linear(x, m.weight(p + "k_proj.weight"), m.weight_or_null(p + "k_proj.bias")), Hkv,
                                      D);
         }
-        const detail::AttentionGrads g = detail::attention_backward(
-            m, layer, dz, q, act(p + "hook_k"), act(p + "hook_v"), act(p + "hook_pattern"), &q0, &k0);
-        report(p + "hook_pattern", g.pattern);
-        report(p + "hook_q", g.q);
-        report(p + "hook_k", g.k);
-        report(p + "hook_v", g.v);
+        const Tensor &k = act(p + "hook_k"), &v = act(p + "hook_v"), &P = act(p + "hook_pattern");
+        detail::AttentionGrads g;
+        if (copies == 1) {
+            g = detail::attention_backward(m, layer, dz, q, k, v, P, &q0, &k0);
+            report(p + "hook_pattern", g.pattern);
+            report(p + "hook_q", g.q);
+            report(p + "hook_k", g.k);
+            report(p + "hook_v", g.v);
+        } else {
+            g.q_proj = Tensor({copies * T, H * D});
+            g.k_proj = Tensor({copies * T, Hkv * D});
+            g.v_proj = Tensor({copies * T, Hkv * D});
+            detail::parallel_for(copies, [&](int64_t i) {
+                const float* src = dz.ptr() + i * T * H * D;
+                const Tensor dzi({T, H * D}, std::vector<float>(src, src + T * H * D));
+                const detail::AttentionGrads gi = detail::attention_backward(m, layer, dzi, q, k, v, P, &q0, &k0);
+                std::ranges::copy(gi.q_proj.data, g.q_proj.ptr() + i * T * H * D);
+                std::ranges::copy(gi.k_proj.data, g.k_proj.ptr() + i * T * Hkv * D);
+                std::ranges::copy(gi.v_proj.data, g.v_proj.ptr() + i * T * Hkv * D);
+            });
+        }
         Tensor dx = linear_backward(g.q_proj, m.weight(p + "q_proj.weight"));
         add_(dx, linear_backward(g.k_proj, m.weight(p + "k_proj.weight")));
         add_(dx, linear_backward(g.v_proj, m.weight(p + "v_proj.weight")));
@@ -210,6 +242,7 @@ struct Backward {
         const Tensor& pre = act(p + "hook_pre");
         Tensor dact = pre;
         detail::activation_grad_(dact, fn);
+        dact = stacked(std::move(dact));
         if (c.mlp == "mlp") {
             Tensor dpre = mul(dpost, dact);
             report(p + "hook_pre", dpre);
@@ -220,7 +253,8 @@ struct Backward {
         const Tensor up = linear(x, m.weight(p + "up.weight"), m.weight_or_null(p + "up.bias"));
         Tensor activated = pre;
         detail::activate_(activated, fn);
-        Tensor dpre = mul(mul(dpost, up), dact);
+        activated = stacked(std::move(activated));
+        Tensor dpre = mul(mul(dpost, stacked(up)), dact);
         report(p + "hook_pre", dpre);
         Tensor dx = linear_backward(dpre, m.weight(p + "gate.weight"));
         add_(dx, linear_backward(mul(dpost, activated), m.weight(p + "up.weight")));
@@ -236,14 +270,14 @@ struct Backward {
         const int64_t T = z.shape[0];
         const Tensor raw =
             linear(z.reshape({T, -1}), m.weight(p + "o_proj.weight"), m.weight_or_null(p + "o_proj.bias"));
-        return norm_backward(m, layer_prefix(layer) + "ln1_post", c, raw, g);
+        return norm_bwd(layer_prefix(layer) + "ln1_post", c, raw, g);
     }
     Tensor sandwich_mlp(int64_t layer, const Tensor& g) const {
         const ModelConfig& c = m.layer_cfg(layer);
         if (c.norm_position != "sandwich") return g;
         const std::string p = layer_prefix(layer) + "mlp.";
         const Tensor raw = linear(act(p + "hook_post"), m.weight(p + "down.weight"), m.weight_or_null(p + "down.bias"));
-        return norm_backward(m, layer_prefix(layer) + "ln2_post", c, raw, g);
+        return norm_bwd(layer_prefix(layer) + "ln2_post", c, raw, g);
     }
 
     // dL/d(hook_resid_pre) from dL/d(hook_resid_post), mirroring Model::block.
@@ -269,10 +303,10 @@ struct Backward {
 
         if (c.parallel_residual) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
             Tensor g_x = g_post;    // copy: g_mid is g_post, and g_x accumulates every path
-            if (c.has_mlp()) add_(g_x, norm_backward(m, p + "ln2", c, x, mlp_branch(g_post)));
+            if (c.has_mlp()) add_(g_x, norm_bwd(p + "ln2", c, x, mlp_branch(g_post)));
             report(p + "hook_resid_mid", g_post);
             const Tensor d_attn_in = attn_branch(g_post);
-            add_(g_x, post ? d_attn_in : norm_backward(m, p + "ln1", c, x, d_attn_in));
+            add_(g_x, post ? d_attn_in : norm_bwd(p + "ln1", c, x, d_attn_in));
             report(p + "hook_resid_pre", g_x);
             return g_x;
         }
@@ -281,16 +315,16 @@ struct Backward {
         Tensor g_mid = g_post;
         if (c.has_mlp()) {
             Tensor g_raw = g_post;  // gradient of mid + mlp_out
-            if (post) g_raw = norm_backward(m, p + "ln2", c, add(mid, act(p + "hook_mlp_out")), g_post);
+            if (post) g_raw = norm_bwd(p + "ln2", c, add(mid, act(p + "hook_mlp_out")), g_post);
             const Tensor d_mlp_in = mlp_branch(g_raw);
             g_mid = g_raw;
-            add_(g_mid, post ? d_mlp_in : norm_backward(m, p + "ln2", c, mid, d_mlp_in));
+            add_(g_mid, post ? d_mlp_in : norm_bwd(p + "ln2", c, mid, d_mlp_in));
         }
         report(p + "hook_resid_mid", g_mid);
         Tensor g_x = g_mid;  // gradient of x + attn_out
-        if (post) g_x = norm_backward(m, p + "ln1", c, add(x, act(p + "hook_attn_out")), g_mid);
+        if (post) g_x = norm_bwd(p + "ln1", c, add(x, act(p + "hook_attn_out")), g_mid);
         const Tensor d_attn_in = attn_branch(g_x);
-        add_(g_x, post ? d_attn_in : norm_backward(m, p + "ln1", c, x, d_attn_in));
+        add_(g_x, post ? d_attn_in : norm_bwd(p + "ln1", c, x, d_attn_in));
         report(p + "hook_resid_pre", g_x);
         return g_x;
     }
@@ -328,6 +362,56 @@ Tensor Model::run_with_gradients(const Tokens& tokens, const std::function<Tenso
     if (cfg_.embedding_positional()) bw.report("hook_pos_embed", g);
     if (acts) *acts = std::move(cache);
     return logits;
+}
+
+void Model::pull_back(const Tokens& sequence, const Tensor& U, int64_t first, int64_t last,
+                      const std::vector<int64_t>& layers, std::vector<Tensor>& into,
+                      const detail::PullBackOptions& opt) const {
+    const int64_t d = cfg_.d_model, N = U.dim() == 2 ? U.shape[0] : 0, L = cfg_.n_layers;
+    if (U.dim() != 2 || U.shape[1] != d)
+        throw std::invalid_argument("pull_back: directions must be (N, d_model), got " + shape_str(U.shape));
+    if (first < 0 || last > std::ssize(sequence) || first >= last)
+        throw std::invalid_argument(std::format("pull_back: positions [{}, {}) of {}", first, last, sequence.size()));
+    if (into.size() != layers.size()) throw std::invalid_argument("pull_back: one result per layer");
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i] < 0 || layers[i] >= L) throw std::out_of_range("pull_back: layer out of range");
+        if (into[i].shape != Shape{N, d}) throw std::invalid_argument("pull_back: results must be (N, d_model)");
+    }
+    if (N == 0 || layers.empty()) return;
+    const Tokens tokens(sequence.begin(), sequence.begin() + last);  // causal: later positions change nothing
+    const int64_t T = last;
+    const int64_t bottom = *std::ranges::min_element(layers);  // blocks above it are all the backward pass crosses
+    const float scale = opt.scale / static_cast<float>(last - first);
+    if (detail::pull_back_on_gpu(*this, tokens, U, first, last, layers, scale, into, opt)) return;
+
+    ActivationCache cache;
+    run_with_cache(tokens, cache, [&](const std::string& name) {
+        return name.starts_with("blocks.") && std::stoll(name.substr(7)) > bottom;
+    });
+    ActivationCache grads;
+    const NameFilter none = [](const std::string&) { return false; };
+    const int64_t per = std::max<int64_t>(1, detail::kPullBackRows / T);
+    for (int64_t n0 = 0; n0 < N; n0 += per) {
+        const int64_t C = std::min(per, N - n0);
+        Tensor g({C * T, d});
+        for (int64_t c = 0; c < C; ++c)
+            for (int64_t t = first; t < last; ++t)
+                std::copy_n(U.ptr() + (n0 + c) * d, d, g.ptr() + (c * T + t) * d);
+        const Backward bw{*this, cache, grads, none, C};
+        for (int64_t l = L - 1; l >= bottom; --l) {  // g: the gradient at block l's output
+            for (size_t i = 0; i < layers.size(); ++i) {
+                if (layers[i] != l) continue;
+                for (int64_t c = 0; c < C; ++c) {
+                    float* row = into[i].ptr() + (n0 + c) * d;
+                    for (int64_t t = first; t < last; ++t) {
+                        const float* src = g.ptr() + (c * T + t) * d;
+                        for (int64_t j = 0; j < d; ++j) row[j] += scale * src[j];
+                    }
+                }
+            }
+            if (l > bottom) g = bw.block(l, g);
+        }
+    }
 }
 
 }  // namespace tfi

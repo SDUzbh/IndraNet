@@ -17,7 +17,7 @@ import json
 import struct
 import warnings
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 import torch
 from torch import Tensor
@@ -160,12 +160,42 @@ def hook_gradients(model: DecoderLM, tokens: Tensor, pos: int, target: int, othe
     return grads
 
 
+def residual_jacobians(model: DecoderLM, tokens: Tensor, skip_first: int) -> List[Tensor]:
+    """The Jacobian lens's estimator on one sequence: for each block ``l`` but the last, J (d_model, d_model) whose row
+    ``i`` is the gradient of the sum over positions ``skip_first .. T - 2`` of the last block's output ``i`` with
+    respect to block ``l``'s output, averaged over those same positions. J-lens: logits = unembed(norm(J h))."""
+    L, T = len(model.blocks), tokens.shape[-1]
+    acts: Dict[int, Tensor] = {}
+
+    def keep(layer):
+        def hook(module, args, out):
+            acts[layer] = out if out.requires_grad else out.requires_grad_()
+        return hook
+
+    handles = [b.hook_resid_post.register_forward_hook(keep(i)) for i, b in enumerate(model.blocks)]
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.enable_grad():
+            model(tokens.reshape(1, T))
+            valid = slice(skip_first, T - 1)
+            final = acts[L - 1][0, valid].sum(0)
+            rows = [torch.autograd.grad(final[i], [acts[l] for l in range(L - 1)], retain_graph=True)
+                    for i in range(final.shape[0])]
+    finally:
+        for h in handles:
+            h.remove()
+        model.train(was_training)
+    return [torch.stack([r[l][0, valid].mean(0) for r in rows]).detach().float() for l in range(L - 1)]
+
+
 def export_reference(model: DecoderLM, tokens: Tensor, path: Union[str, Path],
-                     metric: Optional[Sequence[int]] = None) -> None:
+                     metric: Optional[Sequence[int]] = None, jacobian: Optional[int] = None) -> None:
     """Write tokens, logits and every hook activation for one sequence, for golden tests.
 
     With ``metric=(pos, target, other)`` also write each hook point's gradient of that metric
-    (see ``hook_gradients``) as ``grad.<name>``.
+    (see ``hook_gradients``) as ``grad.<name>``. With ``jacobian=skip_first`` also write the Jacobian lens's
+    matrix of each block but the last (``residual_jacobians``) as ``jac.<layer>``.
     """
     if tokens.dim() == 1:
         tokens = tokens[None]
@@ -188,4 +218,8 @@ def export_reference(model: DecoderLM, tokens: Tensor, path: Union[str, Path],
         for name, g in hook_gradients(model, tokens, pos, target, other).items():
             tensors[f"grad.{name}"] = g
         meta["metric"] = json.dumps([pos, target, other])
+    if jacobian is not None:
+        for layer, J in enumerate(residual_jacobians(model, tokens, jacobian)):
+            tensors[f"jac.{layer}"] = J
+        meta["jacobian"] = str(jacobian)
     save_safetensors(tensors, path, meta)

@@ -188,6 +188,16 @@ kernel void copy_k(device const float* x [[buffer(0)]], device float* y [[buffer
     if (i < n) y[i] = x[i];
 }
 
+// y (S, d): for each segment of T consecutive rows of x, the sum of its rows first .. last - 1.
+struct SegSumArgs { uint T, first, last, d; };
+kernel void segment_sum_k(device const float* x [[buffer(0)]], device float* y [[buffer(1)]],
+                          constant SegSumArgs& a [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+    device const float* col = x + ulong(at.y) * a.T * a.d + at.x;
+    float t = 0;
+    for (uint r = a.first; r < a.last; ++r) t += col[ulong(r) * a.d];
+    y[at.y * a.d + at.x] = t;
+}
+
 // rows of keys or values (rows, heads * D) into a cache (heads, cap, D) at positions start, start + 1, ...
 struct KvArgs { uint rows, heads, D, cap, start; };
 template <typename PT>
@@ -1330,11 +1340,18 @@ struct Gpu::Impl {
         pool.erase(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(n));
     }
 
+    std::atomic<int64_t> half_runs{0}, half_fell_back{0};  // Gpu::half_counts
+    void count_half(bool fell_back) {
+        half_runs += 1;
+        half_fell_back += fell_back;
+    }
+
     // Gpu::Seq's kernels, compiled on first use.
     std::once_flag kernels_once;
     id<MTLComputePipelineState> kv_append_k, attn_split_k, attn_combine_k;
     // ... with earlier positions' keys and values in fp16 (a KV cache kept in fp16), and the rounding to it
     id<MTLComputePipelineState> kv_append_k_h, attn_k_h, attn_split_k_h, round_half_k;
+    id<MTLComputePipelineState> segment_sum_k;
     id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
         block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_delta_k, attn_bwd_dq_k, attn_bwd_dkv_k,
         attn_pattern_k, attn_apply_k, attn_dpattern_k, attn_dscore_k, attn_apply_t_k;
@@ -1431,6 +1448,7 @@ struct Gpu::Impl {
                 glu_k = make("glu_k");
                 add_k = make("add_k");
                 copy_k = make("copy_k");
+                segment_sum_k = make("segment_sum_k");
                 kv_append_k = make("kv_append_k");
                 kv_append_k_h = make("kv_append_k_h");
                 round_half_k = make("round_half_k");
@@ -1487,6 +1505,9 @@ bool gpu_attention_backward_accelerated(Gpu& gpu, int64_t D) {
     return g_attn_tensor.load() && gpu.attention_backward_tensor_available(D);
 }
 
+HalfCounts Gpu::half_counts() const { return {impl_->half_runs.load(), impl_->half_fell_back.load()}; }
+void Gpu::count_half(bool fell_back) { impl_->count_half(fell_back); }
+
 Tensor Gpu::linear(const Tensor& x, const Weight& W, const Weight* b, bool fp16) {
     return std::move(linear_many(x, {&W}, {b}, fp16)[0]);
 }
@@ -1527,6 +1548,7 @@ std::vector<Tensor> Gpu::linear_many(const Tensor& x, const std::vector<const We
                 }
             }
             for (size_t i = 0; i < nw; ++i) half[i] = xh && wb[i].half;
+            if (any) g.count_half(!xh);
         }
         for (size_t i = 0; i < nw; ++i) {
             if (half[i] || Ws[i]->numel() == 0) continue;
@@ -1625,7 +1647,8 @@ struct Gpu::Seq::Impl {
             DPattern,
             PatternBwd,
             KvAppend,
-            RoundHalf
+            RoundHalf,
+            SegSum
         } kind;
         int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = 0, j = -1;
         int kb = -1;                        // Attention: each row's start in pk / pv (uint), or none
@@ -1708,6 +1731,28 @@ struct Gpu::Seq::Impl {
         return p;
     }
 
+    // Slot i's first n values as fp16, made on the GPU (once, until something writes the slot).
+    id<MTLBuffer> half_copy(int i, int64_t n) {
+        Slot& s = slot(i);
+        if (half_valid[i]) return s.half;
+        const size_t bytes = static_cast<size_t>(n) * sizeof(__fp16);
+        if (s.half && s.half.length < bytes) {
+            g.release(s.half);
+            s.half = nil;
+        }
+        if (!s.half) s.half = g.acquire(bytes);
+        const uint32_t cnt = u32(n);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.half_k];
+        [e setBuffer:s.buf offset:0 atIndex:0];
+        [e setBuffer:s.half offset:0 atIndex:1];
+        [e setBuffer:flag offset:0 atIndex:2];
+        [e setBytes:&cnt length:sizeof cnt atIndex:3];
+        dispatch(g.half_k, n);
+        half_valid[i] = true;
+        return s.half;
+    }
+
     void encode_linear(const Op& op, bool fp16) {
         const Weight& W = *op.lw;
         const int64_t m = op.rows, n = W.shape[0], k = W.shape[1];
@@ -1719,25 +1764,7 @@ struct Gpu::Seq::Impl {
         const bool half = wb.buf && wb.half;  // fp16 inputs
         id<MTLBuffer> in = slot(op.a).buf;
         if (half) {
-            Slot& s = slot(op.a);
-            if (!half_valid[op.a]) {
-                const size_t bytes = static_cast<size_t>(m * k) * sizeof(__fp16);
-                if (s.half && s.half.length < bytes) {
-                    g.release(s.half);
-                    s.half = nil;
-                }
-                if (!s.half) s.half = g.acquire(bytes);
-                const uint32_t cnt = u32(m * k);
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:g.half_k];
-                [e setBuffer:s.buf offset:0 atIndex:0];
-                [e setBuffer:s.half offset:0 atIndex:1];
-                [e setBuffer:flag offset:0 atIndex:2];
-                [e setBytes:&cnt length:sizeof cnt atIndex:3];
-                dispatch(g.half_k, m * k);
-                half_valid[op.a] = true;
-            }
-            in = s.half;
+            in = half_copy(op.a, m * k);
         } else {
             wb = g.weight_for(W, false);
         }
@@ -1775,19 +1802,24 @@ struct Gpu::Seq::Impl {
     }
 
     // dx (m, k) = dy (m, n) W, W (n, k).
-    void encode_linear_t(const Op& op) {
+    void encode_linear_t(const Op& op, bool fp16) {
         const Weight& W = *op.lw;
         const int64_t m = op.rows, n = W.shape[0], k = W.shape[1];
         need(op.a, m * n);
         need(op.c, m * k);
         if (m == 0 || k == 0) return;
         if (n == 0) throw std::logic_error("Gpu::Seq: linear_t with an empty input");
+        Gpu::Impl::WBuf wb = fp16 ? g.weight_for(W, true) : Gpu::Impl::WBuf{};
+        const bool half = wb.buf && wb.half;  // fp16 inputs
+        id<MTLBuffer> in = slot(op.a).buf;
+        if (half) in = half_copy(op.a, m * n);
+        else wb = g.weight_for(W, false);
         end_compute();
-        MPSMatrixDescriptor* ddy = [MPSMatrixDescriptor matrixDescriptorWithRows:m
-                                                                         columns:n
-                                                                        rowBytes:n * sizeof(float)
-                                                                        dataType:MPSDataTypeFloat32];
-        const Gpu::Impl::WBuf wb = g.weight_for(W, false);
+        MPSMatrixDescriptor* ddy =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:m
+                                                  columns:n
+                                                 rowBytes:n * (half ? sizeof(__fp16) : sizeof(float))
+                                                 dataType:half ? MPSDataTypeFloat16 : MPSDataTypeFloat32];
         MPSMatrixDescriptor* dw =
             [MPSMatrixDescriptor matrixDescriptorWithRows:n
                                                   columns:k
@@ -1798,7 +1830,7 @@ struct Gpu::Seq::Impl {
                                                                          columns:k
                                                                         rowBytes:k * sizeof(float)
                                                                         dataType:MPSDataTypeFloat32];
-        MPSMatrix* mdy = [[MPSMatrix alloc] initWithBuffer:slot(op.a).buf descriptor:ddy];
+        MPSMatrix* mdy = [[MPSMatrix alloc] initWithBuffer:in descriptor:ddy];
         MPSMatrix* mw = [[MPSMatrix alloc] initWithBuffer:wb.buf descriptor:dw];
         MPSMatrix* mdx = [[MPSMatrix alloc] initWithBuffer:slot(op.c).buf descriptor:ddx];
         [mm(m, k, n, false) encodeToCommandBuffer:cmd leftMatrix:mdy rightMatrix:mw resultMatrix:mdx];
@@ -1808,7 +1840,7 @@ struct Gpu::Seq::Impl {
         using enum Op::Kind;
         switch (op.kind) {
             case Linear: encode_linear(op, fp16); break;
-            case LinearT: encode_linear_t(op); break;
+            case LinearT: encode_linear_t(op, fp16); break;
             case NormBwd: {
                 const int64_t d = op.W->numel();
                 need(op.a, op.rows * d);
@@ -2304,6 +2336,21 @@ struct Gpu::Seq::Impl {
                 }
                 break;
             }
+            case SegSum: {  // x a, y c; S rows, segments of n rows, first offset, last offset_y, width D
+                need(op.a, op.rows * op.n * op.D);
+                need(op.c, op.rows * op.D);
+                if (op.rows == 0 || op.D == 0) break;
+                const uint32_t args[4] = {u32(op.n), u32(op.offset), u32(op.offset_y), u32(op.D)};
+                id<MTLComputeCommandEncoder> e = compute();
+                [e setComputePipelineState:g.segment_sum_k];
+                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
+                [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
+                [e setBytes:args length:sizeof args atIndex:2];
+                const NSUInteger tg = std::min<NSUInteger>(256, g.segment_sum_k.maxTotalThreadsPerThreadgroup);
+                [e dispatchThreads:MTLSizeMake(NSUInteger(op.D), NSUInteger(op.rows), 1)
+                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                break;
+            }
             case Add:
             case Copy: {
                 need(op.a, op.n + op.offset);
@@ -2333,6 +2380,8 @@ struct Gpu::Seq::Impl {
         if (op.kind == Op::GluBwd) {
             half_valid[op.d] = false;
             half_valid[op.e] = false;
+        } else if (op.kind == Op::AttentionBwd || op.kind == Op::PatternBwd) {  // delta, dq, dk, dv
+            for (const int i : op.more) half_valid[i] = false;
         } else {
             half_valid[op.kind == Op::Act || op.kind == Op::Glu || op.kind == Op::RoundHalf ? op.a : op.c] = false;
         }
@@ -2486,6 +2535,19 @@ void Gpu::Seq::copy(int x, int y, int64_t n, int64_t x_offset, int64_t y_offset)
     op.n = n;
     op.offset = x_offset;
     op.offset_y = y_offset;
+    impl_->ops.push_back(op);
+}
+
+void Gpu::Seq::segment_sum(int x, int y, int64_t segments, int64_t T, int64_t first, int64_t last, int64_t d) {
+    if (first < 0 || first > last || last > T) throw std::invalid_argument("Gpu::Seq: segment_sum rows out of range");
+    Impl::Op op{Impl::Op::SegSum};
+    op.a = x;
+    op.c = y;
+    op.rows = segments;
+    op.n = T;
+    op.offset = first;
+    op.offset_y = last;
+    op.D = d;
     impl_->ops.push_back(op);
 }
 
@@ -2688,7 +2750,12 @@ void Gpu::Seq::run(bool fp16) {
         std::vector<Impl::Op>& ops;
         ~Clear() { ops.clear(); }
     } clear{s.ops};
-    if (s.attempt(fp16)) s.attempt(false);
+    const bool overflow = s.attempt(fp16);
+    if (fp16 && std::ranges::any_of(s.ops, [](const Impl::Op& op) {
+            return op.kind == Impl::Op::Linear || op.kind == Impl::Op::LinearT || op.kind == Impl::Op::Attention;
+        }))
+        s.g.count_half(overflow);
+    if (overflow) s.attempt(false);
 }
 
 namespace {

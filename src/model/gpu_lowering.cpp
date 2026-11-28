@@ -159,6 +159,49 @@ AttnLayerSlots attn_slots(int64_t layer) {
     return {b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8};
 }
 
+// A gradient pass's slots: of their own per layer only for what the backward pass reads, or (gradients) what is
+// handed over; the rest share scratch slots. (Each pass holds every layer's: 5.9 GB for a 0.9B model's 2048 rows.)
+// - o_proj's and the MLP's outputs before the residual add: read back only with post-norm or sandwich norms.
+// - q, k before RoPE: read back only by qk_norm's backward pass, and qk_norm's outputs only without RoPE.
+// - The residual gradients of a layer nobody asked about: two sets, by layer parity (a layer's are read
+//   while the next one down writes its own).
+struct PassSlots {
+    const Model& m;
+    int raw, mlp_raw, q, k, qn, kn, grads;
+    PassSlots(const Model& model, int& next_slot) : m(model) {
+        raw = next_slot++;
+        mlp_raw = next_slot++;
+        q = next_slot++;
+        k = next_slot++;
+        qn = next_slot++;
+        kn = next_slot++;
+        grads = next_slot;
+        next_slot += 8;
+    }
+    LayerSlots layer(int64_t l) const {
+        LayerSlots ls = saved_slots(l);
+        if (m.layer_cfg(l).norm_position == "pre") {
+            ls.attn_raw = raw;
+            ls.mlp_raw = mlp_raw;
+        }
+        return ls;
+    }
+    AttnLayerSlots attn(int64_t l) const {
+        const ModelConfig& c = m.layer_cfg(l);
+        AttnLayerSlots a = attn_slots(l);
+        if (c.positional == "rope") {
+            if (!c.qk_norm) a.q0 = q, a.k0 = k;
+            a.qn = qn;
+            a.kn = kn;
+        }
+        return a;
+    }
+    GradSlots scratch_grads(int64_t l) const {
+        const int b = grads + 4 * static_cast<int>(l & 1);
+        return {b, b + 1, b + 2, b + 3};
+    }
+};
+
 // The GPU half of each block (everything but attention) for a batched pass, built from the same
 // weights and config as Model::block, and its backward pass (as grad.cpp's Backward::block).
 struct GpuBlocks {
@@ -270,6 +313,18 @@ struct GpuBlocks {
         return n;
     }
 
+    // Attention's slots of a gradient pass's layer.
+    void use(const AttnLayerSlots& a) {
+        qs = a.q0;
+        ks = a.k0;
+        vs = a.v;
+        qn = a.qn;
+        kn = a.kn;
+        qr = a.qr;
+        kr = a.kr;
+        zs = a.z;
+        lse = a.lse;
+    }
     int64_t n_positions = 0;  // the longest sequence write_rows wrote: positions 0 .. n_positions - 1
     // For attention on the GPU: each row's position, segment start, segment's first row and
     // segment's rows (kMeta), and blocks of rows for the tiled kernel (kBlocks, unless `tiled` is false).
@@ -303,17 +358,17 @@ struct GpuBlocks {
         if (blocks) std::ranges::copy(blk, reinterpret_cast<uint32_t*>(s.reserve(kBlocks, blk.size())));
     }
     // What block `layer`'s attention (and its backward pass) reads besides q, k, v and kMeta: RoPE
-    // frequencies (kInvFreq) and ALiBi slopes (kSlopes). Written between runs.
+    // frequencies (inv_freq) and ALiBi slopes (slopes). Written between runs.
     void write_layer_inputs(int64_t layer) {
         const ModelConfig& c = m.layer_cfg(layer);
         if (c.positional == "rope") {  // as apply_rope_
             const detail::RopeTable t = detail::rope_table(c);
             detail::check_rope_length(c, t, n_positions);
-            std::ranges::copy(t.inv_freq, s.reserve(kInvFreq, t.rot / 2));
+            std::ranges::copy(t.inv_freq, s.reserve(inv_freq, t.rot / 2));
         }
         if (c.positional == "alibi") {
-            const std::vector<float> slopes = alibi_slopes(c.n_heads);
-            std::ranges::copy(slopes, s.reserve(kSlopes, c.n_heads));
+            const std::vector<float> sl = alibi_slopes(c.n_heads);
+            std::ranges::copy(sl, s.reserve(slopes, c.n_heads));
         }
     }
 
@@ -461,8 +516,8 @@ struct GpuBlocks {
         s.reserve(dq, R * H * D);
         s.reserve(dk, R * Hkv * D);
         s.reserve(kDV, R * Hkv * D);
-        const int slopes = shape.has_slopes ? static_cast<int>(kSlopes) : static_cast<int>(kMeta);
-        const detail::Gpu::Seq::AttnSlots in{q, k, a.v, a.z, dz, a.lse, kMeta, slopes, kBlocks};
+        const int sl = shape.has_slopes ? slopes : static_cast<int>(kMeta);
+        const detail::Gpu::Seq::AttnSlots in{q, k, a.v, a.z, dz, a.lse, kMeta, sl, kBlocks};
         if (pattern >= 0) {
             s.reserve(dp, H * R * R);
             s.reserve(ds, H * R * R);
@@ -479,8 +534,8 @@ struct GpuBlocks {
             const int nq = c.qk_norm ? kDQ1 : kDQ, nk = c.qk_norm ? kDK1 : kDK;
             s.reserve(nq, R * H * D);
             s.reserve(nk, R * Hkv * D);
-            s.rope(dq, nq, R, H, D, t.rot, kInvFreq, kMeta, /*inverse=*/true, t.factor);
-            s.rope(dk, nk, R, Hkv, D, t.rot, kInvFreq, kMeta, /*inverse=*/true, t.factor);
+            s.rope(dq, nq, R, H, D, t.rot, inv_freq, kMeta, /*inverse=*/true, t.factor);
+            s.rope(dk, nk, R, Hkv, D, t.rot, inv_freq, kMeta, /*inverse=*/true, t.factor);
             dq = nq;
             dk = nk;
         }
@@ -866,34 +921,9 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
     gb.hand0 = saved_slots(L - 1).out + 1;
     gb.capture0 = gb.hand0 + kHandSlots;
     int next_slot = gb.capture0 + kCaptureSlots;
-    // Slots of their own per layer only for what the backward pass reads, or (gradients) what is handed over;
-    // the rest share scratch slots. (Each pass holds every layer's: 5.9 GB for a 0.9B model's 2048 rows.)
-    // - o_proj's and the MLP's outputs before the residual add: read back only with post-norm or sandwich norms.
-    // - q, k before RoPE: read back only by qk_norm's backward pass, and qk_norm's outputs only without RoPE.
-    // - The residual gradients of a layer nobody asked about: two sets, by layer parity (a layer's are read
-    //   while the next one down writes its own).
-    const int raw_scratch = next_slot++, mlp_scratch = next_slot++, q_scratch = next_slot++, k_scratch = next_slot++;
-    const int qn_scratch = next_slot++, kn_scratch = next_slot++, grad_scratch = next_slot;
-    next_slot += 8;
-    auto layer_slots = [&](int64_t l) {
-        const ModelConfig& c = layer_cfgs_[l];
-        LayerSlots ls = saved_slots(l);
-        if (c.norm_position == "pre") {
-            ls.attn_raw = raw_scratch;
-            ls.mlp_raw = mlp_scratch;
-        }
-        return ls;
-    };
-    auto attn_of = [&](int64_t l) {
-        const ModelConfig& c = layer_cfgs_[l];
-        AttnLayerSlots a = attn_slots(l);
-        if (c.positional == "rope") {
-            if (!c.qk_norm) a.q0 = q_scratch, a.k0 = k_scratch;
-            a.qn = qn_scratch;
-            a.kn = kn_scratch;
-        }
-        return a;
-    };
+    const PassSlots ps(*this, next_slot);
+    auto layer_slots = [&](int64_t l) { return ps.layer(l); };
+    auto attn_of = [&](int64_t l) { return ps.attn(l); };
     auto handed_over = [&](int64_t l) {
         if (l < 0) return false;
         const std::string p = layer_prefix(l);
@@ -903,25 +933,13 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
     };
     auto gslots = [&](int64_t l) {
         if (handed_over(l) || handed_over(l - 1)) return grad_slots(l);  // (l - 1's resid_post is l's resid_pre)
-        const int b = grad_scratch + 4 * static_cast<int>(l & 1);
-        return GradSlots{b, b + 1, b + 2, b + 3};
+        return ps.scratch_grads(l);
     };
     const bool gpu_attention = detail::gradient_attention_on_gpu(*this, *batch.gpu);
     if (gpu_attention) gb.write_rows(batch, detail::gpu_attention_tiled());
     std::vector<std::pair<int, int>> qk_slots(L);  // with gpu_attention: each layer's q, k after qk()
     std::vector<int> pattern_slot(L, -1);          // ... and the pattern a hook edited, if one did
-    auto use_attn_slots = [&](int64_t l) {
-        const AttnLayerSlots a = attn_of(l);
-        gb.qs = a.q0;
-        gb.ks = a.k0;
-        gb.vs = a.v;
-        gb.qn = a.qn;
-        gb.kn = a.kn;
-        gb.qr = a.qr;
-        gb.kr = a.kr;
-        gb.zs = a.z;
-        gb.lse = a.lse;
-    };
+    auto use_attn_slots = [&](int64_t l) { gb.use(attn_of(l)); };
     // Each segment's attention inputs (after qk_norm and RoPE), pattern, and projections before qk_norm.
     struct SegAttn {
         Tensor q, k, v, pattern, q0, k0;
@@ -1219,6 +1237,87 @@ bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::f
     return true;
 #else
     (void)m, (void)tokens, (void)dlogits, (void)grads, (void)filter, (void)acts, (void)hooks, (void)logits;
+    return false;
+#endif
+}
+
+// One forward pass of copies of the sequence (kPullBackRows rows), every activation the backward pass reads kept on
+// the GPU; then one backward pass per group of directions, a copy each, from the last block's output down to the
+// lowest layer asked for. Each backward pass is one submission, and the GPU sums each layer's gradient over the
+// positions, so only (copies, d_model) values a layer come back.
+bool detail::pull_back_on_gpu(const Model& m, const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
+                              const std::vector<int64_t>& layers, float scale, std::vector<Tensor>& into,
+                              const PullBackOptions& opt) {
+#ifdef TFI_USE_ACCELERATE
+    const int64_t T = std::ssize(tokens), N = U.shape[0], d = m.cfg().d_model, L = m.cfg().n_layers;
+    Gpu* gpu = pull_back_gpu(m, N * T);
+    if (!gpu) return false;
+    const int64_t C = std::min(N, std::max<int64_t>(1, kPullBackRows / T)), R = C * T;
+    const int64_t bottom = *std::ranges::min_element(layers);
+    RowBatch batch;
+    batch.gpu = gpu;
+    for (int64_t c = 0; c < C; ++c) batch.add(0, T);
+
+    Gpu::Seq s(*gpu);
+    GpuBlocks gb{m, s, R, d};
+    int next_slot = saved_slots(L - 1).out + 1;
+    const PassSlots ps(m, next_slot);
+    const int inputs = next_slot;  // each layer's RoPE frequencies and ALiBi slopes: no run waits to rewrite them
+    next_slot += 2 * static_cast<int>(L);
+    const int sums = next_slot;  // each layer's summed gradients
+    auto layer_inputs = [&](int64_t l) {
+        gb.inv_freq = inputs + 2 * static_cast<int>(l);
+        gb.slopes = gb.inv_freq + 1;
+    };
+    const Tensor e = m.embed(tokens);
+    float* x0 = s.reserve(ps.layer(0).x, R * d);
+    for (int64_t c = 0; c < C; ++c) std::copy_n(e.ptr(), T * d, x0 + c * T * d);
+    gb.write_rows(batch, gpu_attention_tiled());
+    std::vector<std::pair<int, int>> qk(static_cast<size_t>(L));
+    for (int64_t l = 0; l < L; ++l) {
+        const AttnLayerSlots a = ps.attn(l);
+        gb.use(a);
+        layer_inputs(l);
+        gb.write_layer_inputs(l);
+        gb.before_attention(l, ps.layer(l));
+        qk[static_cast<size_t>(l)] = gb.qk(l, a.q0, a.k0);
+        gb.attention(l, qk[static_cast<size_t>(l)].first, qk[static_cast<size_t>(l)].second, a.v, 0);
+        gb.after_attention(l, ps.layer(l));
+    }
+    gb.run();
+
+    gb.fp16 = opt.fp16;
+    float* top = s.reserve(kTop, R * d);
+    for (size_t i = 0; i < layers.size(); ++i) s.reserve(sums + static_cast<int>(i), C * d);
+    std::vector<GpuBlocks::Reported> rep(static_cast<size_t>(L));
+    for (int64_t n0 = 0; n0 < N; n0 += C) {
+        const int64_t n = std::min(C, N - n0);
+        std::fill_n(top, R * d, 0.f);
+        for (int64_t c = 0; c < n; ++c)
+            for (int64_t t = first; t < last; ++t) std::copy_n(U.ptr() + (n0 + c) * d, d, top + (c * T + t) * d);
+        for (int64_t l = L - 1; l >= bottom; --l) {
+            const int g = l == L - 1 ? static_cast<int>(kTop) : ps.scratch_grads(l + 1).resid_pre;
+            for (size_t i = 0; i < layers.size(); ++i)
+                if (layers[i] == l) s.segment_sum(g, sums + static_cast<int>(i), C, T, first, last, d);
+            if (l == bottom) break;
+            const GradSlots gs = ps.scratch_grads(l);
+            gb.dzs = l & 1 ? kDZ2 : kDZ;
+            layer_inputs(l);
+            const int base = gb.backward_before(l, ps.layer(l), gs, g, rep[static_cast<size_t>(l)]);
+            const auto [q, k] = qk[static_cast<size_t>(l)];
+            gb.attention_backward(l, ps.attn(l), q, k, gb.dzs);
+            gb.backward_after(l, ps.layer(l), gs, base);
+        }
+        gb.run();
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const float* y = s.data(sums + static_cast<int>(i));
+            float* out = into[i].ptr() + n0 * d;
+            for (int64_t j = 0; j < n * d; ++j) out[j] += scale * y[j];
+        }
+    }
+    return true;
+#else
+    (void)m, (void)tokens, (void)U, (void)first, (void)last, (void)layers, (void)scale, (void)into, (void)opt;
     return false;
 #endif
 }
