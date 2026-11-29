@@ -481,7 +481,7 @@ def _tokenizer(style):
                        ignore_merges=style == "llama3")
     t = tk.Tokenizer(model)
     specials = ["<|endoftext|>"] if byte_level else ["<unk>", "<s>", "</s>"]
-    if style in ("gpt2", "gpt2_prefix", "added", "roberta", "bert"):
+    if style in ("gpt2", "gpt2_prefix", "added", "roberta", "bert", "unk_added"):
         t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=style == "gpt2_prefix")
     elif style in ("llama3", "qwen"):
         t.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Split(Regex(LLAMA3_SPLIT if style == "llama3" else QWEN_SPLIT), "isolated"),
@@ -519,7 +519,12 @@ def _tokenizer(style):
         t.post_processor = processors.BertProcessing(("<|endoftext|>", eot), ("<|endoftext|>", eot))
     else:
         t.post_processor = processors.ByteLevel(trim_offsets=False) if byte_level else None
+    if style == "unk_added":  # (MiniCPM5) an unk_token that is only an added token, which byte-level text never needs
+        t.add_special_tokens(["<unk>"])
     d = json.loads(t.to_str())
+    if style == "unk_added":
+        d["model"]["unk_token"] = "<unk>"
+        assert "<unk>" not in d["model"]["vocab"]
     if not byte_level:  # SentencePiece-style vocabularies hold all 256 byte tokens, for byte fallback
         vocab = d["model"]["vocab"]
         for b in range(256):
@@ -528,7 +533,7 @@ def _tokenizer(style):
 
 
 TOKENIZER_STYLES = ["gpt2", "gpt2_prefix", "llama3", "qwen", "smollm", "llama2_legacy", "llama2_metaspace", "metaspace_split",
-                    "gemma", "added", "roberta", "bert", "split_removed", "split_merged_with_previous",
+                    "gemma", "added", "unk_added", "roberta", "bert", "split_removed", "split_merged_with_previous",
                     "split_merged_with_next", "split_contiguous", "split_removed_invert"]
 
 

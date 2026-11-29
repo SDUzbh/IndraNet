@@ -195,6 +195,15 @@ void test_tokenizer_parts() {
     CHECK(ids(plain, "axz") == (Tokens{1}));  // no unk_token and no fallback: unknown characters dropped
     const Tokenizer unk = tokenizer("", R"(, "unk_token": "<unk>", "fuse_unk": true)");
     CHECK(ids(unk, "axza") == (Tokens{1, 0, 1}));
+    // An unk_token outside the vocabulary, even if it is an added token: refused only where a character needs it.
+    for (const char* added : {"", R"(, "added_tokens": [{"id": 12, "content": "<none>", "special": true}])"}) {
+        const Tokenizer none = tokenizer(added, R"(, "unk_token": "<none>")");
+        CHECK(ids(none, "abca") == (Tokens{6, 1}) && ids(none, "").empty());
+        CHECK_THROWS(none.encode("axz"));
+    }
+    const Tokenizer none_bytes = tokenizer("", R"(, "unk_token": "<none>", "byte_fallback": true)");
+    CHECK(ids(none_bytes, "a\xC3\xA9") == (Tokens{1, 7, 8}));  // bytes stand in for the character first
+    CHECK_THROWS(none_bytes.encode("z"));
     const Tokenizer fallback = tokenizer("", R"(, "unk_token": "<unk>", "byte_fallback": true)");
     CHECK(ids(fallback, "a\xC3\xA9z") == (Tokens{1, 7, 8, 0}));  // é as its two bytes; z has no bytes in the vocabulary
     const Tokenizer templ =

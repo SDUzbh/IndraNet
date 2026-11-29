@@ -188,6 +188,7 @@ struct Tokenizer::Impl {
     std::unordered_map<uint64_t, std::pair<int32_t, int64_t>> merges;  // (left id, right id) -> (rank, merged id)
     bool byte_fallback = false, ignore_merges = false, fuse_unk = false;
     std::optional<int64_t> unk;
+    std::string missing_unk;  // an unk_token that is not in the vocabulary: an error only where it is needed
     std::vector<Added> added;
     std::vector<int64_t> prefix, suffix;  // the post-processor's tokens around the text
 
@@ -296,10 +297,8 @@ struct Tokenizer::Impl {
         for (size_t i = 0; i < v.keys.size(); ++i) vocab.emplace(v.keys[i], v.values[i].as_int());
         if (const json::Value* u = field(m, "unk_token")) {
             auto it = vocab.find(u->as_string());
-            if (it == vocab.end())
-                throw std::runtime_error(
-                    std::format("tokenizer.json: unk_token '{}' is not in the vocabulary", u->as_string()));
-            unk = it->second;
+            if (it != vocab.end()) unk = it->second;
+            else missing_unk = u->as_string();  // (an added token of that name doesn't count, as in tokenizers)
         }
         const json::Value& ms = m.at("merges");
         merges.reserve(ms.array.size());
@@ -511,6 +510,10 @@ struct Tokenizer::Impl {
                     continue;
                 }
             }
+            if (!missing_unk.empty())  // as tokenizers does
+                throw std::runtime_error(std::format("the vocabulary has no token for '{}', nor the tokenizer's "
+                                                     "unk_token '{}'",
+                                                     ch, missing_unk));
             if (unk) {  // otherwise the character is dropped, as tokenizers does
                 if (!(fuse_unk && last_unk)) ids.push_back(*unk);
                 last_unk = true;
