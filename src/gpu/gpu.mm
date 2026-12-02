@@ -51,8 +51,11 @@ void set_gpu_min_work(double multiply_adds) { g_min_work = multiply_adds; }
 namespace {
 std::atomic<bool> g_attn_tensor{true};
 std::atomic<int64_t> g_split_dispatches{0}, g_split_chunks{0};  // Gpu::Seq::split_counts
+std::atomic<bool> g_half_outputs{true};
+std::atomic<int64_t> g_half_written{0}, g_f32_skipped{0};  // Gpu::Seq::half_output_counts
 }  // namespace
 void set_gpu_attention_tensor(bool on) { g_attn_tensor = on; }
+void set_gpu_half_outputs(bool on) { g_half_outputs = on; }
 
 // Kernels of Gpu::Seq, compiled when first needed. The math is src/support/vmath.h's (same polynomials),
 // so GPU and CPU agree to float rounding.
@@ -121,6 +124,13 @@ static float vtanh(float x) {
     return x != x ? x : y;
 }
 
+// An output that a half-precision multiply reads next, written straight as fp16 (`half_out` below): the value
+// as fp16, and `flag` set for one that fp16 can't hold (or NaN), as half_k would.
+static void put_half(device half* h, ulong i, float v, device atomic_uint* flag) {
+    h[i] = half(v);
+    if (!(fabs(v) <= 65504.f)) atomic_store_explicit(flag, 1u, memory_order_relaxed);
+}
+
 // GpuAct order: relu, gelu, gelu_tanh, silu, tanh, relu2.
 static float act(float v, int kind, float k) {
     switch (kind) {
@@ -154,7 +164,8 @@ static float act_grad(float v, int kind, float k) {
     }
 }
 
-struct ActArgs { uint n; int kind; float k; };
+// half_out: also write the result as fp16 to `h` (put_half); skip_f32: and not as float32 (nothing reads it).
+struct ActArgs { uint n; int kind; float k; uint half_out, skip_f32; };
 
 kernel void act_bwd_k(device const float* dpost [[buffer(0)]], device const float* pre [[buffer(1)]],
                       device float* dpre [[buffer(2)]], constant ActArgs& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
@@ -170,13 +181,20 @@ kernel void glu_bwd_k(device const float* dpost [[buffer(0)]], device const floa
     dup[i] = g * act(p, a.kind, a.k);
 }
 
-kernel void act_k(device float* x [[buffer(0)]], constant ActArgs& a [[buffer(1)]], uint i [[thread_position_in_grid]]) {
-    if (i < a.n) x[i] = act(x[i], a.kind, a.k);
+kernel void act_k(device float* x [[buffer(0)]], constant ActArgs& a [[buffer(1)]], device half* h [[buffer(2)]],
+                  device atomic_uint* flag [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    const float v = act(x[i], a.kind, a.k);
+    if (a.skip_f32 == 0) x[i] = v;
+    if (a.half_out != 0) put_half(h, i, v, flag);
 }
 
 kernel void glu_k(device float* g [[buffer(0)]], device const float* u [[buffer(1)]], constant ActArgs& a [[buffer(2)]],
-                  uint i [[thread_position_in_grid]]) {
-    if (i < a.n) g[i] = act(g[i], a.kind, a.k) * u[i];
+                  device half* h [[buffer(3)]], device atomic_uint* flag [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    const float v = act(g[i], a.kind, a.k) * u[i];
+    if (a.skip_f32 == 0) g[i] = v;
+    if (a.half_out != 0) put_half(h, i, v, flag);
 }
 
 kernel void add_k(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]],
@@ -244,7 +262,7 @@ static float tg_sum(float v, threadgroup float* part, uint lane, uint sg, uint n
     return t;
 }
 
-struct NormArgs { uint d; float eps; uint layernorm; uint has_b; };
+struct NormArgs { uint d; float eps; uint layernorm; uint has_b; uint half_out, skip_f32; };  // as ActArgs
 
 static float tg_max(float v, threadgroup float* part, uint lane, uint sg, uint nsg) {
     v = simd_max(v);
@@ -284,10 +302,11 @@ kernel void rope_pass_k(device const float* x [[buffer(0)]], device float* y [[b
 
 // Causal attention, one threadgroup per (row, head): the row's allowed keys in tiles of 1024 with a
 // running softmax (max m, sum l), the weighted values accumulated per dimension (at most 4 per thread).
-struct AttnArgs { uint H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase; float scale, cap; };
+// half_out, skip_f32: z as ActArgs says.
+struct AttnArgs { uint H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase; float scale, cap; uint half_out, skip_f32; };
 // The attention kernels read earlier positions' keys and values (pk, pv) as PT: float, or half for a KV
 // cache kept in fp16 (the _h variants). Written once, instantiated for both.
-#define ATTN_K_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* z [[buffer(3)]], device const PT* pk [[buffer(4)]], device const PT* pv [[buffer(5)]], device const uint* meta [[buffer(6)]], device const float* slopes [[buffer(7)]], constant AttnArgs& a [[buffer(8)]], device float* lse [[buffer(9)]], device const uint* kbase [[buffer(10)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]
+#define ATTN_K_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* z [[buffer(3)]], device const PT* pk [[buffer(4)]], device const PT* pv [[buffer(5)]], device const uint* meta [[buffer(6)]], device const float* slopes [[buffer(7)]], constant AttnArgs& a [[buffer(8)]], device float* lse [[buffer(9)]], device const uint* kbase [[buffer(10)]], device half* zh [[buffer(11)]], device atomic_uint* flag [[buffer(12)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]
 template <typename PT>
 kernel void attn_kt(ATTN_K_PARAMS(PT)) {
     threadgroup float qs[512];
@@ -343,9 +362,13 @@ kernel void attn_kt(ATTN_K_PARAMS(PT)) {
         m = mnew;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    device float* zr = z + (ulong(r) * a.H + h) * D;
+    const ulong z0 = (ulong(r) * a.H + h) * D;
     uint t = 0;
-    for (uint d = tid; d < D; d += tg, ++t) zr[d] = acc[t] / l;
+    for (uint d = tid; d < D; d += tg, ++t) {
+        const float o = acc[t] / l;
+        if (a.skip_f32 == 0) z[z0 + d] = o;
+        if (a.half_out != 0) put_half(zh, z0 + d, o, flag);
+    }
     if (a.has_lse != 0 && tid == 0) lse[ulong(r) * a.H + h] = m + log(l);
 }
 template [[host_name("attn_k")]] kernel void attn_kt<float>(ATTN_K_PARAMS(float));
@@ -424,7 +447,8 @@ template [[host_name("attn_split_k_h")]] kernel void attn_split_kt<half>(ATTN_SP
 
 // attn_split_k's chunks of one (row, head) per threadgroup: rescaled to the largest max, summed, into z.
 kernel void attn_combine_k(device const float* part [[buffer(0)]], device float* z [[buffer(1)]], constant AttnArgs& a [[buffer(2)]],
-                           constant uint& nsplit [[buffer(3)]], uint rh [[threadgroup_position_in_grid]],
+                           constant uint& nsplit [[buffer(3)]], device half* zh [[buffer(4)]],
+                           device atomic_uint* flag [[buffer(5)]], uint rh [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]], uint tg [[threads_per_threadgroup]]) {
     const uint D = a.D, stride = D + 2;
     device const float* p = part + ulong(rh) * nsplit * stride;
@@ -433,12 +457,14 @@ kernel void attn_combine_k(device const float* part [[buffer(0)]], device float*
     float l = 0.f;
     for (uint c = 0; c < nsplit; ++c)
         if (p[c * stride] != -INFINITY) l += p[c * stride + 1] * vexp(p[c * stride] - m);
-    device float* zr = z + ulong(rh) * D;
+    const ulong z0 = ulong(rh) * D;
     for (uint d = tid; d < D; d += tg) {
         float acc = 0.f;
         for (uint c = 0; c < nsplit; ++c)
             if (p[c * stride] != -INFINITY) acc += p[c * stride + 2 + d] * vexp(p[c * stride] - m);
-        zr[d] = acc / l;
+        const float o = acc / l;
+        if (a.skip_f32 == 0) z[z0 + d] = o;
+        if (a.half_out != 0) put_half(zh, z0 + d, o, flag);
     }
 }
 
@@ -679,7 +705,7 @@ kernel void attn_bwd_dkv_k(device const float* q [[buffer(0)]], device const flo
 constant uint kAttnD [[function_constant(0)]];   // head size
 constant uint kAttnSG [[function_constant(1)]];  // simdgroups per block
 #define AD 128
-#define ATTN_MMA_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* z [[buffer(3)]], device const PT* pk [[buffer(4)]], device const PT* pv [[buffer(5)]], device const uint* blk [[buffer(6)]], device const float* slopes [[buffer(7)]], constant AttnArgs& a [[buffer(8)]], device float* lse [[buffer(9)]], device const uint* kbase [[buffer(10)]], device atomic_uint* flag [[buffer(11)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+#define ATTN_MMA_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* z [[buffer(3)]], device const PT* pk [[buffer(4)]], device const PT* pv [[buffer(5)]], device const uint* blk [[buffer(6)]], device const float* slopes [[buffer(7)]], constant AttnArgs& a [[buffer(8)]], device float* lse [[buffer(9)]], device const uint* kbase [[buffer(10)]], device atomic_uint* flag [[buffer(11)]], device half* zh [[buffer(12)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 template <typename PT, typename MT>
 kernel void attn_mma_kt(ATTN_MMA_PARAMS(PT)) {
     constexpr bool kHalf = sizeof(MT) == 2;
@@ -788,9 +814,15 @@ kernel void attn_mma_kt(ATTN_MMA_PARAMS(PT)) {
     }
     if (kHalf && bad) atomic_store_explicit(flag, 1u, memory_order_relaxed);
     if (!live) return;
-    device float* zr = z + (ulong(off + qi) * a.H + h) * D + fn;
-    for (uint t = 0; t < nd; ++t)
-        *(device float2*)(zr + 8 * t) = float2(O[t].thread_elements()[0], O[t].thread_elements()[1]) / l;
+    const ulong z0 = (ulong(off + qi) * a.H + h) * D + fn;
+    for (uint t = 0; t < nd; ++t) {
+        const float2 o = float2(O[t].thread_elements()[0], O[t].thread_elements()[1]) / l;
+        if (a.skip_f32 == 0) *(device float2*)(z + z0 + 8 * t) = o;
+        if (a.half_out != 0) {
+            put_half(zh, z0 + 8 * t, o.x, flag);
+            put_half(zh, z0 + 8 * t + 1, o.y, flag);
+        }
+    }
     if (a.has_lse != 0 && fn == 0) lse[ulong(off + qi) * a.H + h] = m + log(l);
 }
 template [[host_name("attn_mma_k")]] kernel void attn_mma_kt<float, float>(ATTN_MMA_PARAMS(float));
@@ -858,7 +890,8 @@ kernel void row_argmax_k(device const float* c [[buffer(0)]], device uint* out [
 
 // One threadgroup per row.
 kernel void norm_k(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], device const float* w [[buffer(2)]],
-                   device const float* b [[buffer(3)]], constant NormArgs& a [[buffer(4)]],
+                   device const float* b [[buffer(3)]], constant NormArgs& a [[buffer(4)]], device half* yh [[buffer(5)]],
+                   device atomic_uint* flag [[buffer(6)]],
                    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                    uint tg [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                    uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
@@ -880,7 +913,9 @@ kernel void norm_k(device const float* x [[buffer(0)]], device float* y [[buffer
     const float inv = 1.0f / precise::sqrt(tg_sum(q, part, lane, sg, nsg) / float(d) + a.eps);
     for (uint j = tid; j < d; j += tg) {
         const float v = (xi[j] - mean) * inv * w[j];
-        yi[j] = a.has_b ? v + b[j] : v;
+        const float o = a.has_b ? v + b[j] : v;
+        if (a.skip_f32 == 0) yi[j] = o;
+        if (a.half_out != 0) put_half(yh, ulong(row) * d + j, o, flag);
     }
 }
 
@@ -941,7 +976,7 @@ const char* const kTensorKernelSource = R"(
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-struct AttnArgs { uint H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase; float scale, cap; };
+struct AttnArgs { uint H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase; float scale, cap; uint half_out, skip_f32; };
 constant constexpr int SQ = 16, BK = 32;
 template <typename T>
 using dtensor = tensor<device T, dextents<int32_t, 2>, tensor_inline>;
@@ -951,7 +986,8 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
                            device float* z [[buffer(3)]], device MT* pk [[buffer(4)]], device MT* pv [[buffer(5)]],
                            device const uint* blk [[buffer(6)]], device const float* slopes [[buffer(7)]],
                            constant AttnArgs& a [[buffer(8)]], device float* lse [[buffer(9)]],
-                           device const uint* kbase [[buffer(10)]], uint tgid [[threadgroup_position_in_grid]],
+                           device const uint* kbase [[buffer(10)]], device half* zh [[buffer(11)]],
+                           device atomic_uint* flag [[buffer(12)]], uint tgid [[threadgroup_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
     using ext = dextents<int32_t, 2>;
     const int D = TD;
@@ -1044,7 +1080,14 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
         const auto f = l.map_iterator(it);
         *it /= *f;
     }
-    O.store(dtensor<float>(z + (ulong(r0) * a.H + h) * D, ext(D, int(nr)), array<int32_t, 2>{1, int(a.H * D)}));
+    if (a.skip_f32 == 0)
+        O.store(dtensor<float>(z + (ulong(r0) * a.H + h) * D, ext(D, int(nr)), array<int32_t, 2>{1, int(a.H * D)}));
+    if (a.half_out != 0)
+        for (int i = 0; i < O.get_capacity(); ++i) {
+            if (!O.is_valid_element(i)) continue;
+            const auto at = O.get_multidimensional_index(i);  // (column, row), as the store's extents
+            if (at[1] < int(nr)) put_half(zh, (ulong(r0 + at[1]) * a.H + h) * D + at[0], O[i], flag);
+        }
     if (a.has_lse != 0)
         for (int i = 0; i < l.get_capacity(); ++i) {
             if (!l.is_valid_element(i)) continue;
@@ -1052,8 +1095,8 @@ kernel void attn_tensor_kt(device MT* q [[buffer(0)]], device MT* k [[buffer(1)]
             if (rr < nr) lse[ulong(r0 + rr) * a.H + h] = m[i] + log(l[i]);
         }
 }
-template [[host_name("attn_tensor_k")]] kernel void attn_tensor_kt<float>(device float*, device float*, device float*, device float*, device float*, device float*, device const uint*, device const float*, constant AttnArgs&, device float*, device const uint*, uint, uint);
-template [[host_name("attn_tensor_hk")]] kernel void attn_tensor_kt<half>(device half*, device half*, device half*, device float*, device half*, device half*, device const uint*, device const float*, constant AttnArgs&, device float*, device const uint*, uint, uint);
+template [[host_name("attn_tensor_k")]] kernel void attn_tensor_kt<float>(device float*, device float*, device float*, device float*, device float*, device float*, device const uint*, device const float*, constant AttnArgs&, device float*, device const uint*, device half*, device atomic_uint*, uint, uint);
+template [[host_name("attn_tensor_hk")]] kernel void attn_tensor_kt<half>(device half*, device half*, device half*, device float*, device half*, device half*, device const uint*, device const float*, constant AttnArgs&, device float*, device const uint*, device half*, device atomic_uint*, uint, uint);
 
 // Attention's backward pass on the neural accelerators, as attn_bwd_dq_k and attn_bwd_dkv_k (the scores recomputed
 // from q, k and the forward pass's lse; delta = dz . z from attn_delta_k), float products, for attn_tensor_kt's
@@ -1215,6 +1258,7 @@ struct ActArgs {
     uint32_t n;
     int32_t kind;
     float k;
+    uint32_t half_out = 0, skip_f32 = 0;
 };
 struct BiasArgs {
     uint32_t n, cols;
@@ -1223,6 +1267,7 @@ struct NormArgs {
     uint32_t d;
     float eps;
     uint32_t layernorm, has_b;
+    uint32_t half_out = 0, skip_f32 = 0;
 };
 struct RopeArgs {
     uint32_t heads, D, nhalf, n, inverse;
@@ -1237,6 +1282,7 @@ struct KvArgs {
 struct AttnArgs {
     uint32_t H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase;
     float scale, cap;
+    uint32_t half_out = 0, skip_f32 = 0;
 };
 
 // Write src as fp16; false if a value is outside fp16's range (or not finite).
@@ -1732,6 +1778,74 @@ struct Gpu::Seq::Impl {
         return p;
     }
 
+    // Slot i's fp16 buffer, for an operation that writes its first n values there itself (plan_half_outputs).
+    id<MTLBuffer> half_out(int i, int64_t n) {
+        Slot& s = slot(i);
+        const size_t bytes = static_cast<size_t>(n) * sizeof(__fp16);
+        if (s.half && s.half.length < bytes) {
+            retired.push_back(s.half);  // earlier command buffers of this attempt may still read it
+            s.half = nil;
+        }
+        if (!s.half) s.half = g.acquire(bytes);
+        return s.half;
+    }
+
+    // The slot an operation writes that a multiply may read next, and how many values: Norm, Act, Glu and
+    // Attention. -1 for the others.
+    static std::pair<int, int64_t> multiply_input(const Op& op) {
+        switch (op.kind) {
+            case Op::Norm: return {op.c, op.rows * op.W->numel()};
+            case Op::Act:
+            case Op::Glu: return {op.a, op.n};
+            case Op::Attention: return {op.c, op.attn.rows * op.attn.H * op.attn.D};
+            default: return {-1, 0};
+        }
+    }
+    static bool mentions(const Op& o, int t) {
+        for (const int x : {o.a, o.b, o.c, o.d, o.e, o.f, o.g, o.h, o.i, o.j, o.kb, o.more[0], o.more[1], o.more[2],
+                            o.more[3]})
+            if (x == t) return true;
+        return false;
+    }
+    // For an fp16 attempt, per operation: kHalfOut where its output (multiply_input) is read by a half-precision
+    // multiply before anything overwrites it, so it writes that fp16 copy itself instead of half_k making one
+    // from its float32 values; with kSkipF32 too where nothing else reads those float32 values: no other operation
+    // names the slot before a multiply or a norm overwrites all of it, within this run, so neither later runs nor
+    // the host (hooks and captures read the slots between runs, or copy them) see what it held.
+    static constexpr uint8_t kHalfOut = 1, kSkipF32 = 2;
+    std::vector<uint8_t> plan_half_outputs() {
+        std::vector<uint8_t> plan(ops.size(), 0);
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const auto [t, n] = multiply_input(ops[i]);
+            if (t < 0 || n == 0) continue;
+            bool half_reader = false, other_reader = false, overwritten = false;
+            for (size_t j = i + 1; j < ops.size() && !other_reader && !overwritten; ++j) {
+                const Op& o = ops[j];
+                const bool multiply = o.kind == Op::Linear || o.kind == Op::LinearT;
+                if (multiply && o.a == t && o.c != t) {
+                    const int64_t reads = o.rows * (o.kind == Op::Linear ? o.lw->shape[1] : o.lw->shape[0]);
+                    const Gpu::Impl::WBuf wb = g.weight_for(*o.lw, true);
+                    if (wb.buf && wb.half && reads <= n) half_reader = true;
+                    else other_reader = true;
+                    continue;
+                }
+                // Multiplies, norms and attention write their output (c) whole, without reading it.
+                const int64_t writes = multiply ? o.rows * (o.kind == Op::Linear ? o.lw->shape[0] : o.lw->shape[1])
+                                       : o.kind == Op::Norm || o.kind == Op::Attention ? multiply_input(o).second
+                                                                                       : 0;
+                const bool reads_it = o.a == t || (o.kind == Op::Attention &&
+                                                   std::ranges::any_of(std::array{o.b, o.d, o.e, o.f, o.g, o.h, o.i,
+                                                                                  o.j, o.kb},
+                                                                       [t](int x) { return x == t; }));
+                if (o.c == t && writes >= n && !reads_it) overwritten = true;
+                else if (mentions(o, t)) other_reader = true;
+            }
+            if (half_reader) plan[i] = kHalfOut | (!other_reader && overwritten ? kSkipF32 : 0);
+        }
+        return plan;
+    }
+    uint8_t out_plan = 0;  // the plan of the operation being encoded
+
     // Slot i's first n values as fp16, made on the GPU (once, until something writes the slot).
     id<MTLBuffer> half_copy(int i, int64_t n) {
         Slot& s = slot(i);
@@ -1893,8 +2007,11 @@ struct Gpu::Seq::Impl {
                 need(op.c, op.rows * d);
                 if (op.rows == 0 || d == 0) break;
                 if (op.bias && op.bias->numel() != d) throw std::invalid_argument("Gpu::Seq: norm bias does not match");
-                const NormArgs args{u32(d), op.eps, op.layernorm ? 1u : 0u, op.bias ? 1u : 0u};
+                NormArgs args{u32(d), op.eps, op.layernorm ? 1u : 0u, op.bias ? 1u : 0u};
+                args.half_out = out_plan & kHalfOut ? 1u : 0u;
+                args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
                 id<MTLBuffer> wb = g.weight_buffer(*op.W, false);
+                id<MTLBuffer> hb = args.half_out ? half_out(op.c, op.rows * d) : slot(op.c).buf;
                 id<MTLComputeCommandEncoder> e = compute();
                 [e setComputePipelineState:g.norm_k];
                 [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
@@ -1902,6 +2019,8 @@ struct Gpu::Seq::Impl {
                 [e setBuffer:wb offset:0 atIndex:2];
                 [e setBuffer:op.bias ? g.weight_buffer(*op.bias, false) : wb offset:0 atIndex:3];
                 [e setBytes:&args length:sizeof args atIndex:4];
+                [e setBuffer:hb offset:0 atIndex:5];
+                [e setBuffer:flag offset:0 atIndex:6];
                 const NSUInteger tg = std::min<NSUInteger>(256, g.norm_k.maxTotalThreadsPerThreadgroup);
                 [e dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(op.rows), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -1912,12 +2031,18 @@ struct Gpu::Seq::Impl {
                 need(op.a, op.n);
                 if (op.kind == Op::Glu) need(op.b, op.n);
                 if (op.n == 0) break;
-                const ActArgs args{u32(op.n), static_cast<int32_t>(op.act), std::sqrt(2.f / std::numbers::pi_v<float>)};
+                ActArgs args{u32(op.n), static_cast<int32_t>(op.act), std::sqrt(2.f / std::numbers::pi_v<float>)};
+                args.half_out = out_plan & kHalfOut ? 1u : 0u;
+                args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
+                id<MTLBuffer> hb = args.half_out ? half_out(op.a, op.n) : slot(op.a).buf;
+                const int at = op.kind == Op::Act ? 1 : 2;  // ActArgs' index; the fp16 buffer and flag follow
                 id<MTLComputeCommandEncoder> e = compute();
                 [e setComputePipelineState:op.kind == Op::Act ? g.act_k : g.glu_k];
                 [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
                 if (op.kind == Op::Glu) [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                [e setBytes:&args length:sizeof args atIndex:op.kind == Op::Act ? 1 : 2];
+                [e setBytes:&args length:sizeof args atIndex:at];
+                [e setBuffer:hb offset:0 atIndex:at + 1];
+                [e setBuffer:flag offset:0 atIndex:at + 2];
                 dispatch(op.kind == Op::Act ? g.act_k : g.glu_k, op.n);
                 break;
             }
@@ -1997,16 +2122,19 @@ struct Gpu::Seq::Impl {
                 if (op.j >= 0) need(op.j, A.rows * A.H);
                 if (op.kb >= 0) need(op.kb, A.rows);
                 if (A.rows == 0) break;
-                const AttnArgs args{u32(A.H),
-                                    u32(A.Hkv),
-                                    u32(A.D),
-                                    u32(A.Tp),
-                                    u32(A.window),
-                                    A.has_slopes ? 1u : 0u,
-                                    op.j >= 0 ? 1u : 0u,
-                                    op.kb >= 0 ? 1u : 0u,
-                                    A.scale,
-                                    A.cap};
+                AttnArgs args{u32(A.H),
+                              u32(A.Hkv),
+                              u32(A.D),
+                              u32(A.Tp),
+                              u32(A.window),
+                              A.has_slopes ? 1u : 0u,
+                              op.j >= 0 ? 1u : 0u,
+                              op.kb >= 0 ? 1u : 0u,
+                              A.scale,
+                              A.cap};
+                args.half_out = out_plan & kHalfOut ? 1u : 0u;
+                args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
+                id<MTLBuffer> zh = args.half_out ? half_out(op.c, A.rows * A.H * A.D) : slot(op.c).buf;
                 // Few rows over more keys than one chunk, without lse (only gradient passes ask for it): split the
                 // keys across threadgroups (flash-decoding), then merge. Sized by the rows' positions and the
                 // window (meta, written before the run), not by the cache's capacity A.Tp.
@@ -2047,6 +2175,8 @@ struct Gpu::Seq::Impl {
                     [e2 setBuffer:slot(op.c).buf offset:0 atIndex:1];
                     [e2 setBytes:&args length:sizeof args atIndex:2];
                     [e2 setBytes:&ns length:sizeof ns atIndex:3];
+                    [e2 setBuffer:zh offset:0 atIndex:4];
+                    [e2 setBuffer:flag offset:0 atIndex:5];
                     const NSUInteger tg2 = std::min<NSUInteger>(128, g.attn_combine_k.maxTotalThreadsPerThreadgroup);
                     [e2 dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
@@ -2121,6 +2251,8 @@ struct Gpu::Seq::Impl {
                     [e setBytes:&args length:sizeof args atIndex:8];
                     [e setBuffer:slot(op.j >= 0 ? op.j : op.c).buf offset:0 atIndex:9];
                     [e setBuffer:slot(op.kb >= 0 ? op.kb : op.g).buf offset:0 atIndex:10];
+                    [e setBuffer:zh offset:0 atIndex:11];
+                    [e setBuffer:flag offset:0 atIndex:12];
                     const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
                     [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -2140,8 +2272,9 @@ struct Gpu::Seq::Impl {
                 [e setBytes:&args length:sizeof args atIndex:8];
                 [e setBuffer:slot(op.j >= 0 ? op.j : op.c).buf offset:0 atIndex:9];
                 [e setBuffer:slot(op.kb >= 0 ? op.kb : op.g).buf offset:0 atIndex:10];
+                [e setBuffer:flag offset:0 atIndex:tiled ? 11 : 12];
+                [e setBuffer:zh offset:0 atIndex:tiled ? 12 : 11];
                 if (tiled) {
-                    [e setBuffer:flag offset:0 atIndex:11];
                     [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(NSUInteger(4 * A.block_rows), 1, 1)];
                     break;
@@ -2391,6 +2524,11 @@ struct Gpu::Seq::Impl {
         } else {
             half_valid[op.kind == Op::Act || op.kind == Op::Glu || op.kind == Op::RoundHalf ? op.a : op.c] = false;
         }
+        if (out_plan & kHalfOut) {  // it wrote its fp16 copy itself (plan_half_outputs)
+            half_valid[multiply_input(op).first] = true;
+            ++g_half_written;
+            if (out_plan & kSkipF32) ++g_f32_skipped;
+        }
     }
 
     // One attempt; true if fp16 was asked for and an input did not fit.
@@ -2416,9 +2554,13 @@ struct Gpu::Seq::Impl {
                 return ok;
             };
             const int64_t every = commit_linears();
+            const std::vector<uint8_t> plan =
+                fp16 && g_half_outputs.load() ? plan_half_outputs() : std::vector<uint8_t>(ops.size(), 0);
             try {
                 int64_t linears = 0;
-                for (const Op& op : ops) {
+                for (size_t i = 0; i < ops.size(); ++i) {
+                    const Op& op = ops[i];
+                    out_plan = plan[i];
                     encode(op, fp16);
                     if ((op.kind == Op::Linear || op.kind == Op::LinearT) && ++linears % every == 0 &&
                         &op != &ops.back()) {
@@ -2623,6 +2765,7 @@ void Gpu::Seq::rope(int x, int y, int64_t rows, int64_t heads, int64_t D, int64_
 }
 
 Gpu::Seq::SplitCounts Gpu::Seq::split_counts() { return {g_split_dispatches.load(), g_split_chunks.load()}; }
+Gpu::Seq::HalfOutputCounts Gpu::Seq::half_output_counts() { return {g_half_written.load(), g_f32_skipped.load()}; }
 
 void Gpu::Seq::attention(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
                          int blk, int lse, int kbase) {

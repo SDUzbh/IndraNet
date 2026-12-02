@@ -51,6 +51,7 @@ void test_attribution_exact_when_linear();
 void test_mixed_patching(const Model& m);
 void test_gpu_attribution(const Model& m);
 void test_gpu_fp16_matches_rounded(const Model& m16);
+void test_gpu_half_outputs(const Model& m16);
 void test_gpu_work_threshold();
 void test_gpu_batch();
 void test_gpu_circuits(const Model& m);

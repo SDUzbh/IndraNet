@@ -189,6 +189,14 @@ class Gpu::Seq {
         int64_t dispatches = 0, chunks = 0;
     };
     static SplitCounts split_counts();
+    // In fp16 runs, an operation whose output a half-precision multiply reads next (a norm, an activation or
+    // GLU, attention's z) writes that fp16 copy itself, flagging values fp16 can't hold as half_k would; and
+    // writes no float32 values when nothing else reads them before the slot is overwritten in the same run
+    // (hooks and captures do). So far in this process: fp16 copies written so, and float32 writes left out.
+    struct HalfOutputCounts {
+        int64_t half_written = 0, f32_skipped = 0;
+    };
+    static HalfOutputCounts half_output_counts();
     void glu_backward(int dpost, int pre, int up, int dpre, int dup, int64_t n, GpuAct act);
 
     // Run everything recorded since the last run in one submission and wait. With fp16, linear()
@@ -298,6 +306,9 @@ void set_gpu_min_work(double multiply_adds);
 // e.g. M5) for head sizes 32, 64, 96 and 128; on (the default) uses them where they are available.
 // For tests, which compare both kernels.
 void set_gpu_attention_tensor(bool on);
+// Whether fp16 runs write multiplies' inputs as fp16 in the operations that make them (Gpu::Seq::half_output_counts):
+// on by default; off, half_k converts them, as before. The results are the same either way. For tests.
+void set_gpu_half_outputs(bool on);
 // Whether `gpu` has them, for a head size D.
 bool gpu_attention_tensor_available(Gpu& gpu, int64_t D);
 // Whether attention's backward pass (Gpu::Seq::attention_backward) for head size D runs on them: available, and

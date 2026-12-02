@@ -284,6 +284,16 @@ int main(int argc, char** argv) {
                 test_gpu_gradients(random_model(cfg, 44, WeightFormat::fp16));
                 test_gpu_attribution(random_model(cfg, 45, WeightFormat::fp16));
             });
+    for (const auto& [name, cfg] : gpu_block_configs())
+        run("gpu",
+            "fp16 runs: multiplies' inputs written as fp16 where they are made = half_k's copies, float32 kept for "
+            "hooks, overflow repeated (macOS): " +
+                name,
+            [&] { test_gpu_half_outputs(random_model(cfg, 46, WeightFormat::fp16)); });
+    run("gpu", "fp16 runs: multiplies' inputs written as fp16 where they are made, long sequences (macOS)", [&] {
+        for (const auto& [name, cfg] : long_attention_configs())
+            test_gpu_half_outputs(random_model(cfg, 47, WeightFormat::fp16));
+    });
 #endif
     run("analysis", "NaN never matches", test_nan_never_matches);
     run("analysis", "patch gap threshold", test_patch_gap_threshold);

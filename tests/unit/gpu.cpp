@@ -1247,6 +1247,103 @@ void test_gpu_attribution(const Model& m) {
 // fp16 weights on the GPU: batched passes (resident and one linear layer at a time, fp32 and fp16
 // inputs) and batched gradients are bit for bit those of the float32 model with the rounded weights.
 #ifdef TFI_USE_ACCELERATE
+// fp16 runs on the GPU (macOS): the operations that make a multiply's input (norms, activations and GLU, attention)
+// write its fp16 copy themselves, and leave out float32 values nothing else reads. The logits, a KV cache's steps
+// and every activation run_with_cache keeps are bit for bit those of half_k's copies (set_gpu_half_outputs off);
+// a forward pass writes fp16 copies and leaves out float32 values, a run capturing every activation leaves none
+// out; an editing hook has the same effect either way. Through Gpu::Seq: a norm whose output fp16 can't hold is
+// flagged and the run repeated in float32, as half_k does; the float32 values the host reads after a run are kept.
+void test_gpu_half_outputs(const Model& m16) {
+    if (!m16.gpu()) {
+        std::printf("     (no Metal device: GPU path not tested)\n");
+        return;
+    }
+    using Seq = detail::Gpu::Seq;
+    set_device(Device::Gpu);
+    const Tokens t = seq(19, 23);
+    Hooks edit;
+    edit.add("blocks.0.hook_attn_in", [](const std::string&, Tensor& a) {
+        for (int64_t i = 0; i < a.numel(); ++i) a.data[i] *= 1.f + 0.01f * static_cast<float>(i % 3);
+    });
+    struct Out {
+        Tensor logits, edited;
+        std::vector<Tensor> cached;
+        ActivationCache acts;
+        Seq::HalfOutputCounts forward, steps, everything;
+    };
+    auto run = [&](bool on) {
+        detail::set_gpu_half_outputs(on);
+        Out o;
+        Seq::HalfOutputCounts c0 = Seq::half_output_counts();
+        o.logits = m16.forward(t);
+        Seq::HalfOutputCounts c1 = Seq::half_output_counts();
+        o.forward = {c1.half_written - c0.half_written, c1.f32_skipped - c0.f32_skipped};
+        o.edited = m16.forward(t, &edit);
+        KVCache cache;
+        o.cached.push_back(m16.forward_cached(Tokens(t.begin(), t.begin() + 12), cache));
+        c0 = Seq::half_output_counts();
+        for (int64_t at = 12; at < std::ssize(t); ++at) o.cached.push_back(m16.forward_cached({t[at]}, cache));
+        c1 = Seq::half_output_counts();
+        o.steps = {c1.half_written - c0.half_written, c1.f32_skipped - c0.f32_skipped};
+        c0 = Seq::half_output_counts();
+        m16.run_with_cache(t, o.acts);
+        c1 = Seq::half_output_counts();
+        o.everything = {c1.half_written - c0.half_written, c1.f32_skipped - c0.f32_skipped};
+        return o;
+    };
+    const Out on = run(true), off = run(false);
+    detail::set_gpu_half_outputs(true);
+    CHECK(on.logits.data == off.logits.data);
+    CHECK(on.edited.data == off.edited.data);
+    CHECK(on.edited.data != on.logits.data);  // the hook did change something
+    CHECK(on.cached.size() == off.cached.size());
+    for (size_t i = 0; i < on.cached.size() && i < off.cached.size(); ++i)
+        CHECK(on.cached[i].data == off.cached[i].data);
+    CHECK(on.acts.size() == off.acts.size());
+    for (const auto& [name, a] : on.acts) CHECK(off.acts.contains(name) && a.data == off.acts.at(name).data);
+    // A forward pass submits a run per block: each slot's last value in a run stays for the host, so float32 values
+    // are left out within a run only (a KV cache's step is one run for every layer).
+    CHECK(on.forward.half_written > 0);
+    CHECK(on.steps.half_written > 0 && on.steps.f32_skipped > 0);
+    CHECK(off.forward.half_written == 0 && off.steps.half_written == 0 && off.steps.f32_skipped == 0);
+    CHECK(on.everything.f32_skipped == 0);  // every activation is read: no float32 value left out
+
+    // A norm whose output fp16 can't hold, before a multiply: flagged, the run repeated in float32.
+    detail::Gpu& g = *m16.gpu();
+    const Weight& W = m16.weight("blocks.0.attn.q_proj.weight");
+    const int64_t R = 5, d = W.shape[1], n = W.shape[0];
+    Tensor x({R, d}), big({d}), one({d});  // (the GPU keeps a weight's buffer by its address: one tensor each)
+    for (int64_t i = 0; i < x.numel(); ++i) x.data[i] = 0.1f * static_cast<float>(i % 11) - 0.4f;
+    std::ranges::fill(big.data, 1e5f);
+    std::ranges::fill(one.data, 1.f);
+    auto pass = [&](float scale, bool fp16, bool fused) {
+        detail::set_gpu_half_outputs(fused);
+        const Tensor& w = scale > 1.f ? big : one;
+        Seq s(g);
+        std::ranges::copy(x.data, s.reserve(0, R * d));
+        s.reserve(1, R * d);
+        s.reserve(2, R * n);
+        s.norm(0, 1, R, w, nullptr, false, 1e-6f);
+        s.linear(1, 2, R, W, nullptr);
+        const HalfCounts h0 = g.half_counts();
+        s.run(fp16);
+        const HalfCounts h1 = g.half_counts();
+        detail::set_gpu_half_outputs(true);
+        return std::make_tuple(std::vector<float>(s.data(2), s.data(2) + R * n),
+                               std::vector<float>(s.data(1), s.data(1) + R * d), h1.fell_back - h0.fell_back);
+    };
+    const auto [big16, big_norm16, big_fell] = pass(1e5f, true, true);
+    const auto [big32, big_norm32, big_fell32] = pass(1e5f, false, true);
+    CHECK(big_fell == 1 && big_fell32 == 0);
+    CHECK(big16 == big32 && big_norm16 == big_norm32);
+    const auto [ok16, ok_norm16, ok_fell] = pass(1.f, true, true);
+    const auto [ok16_off, ok_norm16_off, ok_fell_off] = pass(1.f, true, false);
+    CHECK(ok_fell == 0 && ok_fell_off == 0);
+    CHECK(ok16 == ok16_off);
+    CHECK(ok_norm16 == ok_norm16_off);  // the host reads the norm's output after the run: kept in float32
+    set_device(Device::Both);
+}
+
 void test_gpu_fp16_matches_rounded(const Model& m16) {
     const Model r = rounded_copy(m16);
     if (!m16.gpu() || !r.gpu()) return;
