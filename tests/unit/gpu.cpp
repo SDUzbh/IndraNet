@@ -446,6 +446,138 @@ void test_gpu_attention_tiled() {
     }
 }
 
+// Split-key attention (flash-decoding) straight through Gpu::Seq: its plan from the rows' positions, the window and
+// each sequence's query rows (attn_split_chunks); and its result against attention in double, for 12 sequences of
+// one row each reading their own regions (kbase) of a cache far larger than any context, with and without a window,
+// float32 and fp16 caches. The chunks it dispatches follow the longest context in the window, not the cache's
+// capacity; a batch of more than kSplitRows rows still splits when each sequence has few; a sequence of more rows
+// takes the usual kernels, with the same results.
+void test_gpu_attention_split() {
+    using Seq = detail::Gpu::Seq;
+    auto plan = [](const std::vector<std::array<uint32_t, 4>>& rows, int64_t window) {
+        std::vector<uint32_t> meta;
+        for (const auto& r : rows) meta.insert(meta.end(), r.begin(), r.end());
+        return Seq::attn_split_chunks(meta.data(), std::ssize(rows), window);
+    };
+    CHECK(plan({{299, 299, 0, 1}}, 0) == 2);    // 300 keys: 2 chunks, whatever the cache holds
+    CHECK(plan({{99, 99, 0, 1}}, 0) == 0);      // one chunk: the usual kernels
+    CHECK(plan({{3000, 3000, 0, 1}}, 0) == 12);
+    CHECK(plan({{3000, 3000, 0, 1}}, 512) == 2);  // the window's 512 keys
+    CHECK(plan({{3000, 3000, 0, 1}}, 200) == 0);
+    std::vector<std::array<uint32_t, 4>> many;  // 16 sequences of 1 row: split, though the batch has 16 rows
+    for (uint32_t s = 0; s < 16; ++s) many.push_back({1000 + s, 1000 + s, s, 1});
+    CHECK(plan(many, 0) == 4);
+    std::vector<std::array<uint32_t, 4>> eight;  // one sequence of 8 rows: split
+    for (uint32_t r = 0; r < 8; ++r) eight.push_back({600 + r, 600, 0, 8});
+    CHECK(plan(eight, 0) == 3);
+    many.clear();  // one sequence of 9 rows among single rows: the usual kernels
+    for (uint32_t r = 0; r < 9; ++r) many.push_back({600 + r, 600, r, 9});
+    many.push_back({900, 900, 9, 1});
+    CHECK(plan(many, 0) == 0);
+
+    const auto gpu = detail::Gpu::create();
+    if (!gpu) {
+        std::printf("     (no Metal device: GPU path not tested)\n");
+        return;
+    }
+    const int64_t H = 4, Hkv = 2, D = 64, C = 1024, rep = H / Hkv;
+    const std::vector<int64_t> ctx = {700, 300, 257, 40, 512, 600, 1, 100, 650, 333, 256, 699};  // earlier positions
+    struct Case {
+        int64_t window;
+        float cap;
+        bool alibi, half_prefix, long_sequence;
+    };
+    for (const Case& c : {Case{0, 0.f, false, false, false}, Case{300, 3.f, true, true, false},
+                          Case{0, 0.f, true, false, true}, Case{0, 0.f, false, true, false}}) {
+        // Segments: (start, rows) each, a region of C positions each; with long_sequence a 13th of 9 rows.
+        std::vector<std::pair<int64_t, int64_t>> seg;
+        for (int64_t n : ctx) seg.push_back({n, 1});
+        if (c.long_sequence) seg.push_back({450, 9});
+        const int64_t S = std::ssize(seg), Tp = S * C;
+        int64_t R = 0;
+        for (const auto& [st, n] : seg) R += n;
+        std::mt19937 rng(static_cast<unsigned>(17 + c.window + S));
+        std::normal_distribution<float> nd;
+        std::vector<float> q(R * H * D), k(R * Hkv * D), v(R * Hkv * D), pk(Hkv * Tp * D), pv(Hkv * Tp * D);
+        for (auto* x : {&q, &k, &v, &pk, &pv})
+            for (float& f : *x) f = nd(rng);
+        if (c.half_prefix)
+            for (auto* x : {&pk, &pv})
+                for (float& f : *x) f = detail::half_to_float(detail::float_to_half(f));
+        const std::vector<float> slopes = detail::alibi_slopes(H);
+        const float scale = 1.f / std::sqrt(static_cast<float>(D));
+        std::vector<uint32_t> meta, kbase;
+        for (int64_t s = 0, off = 0; s < S; off += seg[s].second, ++s)
+            for (int64_t r = 0; r < seg[s].second; ++r) {
+                meta.insert(meta.end(), {uint32_t(seg[s].first + r), uint32_t(seg[s].first), uint32_t(off),
+                                         uint32_t(seg[s].second)});
+                kbase.push_back(uint32_t(s * C));
+            }
+        std::vector<double> want(R * H * D);
+        for (int64_t r = 0; r < R; ++r)
+            for (int64_t h = 0; h < H; ++h) {
+                const int64_t pos = meta[4 * r], start = meta[4 * r + 1], off = meta[4 * r + 2], g = h / rep,
+                              kb = kbase[r], lo = c.window ? std::max<int64_t>(0, pos + 1 - c.window) : 0;
+                auto key = [&](int64_t j) {
+                    return j < start ? &pk[(g * Tp + kb + j) * D] : &k[((off + j - start) * Hkv + g) * D];
+                };
+                auto val = [&](int64_t j) {
+                    return j < start ? &pv[(g * Tp + kb + j) * D] : &v[((off + j - start) * Hkv + g) * D];
+                };
+                std::vector<double> p(pos + 1 - lo);
+                double mx = -1e300, sum = 0;
+                for (int64_t j = lo; j <= pos; ++j) {
+                    double sc = 0;
+                    for (int64_t i = 0; i < D; ++i) sc += double(q[(r * H + h) * D + i]) * key(j)[i];
+                    sc *= scale;
+                    if (c.cap) sc = c.cap * std::tanh(sc / c.cap);
+                    if (c.alibi) sc -= slopes[h] * double(pos - j);
+                    mx = std::max(mx, p[j - lo] = sc);
+                }
+                for (double& x : p) sum += (x = std::exp(x - mx));
+                for (int64_t i = 0; i < D; ++i) {
+                    double o = 0;
+                    for (int64_t j = lo; j <= pos; ++j) o += p[j - lo] * val(j)[i];
+                    want[(r * H + h) * D + i] = o / sum;
+                }
+            }
+        Seq s(*gpu);
+        std::ranges::copy(q, s.reserve(0, std::ssize(q)));
+        std::ranges::copy(k, s.reserve(1, std::ssize(k)));
+        std::ranges::copy(v, s.reserve(2, std::ssize(v)));
+        s.reserve(3, R * H * D);
+        for (int slot : {4, 5}) {
+            const std::vector<float>& src = slot == 4 ? pk : pv;
+            if (c.half_prefix) {
+                auto* dst = reinterpret_cast<uint16_t*>(s.reserve(slot, (std::ssize(src) + 1) / 2));
+                for (size_t i = 0; i < src.size(); ++i) dst[i] = detail::float_to_half(src[i]);
+            } else {
+                std::ranges::copy(src, s.reserve(slot, std::ssize(src)));
+            }
+        }
+        std::ranges::copy(meta, reinterpret_cast<uint32_t*>(s.reserve(6, std::ssize(meta))));
+        std::ranges::copy(slopes, s.reserve(7, H));
+        std::ranges::copy(kbase, reinterpret_cast<uint32_t*>(s.reserve(8, R)));
+        const Seq::AttnShape shape{R, H, Hkv, D, Tp, c.window, scale, c.cap, c.alibi, 0, c.half_prefix, 32};
+        const Seq::SplitCounts before = Seq::split_counts();
+        s.attention(0, 1, 2, 3, 4, 5, 6, 7, shape, 0, -1, 8);
+        s.run(false);
+        const Seq::SplitCounts after = Seq::split_counts();
+        int64_t keys = 0;  // the longest context in the window
+        for (int64_t r = 0; r < R; ++r) {
+            const int64_t n = meta[4 * r] + 1;
+            keys = std::max(keys, c.window ? std::min(n, c.window) : n);
+        }
+        const int64_t chunks = c.long_sequence ? 0 : (keys + Seq::kSplitKeys - 1) / Seq::kSplitKeys;
+        CHECK(after.dispatches - before.dispatches == (chunks ? 1 : 0));
+        CHECK(after.chunks - before.chunks == chunks);
+        CHECK(chunks < (Tp + R + Seq::kSplitKeys - 1) / Seq::kSplitKeys);  // the capacity would ask for far more
+        double err = 0;
+        for (int64_t i = 0; i < R * H * D; ++i) err = std::max(err, std::fabs(s.data(3)[i] - want[i]));
+        CHECK(err < 2e-5);
+    }
+}
+
 // Single passes in GPU-only mode run on the GPU (Model::forward_from through run_rows), hooks
 // included: every activation run_with_cache keeps (hook_pattern too) and the logits = the CPU's,
 // with and without the resident path; hooks that edit every activation (the pattern too, so z is
@@ -1803,6 +1935,57 @@ void test_gpu_forward_cached_long() {
             check_close(stack_rows(parts), rows(full, 0, at));
             detail::set_gpu_min_rows(0);
         }
+        set_device(Device::Both);
+    }
+}
+
+// Many sequences on the GPU at once (macOS): a KVBatch of 10 sequences with 300 to 600 earlier positions, then
+// steps of one token each. Each step's 10 rows are 10 sequences of one row, so split-key attention serves them, in
+// as many chunks as the longest context in each layer's window needs (none past a short window), not the batch's
+// whole cache; the logits = each sequence's whole pass on the CPU, with windows, softcaps, ALiBi, GQA and head
+// sizes of every kernel.
+void test_gpu_forward_cached_batch_long() {
+    for (auto [name, c] : long_attention_configs()) {
+        if (c.positional == "learned") continue;  // positions past max_seq_len
+        c.max_seq_len = 1024;
+        const Model m = random_model(c, 63);
+        if (!m.gpu()) {
+            std::printf("     (no Metal device: GPU path not tested)\n");
+            return;
+        }
+        const int64_t S = 10;
+        std::vector<Tokens> t;
+        for (int64_t s = 0; s < S; ++s) t.push_back(seq(300 + 33 * s + 3, static_cast<uint32_t>(70 + s)));
+        set_device(Device::Cpu);
+        std::vector<Tensor> full;
+        for (const Tokens& x : t) full.push_back(m.forward(x));
+        set_device(Device::Gpu);
+        KVBatch batch(S);
+        std::vector<Tokens> prompts, steps(S);
+        for (const Tokens& x : t) prompts.emplace_back(x.begin(), x.end() - 3);
+        std::vector<std::vector<Tensor>> parts(S);
+        for (int64_t s = 0; const Tensor& p : m.forward_cached(prompts, batch)) parts[s++].push_back(p);
+        const detail::Gpu::Seq::SplitCounts before = detail::Gpu::Seq::split_counts();
+        int64_t want_chunks = 0;
+        for (int64_t i = 3; i > 0; --i) {
+            int64_t longest = 0;
+            for (int64_t s = 0; s < S; ++s) {
+                const int64_t at = std::ssize(t[s]) - i;
+                steps[s] = Tokens(t[s].begin() + at, t[s].begin() + at + 1);
+                longest = std::max(longest, at + 1);
+            }
+            for (int64_t s = 0; const Tensor& p : m.forward_cached(steps, batch)) parts[s++].push_back(p);
+            for (int64_t l = 0; l < c.n_layers; ++l) {
+                const auto& w = m.layer_cfg(l).sliding_window;
+                const int64_t keys = w ? std::min(longest, *w) : longest;
+                const int64_t n = (keys + detail::Gpu::Seq::kSplitKeys - 1) / detail::Gpu::Seq::kSplitKeys;
+                if (n > 1) want_chunks += n;
+            }
+        }
+        const detail::Gpu::Seq::SplitCounts after = detail::Gpu::Seq::split_counts();
+        CHECK((after.dispatches > before.dispatches) == (want_chunks > 0));  // a short window: one chunk, no split
+        CHECK(after.chunks - before.chunks == want_chunks);
+        for (int64_t s = 0; s < S; ++s) check_close(stack_rows(parts[s]), full[s]);
         set_device(Device::Both);
     }
 }

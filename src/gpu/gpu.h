@@ -5,6 +5,7 @@
 
 #ifdef TFI_USE_ACCELERATE
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -165,6 +166,28 @@ class Gpu::Seq {
     // reads each key once for more rows, but leaves more of its simdgroups idle on a short segment (M5 Pro: 64
     // rows were as fast as or faster than 32 from 48 rows to 4096, and 128 no faster overall).
     static int64_t attn_block_rows(int64_t longest) { return longest > 32 ? 64 : 32; }
+    // Split-key attention (flash-decoding): each row's keys in chunks of kSplitKeys, one threadgroup per chunk,
+    // merged afterwards, so that sequences of few query rows share a long context among many threadgroups.
+    // From attention()'s meta (4 uint32 per row: position, segment start, segment's first row, segment's rows)
+    // and the window: the chunks that the row with the most keys in its window needs. 0 (the usual kernels) when
+    // a sequence has more than kSplitRows query rows, or when every row's keys fit in one chunk. The keys a row
+    // reads are its position + 1 at most, however large the cache holding them is.
+    static constexpr int64_t kSplitKeys = 256, kSplitRows = 8;
+    static int64_t attn_split_chunks(const uint32_t* meta, int64_t rows, int64_t window) {
+        int64_t keys = 0;
+        for (int64_t r = 0; r < rows; ++r) {
+            if (meta[4 * r + 3] > kSplitRows) return 0;
+            const int64_t n = int64_t(meta[4 * r]) + 1;  // positions 0 .. pos
+            keys = std::max(keys, window > 0 ? std::min(n, window) : n);
+        }
+        const int64_t chunks = (keys + kSplitKeys - 1) / kSplitKeys;
+        return chunks > 1 ? chunks : 0;
+    }
+    // Split-key attention so far in this process: dispatches, and chunks over all of them (for the tests).
+    struct SplitCounts {
+        int64_t dispatches = 0, chunks = 0;
+    };
+    static SplitCounts split_counts();
     void glu_backward(int dpost, int pre, int up, int dpre, int dup, int64_t n, GpuAct act);
 
     // Run everything recorded since the last run in one submission and wait. With fp16, linear()

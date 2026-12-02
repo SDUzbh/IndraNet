@@ -50,6 +50,7 @@ double gpu_min_work() {
 void set_gpu_min_work(double multiply_adds) { g_min_work = multiply_adds; }
 namespace {
 std::atomic<bool> g_attn_tensor{true};
+std::atomic<int64_t> g_split_dispatches{0}, g_split_chunks{0};  // Gpu::Seq::split_counts
 }  // namespace
 void set_gpu_attention_tensor(bool on) { g_attn_tensor = on; }
 
@@ -351,9 +352,10 @@ template [[host_name("attn_k")]] kernel void attn_kt<float>(ATTN_K_PARAMS(float)
 template [[host_name("attn_k_h")]] kernel void attn_kt<half>(ATTN_K_PARAMS(half));
 
 // Split-key attention for few rows over many keys (a generated token's pass): the row's allowed keys
-// in chunks of kSplitKeys, one threadgroup per (row, head, chunk), each writing its chunk's max m, sum
-// l and weighted values (D) to `part`; attn_combine_k merges each (row, head)'s chunks into z. The same
-// scores, masks and softmax as attn_k, so many threadgroups share a long context instead of one.
+// in chunks of kSplitKeys (Gpu::Seq::kSplitKeys), one threadgroup per (row, head, chunk), each writing its
+// chunk's max m, sum l and weighted values (D) to `part`; attn_combine_k merges each (row, head)'s chunks
+// into z. The same scores, masks and softmax as attn_k, so many threadgroups share a long context instead
+// of one.
 constant uint kSplitKeys = 256;
 #define ATTN_SPLIT_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* part [[buffer(3)]], device const PT* pk [[buffer(4)]], device const PT* pv [[buffer(5)]], device const uint* meta [[buffer(6)]], device const float* slopes [[buffer(7)]], constant AttnArgs& a [[buffer(8)]], constant uint& nsplit [[buffer(9)]], device const uint* kbase [[buffer(10)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]
 template <typename PT>
@@ -1232,7 +1234,6 @@ struct PassArgs {
 struct KvArgs {
     uint32_t rows, heads, D, cap, start;
 };
-constexpr int64_t kSplitKeys = 256;  // as the kernel's
 struct AttnArgs {
     uint32_t H, Hkv, D, Tp, window, has_slopes, has_lse, has_kbase;
     float scale, cap;
@@ -2006,11 +2007,17 @@ struct Gpu::Seq::Impl {
                                     op.kb >= 0 ? 1u : 0u,
                                     A.scale,
                                     A.cap};
-                // Few rows over more keys than one chunk, without lse (only gradient passes ask for it):
-                // split the keys across threadgroups (flash-decoding), then merge.
-                const int64_t max_keys = A.Tp + A.rows;  // no row attends to more
-                const int64_t nsplit = (max_keys + kSplitKeys - 1) / kSplitKeys;
-                if (op.j < 0 && A.rows <= 8 && nsplit > 1) {
+                // Sequences of few query rows over more keys than one chunk, without lse (only gradient passes ask
+                // for it): split the keys across threadgroups (flash-decoding), then merge. Sized by the rows'
+                // positions and the window (meta, written before the run), not by the cache's capacity A.Tp, and
+                // chosen by each sequence's query rows, not by all the rows of a batch.
+                const int64_t nsplit =
+                    op.j < 0 ? Gpu::Seq::attn_split_chunks(static_cast<const uint32_t*>(slot(op.g).buf.contents),
+                                                           A.rows, A.window)
+                             : 0;
+                if (nsplit > 0) {
+                    ++g_split_dispatches;
+                    g_split_chunks += nsplit;
                     const size_t bytes = static_cast<size_t>(A.rows * A.H * nsplit * (A.D + 2)) * sizeof(float);
                     if (split_bytes < bytes) {
                         if (split)
@@ -2615,6 +2622,8 @@ void Gpu::Seq::rope(int x, int y, int64_t rows, int64_t heads, int64_t D, int64_
     op.scale = scale;
     impl_->ops.push_back(op);
 }
+
+Gpu::Seq::SplitCounts Gpu::Seq::split_counts() { return {g_split_dispatches.load(), g_split_chunks.load()}; }
 
 void Gpu::Seq::attention(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
                          int blk, int lse, int kbase) {
