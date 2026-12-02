@@ -178,8 +178,8 @@ int main(int argc, char** argv) {
     run("gpu", "tiled GPU attention = attention in double: fp32 and fp16 runs, block sizes, fp16 overflow (macOS)",
         test_gpu_attention_tiled);
     run("gpu",
-        "split-key attention = attention in double: planned by context and window, many sequences of one row, "
-        "fp16 caches (macOS)",
+        "split-key attention = attention in double: planned by context, window and rows, sequences of one "
+        "row, fp16 caches (macOS)",
         test_gpu_attention_split);
     for (const auto& [name, cfg] : gpu_block_configs())
         run("gpu",
@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
         run("gpu", "KV cache and generate on the GPU = forward (macOS): " + name,
             [&] { test_gpu_forward_cached(random_model(cfg, 57)); });
     run("gpu", "KV cache on the GPU: long sequences, split-key attention = CPU (macOS)", test_gpu_forward_cached_long);
-    run("gpu", "KVBatch on the GPU: 10 sequences of one token each, split-key attention = CPU (macOS)",
+    run("gpu", "KVBatch on the GPU: 8 and 9 sequences of one token each, split-key attention for 8 = CPU (macOS)",
         test_gpu_forward_cached_batch_long);
     for (const auto& [name, cfg] : gpu_block_configs())
         run("gpu", "KV cache in fp16 on the GPU = whole pass with rounded keys and values (macOS): " + name, [&] {

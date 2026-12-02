@@ -447,11 +447,10 @@ void test_gpu_attention_tiled() {
 }
 
 // Split-key attention (flash-decoding) straight through Gpu::Seq: its plan from the rows' positions, the window and
-// each sequence's query rows (attn_split_chunks); and its result against attention in double, for 12 sequences of
-// one row each reading their own regions (kbase) of a cache far larger than any context, with and without a window,
-// float32 and fp16 caches. The chunks it dispatches follow the longest context in the window, not the cache's
-// capacity; a batch of more than kSplitRows rows still splits when each sequence has few; a sequence of more rows
-// takes the usual kernels, with the same results.
+// the number of rows (attn_split_chunks); and its result against attention in double, for 8 sequences of one row
+// each reading their own regions (kbase) of a cache far larger than any context, with and without a window, float32
+// and fp16 caches. The chunks it dispatches follow the longest context in the window, not the cache's capacity; a
+// batch of more than kSplitRows rows takes the usual kernels, with the same results.
 void test_gpu_attention_split() {
     using Seq = detail::Gpu::Seq;
     auto plan = [](const std::vector<std::array<uint32_t, 4>>& rows, int64_t window) {
@@ -464,16 +463,17 @@ void test_gpu_attention_split() {
     CHECK(plan({{3000, 3000, 0, 1}}, 0) == 12);
     CHECK(plan({{3000, 3000, 0, 1}}, 512) == 2);  // the window's 512 keys
     CHECK(plan({{3000, 3000, 0, 1}}, 200) == 0);
-    std::vector<std::array<uint32_t, 4>> many;  // 16 sequences of 1 row: split, though the batch has 16 rows
-    for (uint32_t s = 0; s < 16; ++s) many.push_back({1000 + s, 1000 + s, s, 1});
+    std::vector<std::array<uint32_t, 4>> many;  // 8 sequences of 1 row: split
+    for (uint32_t s = 0; s < 8; ++s) many.push_back({1000 + s, 1000 + s, s, 1});
     CHECK(plan(many, 0) == 4);
-    std::vector<std::array<uint32_t, 4>> eight;  // one sequence of 8 rows: split
-    for (uint32_t r = 0; r < 8; ++r) eight.push_back({600 + r, 600, 0, 8});
-    CHECK(plan(eight, 0) == 3);
-    many.clear();  // one sequence of 9 rows among single rows: the usual kernels
-    for (uint32_t r = 0; r < 9; ++r) many.push_back({600 + r, 600, r, 9});
-    many.push_back({900, 900, 9, 1});
+    many.push_back({1000, 1000, 8, 1});  // a 9th: the usual kernels, which have enough threadgroups
     CHECK(plan(many, 0) == 0);
+    std::vector<std::array<uint32_t, 4>> rows;  // one sequence of 8 rows: split; of 9, not
+    for (uint32_t r = 0; r < 8; ++r) rows.push_back({600 + r, 600, 0, 8});
+    CHECK(plan(rows, 0) == 3);
+    for (auto& r : rows) r[3] = 9;
+    rows.push_back({608, 600, 0, 9});
+    CHECK(plan(rows, 0) == 0);
 
     const auto gpu = detail::Gpu::create();
     if (!gpu) {
@@ -481,18 +481,18 @@ void test_gpu_attention_split() {
         return;
     }
     const int64_t H = 4, Hkv = 2, D = 64, C = 1024, rep = H / Hkv;
-    const std::vector<int64_t> ctx = {700, 300, 257, 40, 512, 600, 1, 100, 650, 333, 256, 699};  // earlier positions
+    const std::vector<int64_t> ctx = {700, 300, 257, 40, 512, 1, 650, 699};  // earlier positions
     struct Case {
         int64_t window;
         float cap;
-        bool alibi, half_prefix, long_sequence;
+        bool alibi, half_prefix, ninth;
     };
     for (const Case& c : {Case{0, 0.f, false, false, false}, Case{300, 3.f, true, true, false},
                           Case{0, 0.f, true, false, true}, Case{0, 0.f, false, true, false}}) {
-        // Segments: (start, rows) each, a region of C positions each; with long_sequence a 13th of 9 rows.
+        // Segments: (start, rows) each, a region of C positions each; with ninth a 9th sequence of one row.
         std::vector<std::pair<int64_t, int64_t>> seg;
         for (int64_t n : ctx) seg.push_back({n, 1});
-        if (c.long_sequence) seg.push_back({450, 9});
+        if (c.ninth) seg.push_back({450, 1});
         const int64_t S = std::ssize(seg), Tp = S * C;
         int64_t R = 0;
         for (const auto& [st, n] : seg) R += n;
@@ -568,7 +568,7 @@ void test_gpu_attention_split() {
             const int64_t n = meta[4 * r] + 1;
             keys = std::max(keys, c.window ? std::min(n, c.window) : n);
         }
-        const int64_t chunks = c.long_sequence ? 0 : (keys + Seq::kSplitKeys - 1) / Seq::kSplitKeys;
+        const int64_t chunks = c.ninth ? 0 : (keys + Seq::kSplitKeys - 1) / Seq::kSplitKeys;
         CHECK(after.dispatches - before.dispatches == (chunks ? 1 : 0));
         CHECK(after.chunks - before.chunks == chunks);
         CHECK(chunks < (Tp + R + Seq::kSplitKeys - 1) / Seq::kSplitKeys);  // the capacity would ask for far more
@@ -1939,11 +1939,10 @@ void test_gpu_forward_cached_long() {
     }
 }
 
-// Many sequences on the GPU at once (macOS): a KVBatch of 10 sequences with 300 to 600 earlier positions, then
-// steps of one token each. Each step's 10 rows are 10 sequences of one row, so split-key attention serves them, in
-// as many chunks as the longest context in each layer's window needs (none past a short window), not the batch's
-// whole cache; the logits = each sequence's whole pass on the CPU, with windows, softcaps, ALiBi, GQA and head
-// sizes of every kernel.
+// Several sequences on the GPU at once (macOS): a KVBatch of 8 or 9 sequences with 300 to 600 earlier positions, then
+// steps of one token each. 8 rows take split-key attention, in as many chunks as the longest context in each layer's
+// window needs (none past a short window), not the batch's whole cache; 9 rows take the usual kernels. The logits =
+// each sequence's whole pass on the CPU, with windows, softcaps, ALiBi, GQA and head sizes of every kernel.
 void test_gpu_forward_cached_batch_long() {
     for (auto [name, c] : long_attention_configs()) {
         if (c.positional == "learned") continue;  // positions past max_seq_len
@@ -1953,39 +1952,41 @@ void test_gpu_forward_cached_batch_long() {
             std::printf("     (no Metal device: GPU path not tested)\n");
             return;
         }
-        const int64_t S = 10;
-        std::vector<Tokens> t;
-        for (int64_t s = 0; s < S; ++s) t.push_back(seq(300 + 33 * s + 3, static_cast<uint32_t>(70 + s)));
-        set_device(Device::Cpu);
-        std::vector<Tensor> full;
-        for (const Tokens& x : t) full.push_back(m.forward(x));
-        set_device(Device::Gpu);
-        KVBatch batch(S);
-        std::vector<Tokens> prompts, steps(S);
-        for (const Tokens& x : t) prompts.emplace_back(x.begin(), x.end() - 3);
-        std::vector<std::vector<Tensor>> parts(S);
-        for (int64_t s = 0; const Tensor& p : m.forward_cached(prompts, batch)) parts[s++].push_back(p);
-        const detail::Gpu::Seq::SplitCounts before = detail::Gpu::Seq::split_counts();
-        int64_t want_chunks = 0;
-        for (int64_t i = 3; i > 0; --i) {
-            int64_t longest = 0;
-            for (int64_t s = 0; s < S; ++s) {
-                const int64_t at = std::ssize(t[s]) - i;
-                steps[s] = Tokens(t[s].begin() + at, t[s].begin() + at + 1);
-                longest = std::max(longest, at + 1);
+        for (const int64_t S : {detail::Gpu::Seq::kSplitRows, detail::Gpu::Seq::kSplitRows + 1}) {
+            std::vector<Tokens> t;
+            for (int64_t s = 0; s < S; ++s) t.push_back(seq(300 + 33 * s + 3, static_cast<uint32_t>(70 + s)));
+            set_device(Device::Cpu);
+            std::vector<Tensor> full;
+            for (const Tokens& x : t) full.push_back(m.forward(x));
+            set_device(Device::Gpu);
+            KVBatch batch(S);
+            std::vector<Tokens> prompts, steps(S);
+            for (const Tokens& x : t) prompts.emplace_back(x.begin(), x.end() - 3);
+            std::vector<std::vector<Tensor>> parts(S);
+            for (int64_t s = 0; const Tensor& p : m.forward_cached(prompts, batch)) parts[s++].push_back(p);
+            const detail::Gpu::Seq::SplitCounts before = detail::Gpu::Seq::split_counts();
+            int64_t want_chunks = 0;
+            for (int64_t i = 3; i > 0; --i) {
+                int64_t longest = 0;
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t at = std::ssize(t[s]) - i;
+                    steps[s] = Tokens(t[s].begin() + at, t[s].begin() + at + 1);
+                    longest = std::max(longest, at + 1);
+                }
+                for (int64_t s = 0; const Tensor& p : m.forward_cached(steps, batch)) parts[s++].push_back(p);
+                for (int64_t l = 0; l < c.n_layers && S <= detail::Gpu::Seq::kSplitRows; ++l) {
+                    const auto& w = m.layer_cfg(l).sliding_window;
+                    const int64_t keys = w ? std::min(longest, *w) : longest;
+                    const int64_t n = (keys + detail::Gpu::Seq::kSplitKeys - 1) / detail::Gpu::Seq::kSplitKeys;
+                    if (n > 1) want_chunks += n;
+                }
             }
-            for (int64_t s = 0; const Tensor& p : m.forward_cached(steps, batch)) parts[s++].push_back(p);
-            for (int64_t l = 0; l < c.n_layers; ++l) {
-                const auto& w = m.layer_cfg(l).sliding_window;
-                const int64_t keys = w ? std::min(longest, *w) : longest;
-                const int64_t n = (keys + detail::Gpu::Seq::kSplitKeys - 1) / detail::Gpu::Seq::kSplitKeys;
-                if (n > 1) want_chunks += n;
-            }
+            const detail::Gpu::Seq::SplitCounts after = detail::Gpu::Seq::split_counts();
+            // A short window (one chunk) or 9 rows: no split.
+            CHECK((after.dispatches > before.dispatches) == (want_chunks > 0));
+            CHECK(after.chunks - before.chunks == want_chunks);
+            for (int64_t s = 0; s < S; ++s) check_close(stack_rows(parts[s]), full[s]);
         }
-        const detail::Gpu::Seq::SplitCounts after = detail::Gpu::Seq::split_counts();
-        CHECK((after.dispatches > before.dispatches) == (want_chunks > 0));  // a short window: one chunk, no split
-        CHECK(after.chunks - before.chunks == want_chunks);
-        for (int64_t s = 0; s < S; ++s) check_close(stack_rows(parts[s]), full[s]);
         set_device(Device::Both);
     }
 }

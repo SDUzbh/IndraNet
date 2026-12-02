@@ -2007,10 +2007,9 @@ struct Gpu::Seq::Impl {
                                     op.kb >= 0 ? 1u : 0u,
                                     A.scale,
                                     A.cap};
-                // Sequences of few query rows over more keys than one chunk, without lse (only gradient passes ask
-                // for it): split the keys across threadgroups (flash-decoding), then merge. Sized by the rows'
-                // positions and the window (meta, written before the run), not by the cache's capacity A.Tp, and
-                // chosen by each sequence's query rows, not by all the rows of a batch.
+                // Few rows over more keys than one chunk, without lse (only gradient passes ask for it): split the
+                // keys across threadgroups (flash-decoding), then merge. Sized by the rows' positions and the
+                // window (meta, written before the run), not by the cache's capacity A.Tp.
                 const int64_t nsplit =
                     op.j < 0 ? Gpu::Seq::attn_split_chunks(static_cast<const uint32_t*>(slot(op.g).buf.contents),
                                                            A.rows, A.window)
