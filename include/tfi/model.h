@@ -234,8 +234,9 @@ class Model {
     const ModelConfig& cfg() const { return cfg_; }
     const ModelConfig& layer_cfg(int64_t layer) const { return layer_cfgs_.at(layer); }
 
-    // Logits (T, vocab) for one sequence. Hooks may read or overwrite activations.
-    Tensor forward(const Tokens& tokens, const Hooks* hooks = nullptr) const;
+    // Logits (T, vocab) for one sequence, or with last_only just the last row's, (1, vocab): the other rows are not
+    // unembedded (hook_final still sees every row). Hooks may read or overwrite activations.
+    Tensor forward(const Tokens& tokens, const Hooks* hooks = nullptr, bool last_only = false) const;
     // Logits for `tokens` continuing the sequence held in `cache`, at positions cache.size() onwards: the
     // rows forward() on the whole sequence gives for them, (T, vocab), or with last_only just the last,
     // (1, vocab). `cache` then holds these positions too; if anything throws it is left as it was.
@@ -312,7 +313,7 @@ class Model {
     HalfCounts half_counts() const;
     // Like forward, but also stores activations (after `hooks` ran) for hooks the filter accepts.
     Tensor run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter = nullptr,
-                          const Hooks* hooks = nullptr) const;
+                          const Hooks* hooks = nullptr, bool last_only = false) const;
     std::vector<std::string> hook_names() const;
 
     // Forward pass, then a backward pass from a gradient on the logits: `dlogits(logits)` returns

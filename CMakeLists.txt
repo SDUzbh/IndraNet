@@ -61,23 +61,27 @@ target_compile_options(tfi PRIVATE -Wall -Wextra)
 find_package(Threads REQUIRED)
 target_link_libraries(tfi PUBLIC Threads::Threads)
 
-# macOS: Accelerate for the CPU's matrix multiplies, and the Metal GPU backend (src/backend/metal/).
-# PUBLIC so the unit tests also exercise the macOS-only paths.
+# macOS: Accelerate for the CPU's matrix multiplies, and the Metal GPU backend (src/backend/metal/), one option per
+# backend (TFI_METAL; a later backend gets its own). PUBLIC so the unit tests also exercise the macOS-only paths.
+option(TFI_METAL "Build the Metal GPU backend (macOS)" ON)
 if(APPLE)
   find_library(ACCELERATE Accelerate)
   find_library(METAL Metal)
   find_library(MPS MetalPerformanceShaders)
   find_library(FOUNDATION Foundation)
-  if(ACCELERATE AND METAL AND MPS AND FOUNDATION)
+  if(ACCELERATE)
+    target_compile_definitions(tfi PUBLIC TFI_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
+    target_link_libraries(tfi PUBLIC "-framework Accelerate")
+  endif()
+  if(TFI_METAL AND METAL AND MPS AND FOUNDATION)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
     target_sources(tfi PRIVATE src/backend/metal/metal.mm)
     list(APPEND tfi_sources_backend src/backend/metal/metal.mm)
     set_source_files_properties(src/backend/metal/metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_compile_definitions(tfi PUBLIC TFI_USE_ACCELERATE ACCELERATE_NEW_LAPACK TFI_WITH_METAL)
-    target_link_libraries(tfi PUBLIC "-framework Accelerate" "-framework Metal" "-framework MetalPerformanceShaders"
-                                     "-framework Foundation")
+    target_compile_definitions(tfi PUBLIC TFI_WITH_METAL)
+    target_link_libraries(tfi PUBLIC "-framework Metal" "-framework MetalPerformanceShaders" "-framework Foundation")
   endif()
 endif()
 

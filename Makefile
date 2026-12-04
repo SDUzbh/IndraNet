@@ -20,11 +20,16 @@ LIB_SRCS := $(wildcard src/*.cpp src/*/*.cpp)
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(BUILD)/obj/%.o)
 
 # macOS 26 or newer, built with its SDK (Xcode 26): Accelerate for the CPU's matrix multiplies, and the Metal 4
-# GPU backend (src/backend/metal/).
+# GPU backend (src/backend/metal/), one switch per backend: make METAL=0 leaves it out.
+METAL ?= 1
 ifeq ($(shell uname -s),Darwin)
-  override CXXFLAGS += -DTFI_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -DTFI_WITH_METAL -mmacosx-version-min=26.0
-  LDLIBS += -framework Accelerate -framework Metal -framework MetalPerformanceShaders -framework Foundation
-  LIB_OBJS += $(BUILD)/obj/backend/metal/metal.o
+  override CXXFLAGS += -DTFI_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -mmacosx-version-min=26.0
+  LDLIBS += -framework Accelerate
+  ifeq ($(METAL),1)
+    override CXXFLAGS += -DTFI_WITH_METAL
+    LDLIBS += -framework Metal -framework MetalPerformanceShaders -framework Foundation
+    LIB_OBJS += $(BUILD)/obj/backend/metal/metal.o
+  endif
 endif
 HEADERS := $(wildcard include/tfi/*.h src/*.h src/*/*.h)
 

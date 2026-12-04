@@ -525,17 +525,19 @@ NB_MODULE(_tfi, mod) {
             "name"_a, "A weight's values as float32 (a copy).")
         .def(
             "forward",
-            [](const Model& m, const Tokens& tokens, std::optional<nb::dict> hooks, std::optional<nb::dict> captures) {
+            [](const Model& m, const Tokens& tokens, std::optional<nb::dict> hooks, std::optional<nb::dict> captures,
+               bool last_only) {
                 std::optional<Hooks> h = python_hooks(m, hooks, captures);
                 Tensor logits;
                 {
                     nb::gil_scoped_release release;
-                    logits = m.forward(tokens, h ? &*h : nullptr);
+                    logits = m.forward(tokens, h ? &*h : nullptr, last_only);
                 }
                 return to_numpy(std::move(logits));
             },
-            "tokens"_a, "hooks"_a = nb::none(), "captures"_a = nb::none(),
-            "Logits (T, vocab). hooks: {hook name: fn(activation, name)}; fn may edit the array or return a new one. "
+            "tokens"_a, "hooks"_a = nb::none(), "captures"_a = nb::none(), "last_only"_a = false,
+            "Logits (T, vocab), or with last_only the last row's, (1, vocab) (faster: the other rows are not "
+            "unembedded). hooks: {hook name: fn(activation, name)}; fn may edit the array or return a new one. "
             "captures: the same, only reading (the return value is ignored; a GPU pass doesn't stop for them).")
         .def(
             "forward_cached",
@@ -555,19 +557,21 @@ NB_MODULE(_tfi, mod) {
         .def(
             "run_with_cache",
             [](const Model& m, const Tokens& tokens, std::optional<std::vector<std::string>> names,
-               std::optional<nb::dict> hooks, std::optional<nb::dict> captures) {
+               std::optional<nb::dict> hooks, std::optional<nb::dict> captures, bool last_only) {
                 NameFilter filter = names_filter(m, names);
                 std::optional<Hooks> h = python_hooks(m, hooks, captures);
                 ActivationCache cache;
                 Tensor logits;
                 {
                     nb::gil_scoped_release release;
-                    logits = m.run_with_cache(tokens, cache, filter, h ? &*h : nullptr);
+                    logits = m.run_with_cache(tokens, cache, filter, h ? &*h : nullptr, last_only);
                 }
                 return nb::make_tuple(to_numpy(std::move(logits)), cache_to_dict(std::move(cache)));
             },
             "tokens"_a, "names"_a = nb::none(), "hooks"_a = nb::none(), "captures"_a = nb::none(),
-            "(logits, {hook name: activation}) for the named hook points (all when names is None).")
+            "last_only"_a = false,
+            "(logits, {hook name: activation}) for the named hook points (all when names is None); logits as "
+            "forward gives them (last_only: the last row's).")
         .def(
             "run_batch",
             [](const Model& m, const nb::list& prompts, const std::string& logits,

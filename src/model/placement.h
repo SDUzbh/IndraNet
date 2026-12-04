@@ -42,7 +42,8 @@ Gpu* gpu_for_work(const Model& m, double work);
 // 24x1024).
 bool single_pass_on_gpu(int64_t T, int64_t layers, double layer_weights, bool started, int64_t min_rows,
                         double min_work);
-// The GPU for a single pass of T rows from `layer` (single_pass_on_gpu), or null.
+// The GPU for a single pass of T rows from `layer` (single_pass_on_gpu), or null. With placement.gpu_start 1, a model
+// of placement.decode_weights weights or more counts as started: its first such pass starts the GPU.
 Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T);
 
 // A generated token's pass (forward_cached) goes to the GPU in both mode when the blocks hold at least

@@ -1380,8 +1380,8 @@ Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* ba
     return logits;
 }
 
-Tensor Model::forward(const Tokens& tokens, const Hooks* hooks) const {
-    return forward_from(0, embed(tokens, hooks), hooks);
+Tensor Model::forward(const Tokens& tokens, const Hooks* hooks, bool last_only) const {
+    return run_from(0, embed(tokens, hooks), hooks, last_only);
 }
 
 Tensor Model::embed(const Tokens& tokens, const Hooks* hooks, int64_t start) const {
@@ -1431,8 +1431,20 @@ Tensor Model::run_from(int64_t layer, Tensor x, const Hooks* hooks, bool last_on
     if (rb.gpu) {
         rb.whole = true;
         rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
-        rb.add(0, x.shape[0]);
-        x = run_rows(layer, std::move(x), rb, hooks);
+        const int64_t T = x.shape[0];
+        rb.add(0, T);
+        // The final norm and the unembedding in the pass's own submission, when it is one (run_rows); then the
+        // logits come back set.
+        Tensor logits;
+        const std::vector<int64_t> last = {T - 1};
+        x = run_rows(layer, std::move(x), rb, hooks, false, &logits, last_only ? &last : nullptr);
+        if (!logits.shape.empty()) {
+            if (cfg_.final_logit_softcap) {
+                const float cap = static_cast<float>(*cfg_.final_logit_softcap);
+                for (float& v : logits.data) v = cap * vm::tanh(v / cap);
+            }
+            return logits;
+        }
     }
     if (!rb.gpu)
         for (int64_t i = layer; i < cfg_.n_layers; ++i) x = block(i, std::move(x), hooks);
@@ -2170,11 +2182,11 @@ Tensor Model::forward_rows(int64_t layer, Tensor x, const detail::RowBatch& batc
 }
 
 Tensor Model::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter,
-                             const Hooks* hooks) const {
+                             const Hooks* hooks, bool last_only) const {
     Hooks all;
     if (hooks) all.extend(*hooks);
     all.add_store(std::move(filter), cache);
-    return forward(tokens, &all);
+    return forward(tokens, &all, last_only);
 }
 
 }  // namespace tfi

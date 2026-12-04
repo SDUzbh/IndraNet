@@ -29,6 +29,10 @@
     X(decode_weights, "placement.decode_weights", false, 3e8, 0, 1e15,                                                \
       "A generated token's pass goes to the GPU when the model's blocks hold at least this many weights (reading "    \
       "them then takes the CPU longer than the GPU's whole pass).")                                                   \
+    X(gpu_start, "placement.gpu_start", true, 1, 0, 1,                                                             \
+      "1 (auto): a model whose blocks hold at least decode_weights weights starts the GPU at its first pass that "    \
+      "the GPU would take once running (a loop of short prompts then runs there from the start; the start costs "    \
+      "0.15 to 0.45 s once per process). 0: only a pass whose work repays the start starts it.")                     \
     X(batch_rows, "patching.batch_rows", true, 1024, 1, 1e9,                                                          \
       "Rows stacked into one pass by residual-stream patching. Builds without a BLAS (whose multiply is no faster "   \
       "on more rows) use 1.")                                                                                         \

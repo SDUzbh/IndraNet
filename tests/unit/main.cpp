@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
             run("gpu", "capture hooks on the GPU next to editing hooks = CPU: " + name,
                 [&] { test_gpu_captures(random_model(cfg, 56), 9); });
         run("gpu", "single passes in both mode with the default thresholds", test_gpu_single_pass_defaults);
+        run("gpu", "placement.gpu_start: a large model's first short pass starts the GPU (1), or not (0)", test_gpu_start);
         for (const auto& [name, cfg] : gpu_block_configs())
             run("gpu", "KV cache and generate on the GPU = forward: " + name,
                 [&] { test_gpu_forward_cached(random_model(cfg, 57)); });

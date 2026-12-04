@@ -661,6 +661,34 @@ void test_gpu_single_pass(const Model& m, int64_t T) {
         CHECK(gpu_calls == cpu_calls);
         if (resident) CHECK(max_abs_diff(gpu_edited, cpu_edited) > 0.f);  // the GPU really ran
     }
+    // Interventions at three hook points of every layer and captures, no hook function: the pass is one GPU run
+    // (the edits' copies reusing hand slots within it); the CPU's results, and with last_only its last row.
+    {
+        Hooks steer;
+        Intervention scale_by;
+        scale_by.op = Intervention::Op::multiply;
+        scale_by.values = {1.05f};
+        steer.add_intervention(
+            [](const std::string& n) {
+                return n.ends_with("hook_resid_post") || n.ends_with("attn.hook_z") || n.ends_with("hook_resid_mid");
+            },
+            scale_by);
+        ActivationCache want, got;
+        set_device(Device::Cpu);
+        const Tensor want_logits = m.run_with_cache(t, want, nullptr, &steer);
+        set_device(Device::Gpu);
+        const Tensor got_logits = m.run_with_cache(t, got, nullptr, &steer);
+        const Tensor last = m.forward(t, &steer, true);
+        set_device(Device::Both);
+        near(got_logits, want_logits);
+        CHECK(max_abs_diff(got_logits, want_logits) > 0.f);  // the GPU really ran
+        const int64_t V = m.cfg().vocab_size;
+        near(last, Tensor({1, V}, std::vector<float>(want_logits.ptr() + (T - 1) * V, want_logits.ptr() + T * V)));
+        CHECK(got.size() == want.size());
+        for (const auto& [name, w] : want)
+            CHECK(got.contains(name) && got.at(name).shape == w.shape &&
+                  max_abs_diff(got.at(name), w) <= tol_for(m, 1e-3) * std::max(1.f, max_abs(w)));
+    }
     // Both mode: from gpu_min_rows rows with enough work, the GPU (its attention too).
     {
         detail::set_gpu_min_rows(1);
@@ -787,6 +815,26 @@ void test_gpu_single_pass_defaults() {
         if (T == 1) CHECK(same_values(both, cpu));
         else CHECK(max_abs_diff(both, cpu) > 0.f && max_abs_diff(both, cpu) <= 1e-4f * std::max(1.f, max_abs(cpu)));
     }
+}
+
+// placement.gpu_start: with 1, a model of decode_weights weights or more starts the GPU at its first short pass that
+// a running GPU would take; with 0, such a pass stays on the CPU until something else starts the GPU.
+void test_gpu_start() {
+    if (!random_model(tiny(), 92).gpu()) {
+        std::printf("     (no GPU device: not tested)\n");
+        return;
+    }
+    set_setting("placement.decode_weights", 0);
+    set_setting("placement.single_pass_layer_weights", 0);
+    for (int start : {0, 1}) {
+        set_setting("placement.gpu_start", start);
+        const Model m = random_model(tiny(), 91);
+        CHECK((detail::single_pass_gpu(m, 0, 2) != nullptr) == (start == 1));
+        CHECK(m.has_gpu() == (start == 1));
+    }
+    reset_setting("placement.gpu_start");
+    reset_setting("placement.decode_weights");
+    reset_setting("placement.single_pass_layer_weights");
 }
 
 // Batched passes with the residual stream kept on the GPU (Model::run_rows): unpatched rows equal
@@ -1072,6 +1120,23 @@ void test_gpu_half_counts() {
         CHECK(is(counted(*model, [&] { composition_scores(*model); }), 1, over));
         CHECK(is(counted(*model, [&] { ov_copying_scores(*model); }), 1, over));
         CHECK(is(counted(*model, [&] { ov_pair_copying_scores(*model); }), 1, over));
+    }
+    // A whole pass (no hook function stops it) is one run, the final norm and unembedding included; beyond fp16's
+    // range it is repeated in float32 from its input, which it never overwrites: the result is the CPU's. Last row
+    // only: the same row.
+    {
+        const Tokens t = seq(8, 1);
+        CHECK(is(counted(m, [&] { m.forward(t); }), 1, 0));
+        const HalfCounts c = counted(big, [&] { big.forward(t); });
+        CHECK(c.runs == 1 && c.fell_back == 1);
+        const Tensor got = big.forward(t), last = big.forward(t, nullptr, true);
+        set_device(Device::Cpu);
+        const Tensor want = big.forward(t);
+        set_device(Device::Gpu);
+        CHECK(max_abs(want) < 1e30f && max_abs_diff(got, want) <= 1e-3f * std::max(1.f, max_abs(want)));
+        const int64_t V = cfg.vocab_size;
+        const Tensor got_last({1, V}, std::vector<float>(got.ptr() + 7 * V, got.ptr() + 8 * V));
+        CHECK(last.shape == got_last.shape && max_abs_diff(last, got_last) <= 1e-5f * std::max(1.f, max_abs(got_last)));
     }
     const Model full = random_model(cfg, 75);
     CHECK(is(counted(full, [&] {

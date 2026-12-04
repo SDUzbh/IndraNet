@@ -8,7 +8,8 @@
     "gpu_min_work": 6e+10,
     "single_pass_layer_weights": 3e+06,
     "single_pass_row_work": 5e+07,
-    "decode_weights": 3e+08
+    "decode_weights": 3e+08,
+    "gpu_start": 1
   },
   "patching": {
     "batch_rows": 1024,

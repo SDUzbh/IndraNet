@@ -66,7 +66,11 @@ Gpu* gpu_for_work(const Model& m, double work) {
 
 Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T) {
     if (!may_use_gpu()) return nullptr;
-    const bool on = single_pass_on_gpu(T, m.cfg().n_layers - layer, block_weights_per_layer(m), m.has_gpu(),
+    // placement.gpu_start: a large model's passes are judged as if the GPU had started, which their first such pass
+    // then does.
+    const bool started =
+        m.has_gpu() || (knob_int(Knob::gpu_start) == 1 && block_weights(m) >= knob(Knob::decode_weights));
+    const bool on = single_pass_on_gpu(T, m.cfg().n_layers - layer, block_weights_per_layer(m), started,
                                        gpu_rows(m, fp16_passes(m)), gpu_min_work());
     return on ? m.gpu() : nullptr;
 }

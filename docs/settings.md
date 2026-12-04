@@ -70,6 +70,7 @@ In C++, `tfi/settings.h`: `settings()`, `setting(key)`, `set_setting(key, value)
 | `placement.single_pass_layer_weights` | 3e+06 | 0 to 1e+15 | Once the GPU is running, a single pass goes to it from 2 rows when a layer holds this many weights. |
 | `placement.single_pass_row_work` | 5e+07 | 0 to 1e+18 | ... or when its rows x a layer's weights reach this. |
 | `placement.decode_weights` | 3e+08 | 0 to 1e+15 | A generated token's pass goes to the GPU when the model's blocks hold at least this many weights (reading them then takes the CPU longer than the GPU's whole pass). |
+| `placement.gpu_start` | 1 | 0 to 1 | 1 (auto): a model whose blocks hold at least decode_weights weights starts the GPU at its first pass that the GPU would take once running (a loop of short prompts then runs there from the start; the start costs 0.15 to 0.45 s once per process). 0: only a pass whose work repays the start starts it. |
 
 ### patching
 

@@ -45,6 +45,7 @@ void test_gpu_attention_split();
 void test_gpu_single_pass(const Model& m, int64_t T);
 void test_gpu_captures(const Model& m, int64_t T);
 void test_gpu_single_pass_defaults();
+void test_gpu_start();
 void test_gpu_resident(const Model& m);
 void test_gpu_gradients(const Model& m, const std::vector<int64_t>& lens = {9, 5, 12});
 void test_gpu_run_with_gradients(const Model& m, int64_t T);

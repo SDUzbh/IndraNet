@@ -46,11 +46,13 @@ GpuAct gpu_act(const std::string& act) {
 // Gpu::Seq slots of a batched pass. Inference (run_rows) uses fixed slots: the residual stream
 // alternates between kResid0 and kResid1 (each step reads one and writes the other), and a
 // parallel-residual MLP's output between kPar0 and kPar1, so that a step never overwrites its own
-// inputs (Gpu::Seq::run may run it twice). Gradient passes (gradients_rows) give each layer's
+// inputs (Gpu::Seq::run may run it twice). A whole pass run as one submission (run_rows) keeps its input in kResid0
+// and alternates between kResid1 and kResid2. Gradient passes (gradients_rows) give each layer's
 // activations and gradients slots of their own, from kLayerSlots on, for the backward pass.
 enum Slot : int {
     kResid0,
     kResid1,
+    kResid2,
     kAttnIn,
     kQ,
     kK,
@@ -830,11 +832,28 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         detail::Gpu::Seq& s = batch.kv ? *batch.kv->seq : *own;
         GpuBlocks gb{*this, s, R, d};
         gb.async_captures = true;
-        const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
         // A KV cache pass is one submission for every layer: each layer writes its own residual slot
         // (detail::GpuKV::resid), so no run overwrites a slot it read before writing, and fp16's repeat
-        // of a run in fp32 finds its inputs intact.
-        const bool single_run = batch.kv != nullptr;
+        // of a run in fp32 finds its inputs intact. So is a whole sequence's pass with attention on the GPU (a
+        // single pass, forward()): its input stays in kResid0 and the layers alternate between kResid1 and
+        // kResid2; each layer's RoPE frequencies and ALiBi slopes have slots of their own (detail::GpuKV's
+        // numbers, free in this pass's own Seq). No waiting for the GPU between layers.
+        const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
+        const bool prefixed = std::ranges::any_of(batch.start, [](int64_t st) { return st > 0; });
+        // (Not when a hook function stops the pass: the next run would read what the CPU or the previous run left
+        // in the residual and activation slots, and could overwrite it.)
+        auto stops_pass = [&] {  // a hook function that may change an activation of this pass wants it
+            if (!hooks || hooks->empty()) return false;
+            auto stops = [&](const std::string& name, bool pattern) {
+                return hooks->changes(name) && (pattern || !hooks->device_steps(name));
+            };
+            for (int64_t l = layer; l < L; ++l)
+                for (int point = 0; point < kHookPoints; ++point)
+                    if (stops(hook_name(l, point), point == kHookPattern)) return true;
+            return stops("hook_final", false);
+        };
+        const bool whole_run = !batch.kv && batch.whole && gpu_attention && !prefixed && !stops_pass();
+        const bool single_run = batch.kv != nullptr || whole_run;
         // q, k, v alternate between two sets of slots by layer, so that a run never overwrites the
         // slots its attention reads (Gpu::Seq::run may repeat a run).
         const int qkv[2][3] = {{kQ, kK, kV}, {kQ2, kK2, kV2}};
@@ -843,16 +862,16 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             gb.ks = qkv[l & 1][1];
             gb.vs = qkv[l & 1][2];
         };
-        const bool prefixed = std::ranges::any_of(batch.start, [](int64_t st) { return st > 0; });
         if (gpu_attention) gb.write_rows(batch, detail::gpu_attention_tiled());
         // What layer l's attention reads besides q, k, v: RoPE frequencies, ALiBi slopes and the earlier
         // positions' keys and values (Hkv, Tp, D). Written between runs. Returns Tp (0: none needed).
         auto attention_inputs = [&](int64_t l) {
             const ModelConfig& c = layer_cfgs_[l];
             const int64_t Hkv = c.kv_heads(), D = c.head_dim();
-            if (batch.kv) {  // the layer's own slots, written before the pass (below): nothing to copy
+            if (single_run) {  // the layer's own slots, written before the pass (below): nothing to copy
                 gb.inv_freq = detail::GpuKV::inv_freq(l);
                 gb.slopes = detail::GpuKV::slopes(l);
+                if (!batch.kv) return int64_t(0);  // (a whole sequence: no earlier positions)
                 gb.pk = detail::GpuKV::keys(l);
                 gb.pv = detail::GpuKV::values(l);
                 return prefixed ? batch.kv->cap * batch.kv->regions : int64_t(0);
@@ -880,7 +899,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                     kb[batch.offset[sg] + r] = static_cast<uint32_t>(batch.kbase.at(sg));
             gb.kbase = detail::GpuKV::kKBase;
         }
-        if (batch.kv) {  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
+        if (single_run) {  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
             for (int64_t l = layer; l < L; ++l) {
                 const ModelConfig& c = layer_cfgs_[l];
                 if (c.positional == "rope") {
@@ -895,9 +914,15 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             }
         }
         auto other = [](int slot) { return slot == kResid0 ? static_cast<int>(kResid1) : static_cast<int>(kResid0); };
-        // Where layer l writes the residual stream: alternating slots, or (KV cache) a slot of its own.
-        auto out_slot = [&](int64_t l, int cur_slot) { return batch.kv ? detail::GpuKV::resid(l) : other(cur_slot); };
+        // Where layer l writes the residual stream: alternating slots, kResid1 and kResid2 (one run for a whole
+        // sequence), or (KV cache) a slot of its own.
+        auto out_slot = [&](int64_t l, int cur_slot) {
+            if (batch.kv) return detail::GpuKV::resid(l);
+            if (whole_run) return cur_slot == kResid1 ? static_cast<int>(kResid2) : static_cast<int>(kResid1);
+            return other(cur_slot);
+        };
         s.reserve(kResid1, R * d);
+        if (whole_run) s.reserve(kResid2, R * d);
         if (batch.kv)
             for (int64_t l = layer; l < L; ++l) s.reserve(detail::GpuKV::resid(l), R * d);
         std::copy_n(x.ptr(), R * d, s.reserve(kResid0, R * d));
@@ -940,11 +965,11 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 if (pattern &&
                     !hooks->changes(p + "hook_pattern")) {  // only captured: computed and handed over after the run
                     const int dst = gb.capture_slot(H * R * R);
-                    s.attention_pattern(q, k, kLse, shape.has_slopes ? kSlopes : kLse, dst, shape);
+                    s.attention_pattern(q, k, kLse, shape.has_slopes ? gb.slopes : kLse, dst, shape);
                     gb.defer(p + "hook_pattern", dst, Shape{H, R, R}, GpuBlocks::View::Whole, 0, 0);
                 } else if (pattern) {  // the pattern itself, handed to the hook, then z from what it leaves
                     s.reserve(kPattern, H * R * R);
-                    s.attention_pattern(q, k, kLse, shape.has_slopes ? kSlopes : kLse, kPattern, shape);
+                    s.attention_pattern(q, k, kLse, shape.has_slopes ? gb.slopes : kLse, kPattern, shape);
                     gb.run();
                     gb.finish();  // earlier captures first, as GpuBlocks::at
                     Tensor P({H, R, R}, std::vector<float>(s.data(kPattern), s.data(kPattern) + H * R * R));
@@ -989,7 +1014,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             if (!single_run) gb.run();
         }
         int64_t n_logits = -1;  // rows unembedded, when this pass does it
-        if (batch.kv && logits) {  // the final norm (every row, for hook_final) and the unembedding, in the same run
+        if (single_run && logits) {  // the final norm (every row, for hook_final) and the unembedding, in the same run
             const int fin =
                 gb.at("hook_final",
                       cfg_.norm_position == "post" ? cur : gb.norm("ln_final", cfg_, cur, detail::GpuKV::kFinal), d);

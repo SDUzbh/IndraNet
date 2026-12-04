@@ -31,6 +31,7 @@ Tokens t = {5, 17, 3, 5, 17};
 
 ActivationCache cache;                                       // every hook point, IndraNet names
 Tensor logits = m.run_with_cache(t, cache);
+Tensor last = m.forward(t, nullptr, /*last_only=*/true);     // (1, vocab): the other rows not unembedded
 const Tensor& pattern = cache.at("blocks.1.attn.hook_pattern");   // (H, T, T)
 
 Hooks hooks;                                                 // interventions
@@ -119,6 +120,7 @@ import tfi
 m = tfi.Model.load("model.safetensors", fp16=True)
 t = m.tokenize("When Mary and John went to the store, John gave a drink to")
 logits, cache = m.run_with_cache(t, names=["blocks.9.attn.hook_pattern"])   # numpy float32, (H, T, T)
+last = m.forward(t, last_only=True)        # (1, vocab), faster: sweeps that read the last position
 # Arrays of activations are the engine's buffers (no copy); once dropped, their memory serves the next captures of
 # their size (memory.capture_pool_bytes), so a loop over run_with_cache faults in no new pages.
 

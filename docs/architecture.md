@@ -55,6 +55,11 @@ The model and the analyses reach a GPU only through `src/backend/backend.h`:
 - `Gpu::Batch`: independent multiplies and reductions, run in chunks (`chunks.h`);
 - `GpuKV`: a KV cache's copy on the device.
 
+A whole sequence's pass (forward, run_with_cache) with attention on the device is one submission, the final norm
+and unembedding included, unless a hook function stops it at a hook point: its input stays in its slot and the layers
+write the residual stream to two others in turn, so a run repeated in float32 (fp16 out of range) finds what it read.
+Other passes run a submission per block, the CPU's attention or hooks in between.
+
 A backend implements the side in `backend_impl.h` in a folder of its own. Metal (`src/backend/metal/`) is the
 only one so far; `Gpu::create` picks the first one built that finds a device (`TFI_BACKEND` names one, or
 `none`), and with none every pass runs on the CPU. Only a backend's folder may include its GPU API's headers
