@@ -1,6 +1,6 @@
 // Where the model's passes run: every rule that chooses between the CPU and the GPU for a forward pass, a
 // gradient pass or a batch of patched passes, in one place. The rules weigh a pass's work against the GPU's fixed
-// costs (gpu_min_rows, gpu_min_work in gpu/gpu.h), as measured on an M5 Pro, and follow the device setting
+// costs (gpu_min_rows, gpu_min_work in backend/backend.h), as measured on an M5 Pro, and follow the device setting
 // (tfi/device.h). Callers ask here instead of comparing sizes themselves, so that passes meant to agree (e.g.
 // attribution patching's clean and corrupted runs) are always placed alike. Internal.
 #pragma once
@@ -79,15 +79,15 @@ Gpu* pull_back_gpu(const Model& m, int64_t rows);
 bool gradient_runs_use_gpu(const Model& m, int64_t rows);
 int64_t min_gradient_batch_rows();
 
-// For tests (macOS): false runs a batched pass's GPU work one linear layer at a time, the residual
+// For tests (with a GPU backend): false runs a batched pass's GPU work one linear layer at a time, the residual
 // stream returning to the CPU after each, instead of keeping it on the GPU (Model::run_rows).
 void set_gpu_resident(bool on);
-// For tests (macOS): true computes a batched pass's attention (and, in gradient passes, its backward
+// For tests (with a GPU backend): true computes a batched pass's attention (and, in gradient passes, its backward
 // pass) on the GPU outside GPU-only mode too. By default only GPU-only mode and single passes do:
 // elsewhere the CPU's attention, overlapping the GPU's work on other batches, is faster than the GPU
 // kernels (tiled: 0.83-0.94x at 128 tokens, 0.59-0.86x at 512).
 void set_gpu_attention(bool on);
-// For tests (macOS): false computes GPU attention with the per-row kernel instead of the tiled one
+// For tests (with a GPU backend): false computes GPU attention with the per-row kernel instead of the tiled one
 // (head sizes that are multiples of 8 up to 128; other heads always use the per-row kernel).
 void set_gpu_attention_tiled(bool on);
 

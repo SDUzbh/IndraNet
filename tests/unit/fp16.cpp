@@ -230,7 +230,7 @@ void test_fp16_load() {
 //   analysis  per model type: cache and hooks, lens, DLA, patching, ablation, circuits
 //   grad      gradients against finite differences, attribution and mixed patching
 //   fp16      fp16 conversion and weights, and the analysis invariants with fp16 weights
-//   gpu       GPU work: chunking and thresholds everywhere; kernels, resident passes, attention on macOS
+//   gpu       GPU work: chunking and thresholds everywhere; kernels, resident passes, attention with a GPU backend
 // Linear layers on 1-4 rows multiply straight from the weights (src/core/weight.cpp): = a double-precision
 // reference, for float32 and fp16 weights and sizes with a tail past the 8-wide steps; fp16 weights =
 // float32 weights holding the same rounded values, bit for bit (on 1-4 rows); the same with one thread

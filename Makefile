@@ -19,12 +19,12 @@ BUILD := build
 LIB_SRCS := $(wildcard src/*.cpp src/*/*.cpp)
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(BUILD)/obj/%.o)
 
-# macOS 26 or newer, built with its SDK (Xcode 26): Accelerate for matrix multiplies, Metal 4 for the GPU path
-# (src/gpu/gpu.mm).
+# macOS 26 or newer, built with its SDK (Xcode 26): Accelerate for the CPU's matrix multiplies, and the Metal 4
+# GPU backend (src/backend/metal/).
 ifeq ($(shell uname -s),Darwin)
-  override CXXFLAGS += -DTFI_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -mmacosx-version-min=26.0
+  override CXXFLAGS += -DTFI_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -DTFI_WITH_METAL -mmacosx-version-min=26.0
   LDLIBS += -framework Accelerate -framework Metal -framework MetalPerformanceShaders -framework Foundation
-  LIB_OBJS += $(BUILD)/obj/gpu/gpu.o
+  LIB_OBJS += $(BUILD)/obj/backend/metal/metal.o
 endif
 HEADERS := $(wildcard include/tfi/*.h src/*.h src/*/*.h)
 
@@ -39,6 +39,7 @@ $(BUILD)/obj/%.o: src/%.mm $(HEADERS)
 	$(CXX) $(CXXFLAGS) -fobjc-arc -c $< -o $@
 
 $(BUILD)/libtfi.a: $(LIB_OBJS)
+	rm -f $@
 	ar rcs $@ $^
 
 $(BUILD)/indra: tools/indra.cpp $(BUILD)/libtfi.a $(HEADERS)

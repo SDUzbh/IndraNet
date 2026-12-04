@@ -19,16 +19,14 @@
 
 #include "analysis/lens.h"
 #include "analysis/testing.h"
-#include "gpu/gpu.h"
-#include "gpu/gpu_chunks.h"
+#include "backend/backend.h"
+#include "backend/chunks.h"
+#include "core/gemm.h"
 #include "model/ops.h"
 #include "model/placement.h"
 #include "support/half.h"
 #include "support/parallel.h"
 
-#ifdef TFI_USE_ACCELERATE
-#include <Accelerate/Accelerate.h>
-#endif
 
 namespace tfi {
 
@@ -455,21 +453,15 @@ PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corru
     return p;
 }
 
-#ifdef TFI_USE_ACCELERATE
-// Stacked rows per batch, tuned on an M5 Pro: larger multiplies run faster, but head patching has
-// few passes per layer and needs smaller batches to keep every thread busy. Ablation and reference
-// means have fewer passes still: 256 rows is the GPU threshold and leaves several batches.
-constexpr int64_t kBatchRows = 1024, kHeadBatchRows = 512, kAblationBatchRows = 256;
-#else
-// The portable matrix multiply is no faster on larger inputs, so one pass per batch keeps every
-// thread busy.
-constexpr int64_t kBatchRows = 1, kHeadBatchRows = 1, kAblationBatchRows = 1;
-#endif
+// Stacked rows per batch. Where larger multiplies run faster (detail::gemm_prefers_batches; tuned on an
+// M5 Pro): head patching has few passes per layer and needs smaller batches to keep every thread busy,
+// and ablation and reference means have fewer passes still: 256 rows is the GPU threshold and leaves
+// several batches. Otherwise one pass per batch keeps every thread busy.
+int64_t default_rows(int64_t rows) { return detail::gemm_prefers_batches() ? rows : 1; }
 std::atomic<int64_t> g_batch_rows{0}, g_head_batch_rows{0};  // test overrides
-int64_t batch_rows() { return g_batch_rows ? g_batch_rows.load() : kBatchRows; }
-int64_t head_batch_rows() { return g_head_batch_rows ? g_head_batch_rows.load() : kHeadBatchRows; }
-int64_t ablation_batch_rows() { return g_head_batch_rows ? g_head_batch_rows.load() : kAblationBatchRows; }
-#ifdef TFI_USE_ACCELERATE
+int64_t batch_rows() { return g_batch_rows ? g_batch_rows.load() : default_rows(1024); }
+int64_t head_batch_rows() { return g_head_batch_rows ? g_head_batch_rows.load() : default_rows(512); }
+int64_t ablation_batch_rows() { return g_head_batch_rows ? g_head_batch_rows.load() : default_rows(256); }
 // Attribution patching's gradient runs (steps sequences of P rows), tuned on an M5 Pro: aim for 8
 // batches running in parallel, at most 256 rows each, and at least the rows of a batch that goes to the GPU
 // (detail::min_gradient_batch_rows).
@@ -479,7 +471,6 @@ int64_t gradient_batch_rows(int64_t steps, int64_t P) {
     const int64_t per = std::min(std::max((steps + 7) / 8, (min_rows + P - 1) / P), std::max<int64_t>(1, 256 / P));
     return per * P;
 }
-#endif
 
 struct Batch {
     int64_t layer;                 // where its passes start
@@ -512,9 +503,6 @@ std::vector<Batch> make_batches(std::vector<std::vector<int64_t>> items_per_laye
     return batches;
 }
 
-#ifdef TFI_USE_ACCELERATE
-// Multiply-adds per row per block, about: the blocks' 2-D weights over the layers.
-
 // Multiply-adds of the batches big enough for the GPU (gpu_min_rows): each runs its rows from its
 // layer to the last.
 double gpu_work(const Model& m, const std::vector<Batch>& batches) {
@@ -524,19 +512,12 @@ double gpu_work(const Model& m, const std::vector<Batch>& batches) {
             rows_x_layers += static_cast<double>(b.rows) * static_cast<double>(m.cfg().n_layers - b.layer);
     return rows_x_layers > 0 ? rows_x_layers * detail::block_weights_per_layer(m) : 0.0;
 }
-#endif
 
-// The model's GPU context (macOS), only when the batches large enough for it (gpu_min_rows) add up to
+// The model's GPU context, only when the batches large enough for it (gpu_min_rows) add up to
 // enough work to repay starting it (gpu_min_work), or it has started already (its start-up is paid):
 // otherwise everything runs on the CPU.
 detail::Gpu* gpu_for(const Model& m, const std::vector<Batch>& batches) {
-#ifdef TFI_USE_ACCELERATE
     return detail::gpu_for_work(m, gpu_work(m, batches));
-#else
-    (void)m;
-    (void)batches;
-    return nullptr;
-#endif
 }
 
 bool same_floats(std::span<const float> a, const float* b) { return std::memcmp(a.data(), b, a.size_bytes()) == 0; }
@@ -789,7 +770,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
         });
         return hooks;
     };
-    // On the GPU (macOS), the steps' gradient runs go in batches of stacked sequences
+    // On the GPU, the steps' gradient runs go in batches of stacked sequences
     // (Model::gradients_rows); batches too small for the GPU, and other systems, run one sequence
     // at a time on the CPU. The batches depend only on the number of steps and the length.
     const int64_t P = pos + 1;
@@ -798,7 +779,6 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     std::vector<Batch> gpu_batches;
     std::vector<int64_t> cpu_steps;
     detail::Gpu* gpu = nullptr;
-#ifdef TFI_USE_ACCELERATE
     if (detail::gradient_runs_use_gpu(m, steps * P))
         for (Batch& b : make_batches({all_steps}, [P](int64_t) { return P; }, gradient_batch_rows(steps, P))) {
             if (b.rows >= detail::min_gradient_batch_rows() && (gpu || (gpu = m.gpu())))
@@ -806,9 +786,6 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
             else cpu_steps.insert(cpu_steps.end(), b.items.begin(), b.items.end());
         }
     else cpu_steps = all_steps;
-#else
-    cpu_steps = all_steps;
-#endif
     const bool corrupt_on_cpu = std::ranges::find(cpu_steps, 0) != cpu_steps.end();
     // The corrupted run's activations come from a forward pass like the clean run's, so that what the
     // corruption can't reach is the same in both, bit for bit: so from step 0's gradient pass only where its
@@ -1123,7 +1100,6 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
     const int64_t L = m.cfg().n_layers, H = m.max_heads(), T = std::ssize(tokens);
     const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
     if (T < 2) throw std::invalid_argument("loss needs at least two tokens");
-#ifdef TFI_USE_ACCELERATE
     if (mode == Ablation::Mean && use_gpu()) {
         // The reference passes and the ablation passes each choose the GPU on their own work. If the
         // two together are worth it, start it now: its start-up is paid once, and then both use it.
@@ -1139,7 +1115,6 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
                      make_batches({refs}, [&](int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows()));
         if (work >= detail::gpu_min_work()) m.gpu();
     }
-#endif
     const HeadMeans means = mode == Ablation::Mean ? head_means(m, reference, T) : HeadMeans{};
     std::set<std::string> needed;
     for (int64_t i = 0; i < L; ++i) {
@@ -1252,7 +1227,6 @@ std::atomic<int64_t> g_circuits_run_bytes{0};
 
 void detail::set_circuits_run_bytes(int64_t bytes) { g_circuits_run_bytes = bytes; }
 
-#ifdef TFI_USE_ACCELERATE
 namespace {
 
 int64_t circuits_run_bytes() {
@@ -1288,16 +1262,8 @@ void put(detail::Gpu::Batch& batch, int buf, int64_t offset, const float* src, i
 Tensor gram_factor(const Tensor& G) {
     const int64_t r = G.shape[0];
     std::vector<float> a(G.data), w(static_cast<size_t>(r));  // symmetric: row-major = column-major
-    __LAPACK_int n = static_cast<__LAPACK_int>(r), lda = n, info = 0, lwork = -1, liwork = -1, iwork_size = 0;
-    float work_size = 0;
-    const char jobz = 'V', uplo = 'U';
-    ssyevd_(&jobz, &uplo, &n, a.data(), &lda, w.data(), &work_size, &lwork, &iwork_size, &liwork, &info);
-    lwork = static_cast<__LAPACK_int>(work_size);
-    liwork = iwork_size;
-    std::vector<float> work(static_cast<size_t>(std::max<__LAPACK_int>(lwork, 1)));
-    std::vector<__LAPACK_int> iwork(static_cast<size_t>(std::max<__LAPACK_int>(liwork, 1)));
-    ssyevd_(&jobz, &uplo, &n, a.data(), &lda, w.data(), work.data(), &lwork, iwork.data(), &liwork, &info);
-    if (info != 0) throw std::runtime_error("eigen-decomposition of a head's Gram matrix failed");
+    if (!detail::symmetric_eigen(r, a.data(), w.data()))
+        throw std::runtime_error("eigen-decomposition of a head's Gram matrix failed");
     Tensor F({r, r});
     for (int64_t j = 0; j < r; ++j) {  // column j of a (column-major) is eigenvector j
         const float s = std::sqrt(std::max(w[j], 0.f));
@@ -1396,7 +1362,6 @@ GpuRun composition_gpu(const Model& m, const std::vector<std::pair<int64_t, int6
 }
 
 }  // namespace
-#endif
 
 // The heads' Gram matrices are computed in parallel, then the pairs. Each pair's arithmetic is the
 // same as on one thread, so the scores don't depend on the thread count.
@@ -1418,13 +1383,11 @@ Composition composition_scores(const Model& m) {
     for (int64_t a = 0; a < N; ++a)
         for (int64_t b = 0; b < N; ++b)
             if (ids[a].first < ids[b].first) pairs.emplace_back(a, b);
-#ifdef TFI_USE_ACCELERATE
     try {
         if (done_on_gpu(m, [&](bool half) { return composition_gpu(m, ids, heads, c, half); })) return c;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
-#endif
     parallel_for(std::ssize(pairs), [&](int64_t n) {
         const auto [a, b] = pairs[n];
         const CompScores s = compose(heads[a], heads[b]);
@@ -1512,7 +1475,6 @@ struct OvPaths {
 
 }  // namespace
 
-#ifdef TFI_USE_ACCELERATE
 namespace {
 
 // What OvPaths reads, without its float32 copy of the unembedding: the GPU uses the unembedding in
@@ -1736,7 +1698,6 @@ GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector
 }
 
 }  // namespace
-#endif
 
 float ov_path_copying(const Model& m, const std::vector<std::pair<int64_t, int64_t>>& path, int64_t max_tokens) {
     if (path.empty()) throw std::invalid_argument("OV path needs at least one head");
@@ -1753,14 +1714,12 @@ float ov_path_copying(const Model& m, const std::vector<std::pair<int64_t, int64
 
 Tensor ov_copying_scores(const Model& m, int64_t max_tokens) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads();
-#ifdef TFI_USE_ACCELERATE
     try {
         Tensor out({L, H}, kNaN);
         if (done_on_gpu(m, [&](bool half) { return ov_copying_gpu(m, max_tokens, out, half); })) return out;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
-#endif
     const OvPaths ov(m, max_tokens);
     std::vector<std::pair<int64_t, int64_t>> ids;
     for (int64_t i = 0; i < L; ++i)
@@ -1779,14 +1738,12 @@ Tensor ov_pair_copying_scores(const Model& m, int64_t max_tokens) {
     for (int64_t i = 0; i < m.cfg().n_layers; ++i)
         for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) ids.emplace_back(i, h);
     const int64_t N = std::ssize(ids);
-#ifdef TFI_USE_ACCELERATE
     try {
         Tensor out({N, N}, kNaN);
         if (done_on_gpu(m, [&](bool half) { return ov_pair_copying_gpu(m, max_tokens, ids, out, half); })) return out;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
-#endif
     const OvPaths ov(m, max_tokens);
     std::vector<HeadWeights> w(N);
     std::vector<Tensor> A(N);  // each head as the writer: (n, D)

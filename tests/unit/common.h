@@ -26,8 +26,9 @@
 
 #include "analysis/testing.h"    // internal: patching batch sizes
 #include "generation/sampling.h"  // internal: the sampler's weights
-#include "gpu/gpu.h"              // internal (macOS): GPU matrix multiplies
-#include "gpu/gpu_chunks.h"       // internal: chunked GPU work (portable half)
+#include "backend/backend.h"      // internal: the GPU backend interface
+#include "backend/chunks.h"       // internal: chunked GPU work (portable half)
+#include "core/gemm.h"            // internal: the CPU's linear algebra
 #include "model/ops.h"            // internal: the passes' building blocks
 #include "model/placement.h"      // internal: CPU or GPU, and the tests' switches
 #include "support/half.h"         // internal: fp16 conversion
@@ -285,7 +286,7 @@ inline void check_close(const Tensor& got, const Tensor& want) {
 }
 
 // Patching runs batched passes (src/analysis/analysis.cpp): stacked rows, recomputing only the rows from the
-// patched position on, and on macOS GPU linear layers. Every batch size, with the GPU off and on,
+// patched position on, and GPU linear layers with a GPU backend. Every batch size, with the GPU off and on,
 // must agree with naive patching, and the thread count must never change a result.
 // Batched reference means and ablation agree with one plain forward pass per reference and per head.
 // The reference sets ablation is checked with: equal lengths (a mean per position), then mixed lengths
@@ -525,7 +526,6 @@ inline void check_load(const std::string& path, const std::string& cfg_json, con
     check_load_layout(path, cfg_json, cfg, w, dtype, true);
 }
 
-#ifdef TFI_USE_ACCELERATE
 
 // Model types the GPU blocks must handle beyond configs(): post-norm (with and without the
 // parallel residual), every activation, GLU variants, qk_norm, sandwich without a norm, and layers
@@ -618,7 +618,6 @@ inline std::vector<std::pair<std::string, ModelConfig>> long_attention_configs()
                                                 })},
     };
 }
-#endif
 
 // Mixed patching: exact values at the top-K estimated sites, attribution estimates elsewhere.
 inline void check_mixed(const PatchResult& mixed, const PatchResult& atp, const PatchResult& exact, int64_t verify,

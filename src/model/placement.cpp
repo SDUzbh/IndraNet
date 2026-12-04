@@ -3,13 +3,11 @@
 #include <algorithm>
 #include <atomic>
 
-#include "gpu/device.h"
+#include "backend/backend.h"
+#include "backend/device.h"
 #include "model/ops.h"
 #include "tfi/device.h"
 #include "tfi/model.h"
-#ifdef TFI_USE_ACCELERATE
-#include "gpu/gpu.h"
-#endif
 
 namespace tfi::detail {
 
@@ -48,22 +46,25 @@ bool single_pass_on_gpu(int64_t T, int64_t layers, double layer_weights, bool st
            (layer_weights >= kSinglePassLayerWeights || static_cast<double>(T) * layer_weights >= kSinglePassRowWork);
 }
 
-#ifdef TFI_USE_ACCELERATE
+namespace {
+// The device setting allows the GPU, and a GPU backend was built (without one, every pass runs on the CPU).
+bool may_use_gpu() { return use_gpu() && Gpu::any_built(); }
+}  // namespace
 
 Gpu* gpu_for_work(const Model& m, double work) {
-    if (!use_gpu() || work <= 0 || (!m.has_gpu() && work < gpu_min_work())) return nullptr;
+    if (!may_use_gpu() || work <= 0 || (!m.has_gpu() && work < gpu_min_work())) return nullptr;
     return m.gpu();
 }
 
 Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T) {
-    if (!use_gpu()) return nullptr;
+    if (!may_use_gpu()) return nullptr;
     const bool on = single_pass_on_gpu(T, m.cfg().n_layers - layer, block_weights_per_layer(m), m.has_gpu(),
                                        gpu_min_rows(), gpu_min_work());
     return on ? m.gpu() : nullptr;
 }
 
 Gpu* cached_pass_gpu(const Model& m, int64_t rows, bool fresh) {
-    if (!use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
+    if (!may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
     if (gpu_only() || rows >= gpu_min_rows() || block_weights(m) >= kDecodeWeights) return m.gpu();
     return nullptr;
@@ -107,7 +108,7 @@ bool gradient_attention_on_gpu(const Model& m, Gpu& gpu) {
 bool gradients_go_to_gpu(const Model& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }
 
 bool gradient_runs_use_gpu(const Model& m, int64_t rows) {
-    if (!use_gpu()) return false;
+    if (!may_use_gpu()) return false;
     if (m.has_gpu()) return rows >= gpu_min_rows();
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();
 }
@@ -119,22 +120,5 @@ Gpu* pull_back_gpu(const Model& m, int64_t rows) {
 
 int64_t min_gradient_batch_rows() { return std::max<int64_t>(1, gpu_min_rows() / 4); }
 
-#else  // no GPU: every pass on the CPU
-
-Gpu* gpu_for_work(const Model&, double) { return nullptr; }
-Gpu* single_pass_gpu(const Model&, int64_t, int64_t) { return nullptr; }
-Gpu* cached_pass_gpu(const Model&, int64_t, bool) { return nullptr; }
-bool gpu_attention_fits(const Model&, int64_t) { return false; }
-bool linear_on_gpu(const RowBatch*, const Tensor&) { return false; }
-bool unembed_on_gpu(const RowBatch*, const Tensor&) { return false; }
-bool blocks_on_gpu(const RowBatch&, int64_t) { return false; }
-bool batch_attention_on_gpu(const Model&, const RowBatch&, int64_t) { return false; }
-bool gradient_attention_on_gpu(const Model&, Gpu&) { return false; }
-bool gradients_go_to_gpu(const Model&, int64_t) { return false; }
-bool gradient_runs_use_gpu(const Model&, int64_t) { return false; }
-Gpu* pull_back_gpu(const Model&, int64_t) { return nullptr; }
-int64_t min_gradient_batch_rows() { return 1; }
-
-#endif
 
 }  // namespace tfi::detail

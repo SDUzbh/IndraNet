@@ -2,7 +2,7 @@
 #include "tests.h"
 
 // RoPE scaling: what the config accepts, and the length limit of "dynamic" and "longrope", on the CPU
-// and (macOS) the GPU. The frequencies themselves are checked against PyTorch and transformers by the
+// and (with a GPU) the GPU. The frequencies themselves are checked against PyTorch and transformers by the
 // golden tests (python/tests/test_golden.py, test_hf.py).
 void test_rope_scaling() {
     auto parse = [](const char* s) { return RopeScaling::from_json(json::parse(s)); };
@@ -31,15 +31,13 @@ void test_rope_scaling() {
             parse(R"({"type": "longrope", "short_factor": [1, 2, 3, 4], "original_max_position_embeddings": 10})");
     });
     CHECK_THROWS(detail::rope_table(wrong));
-#ifdef TFI_USE_ACCELERATE
-    if (m.gpu()) {  // (a Mac can have no Metal device)
+    if (m.gpu()) {  // (a GPU backend may find no device)
         const Device before = device();
         set_device(Device::Gpu);  // single passes on the GPU: the GPU path checks the length too
         CHECK(m.run_with_cache(seq(10, 1), cache).shape == (Shape{10, 50}));
         CHECK_THROWS(m.run_with_cache(seq(11, 1), cache));
         set_device(before);
     }
-#endif
 }
 
 void test_json() {
@@ -99,6 +97,34 @@ void test_matmul() {
             CHECK_NEAR(Ct.at({i, j}), s, 1e-4);
         }
     CHECK_THROWS(matmul(A, A));
+}
+
+// detail::symmetric_eigen (LAPACK on macOS, Jacobi rotations elsewhere): A V = V diag(w), V orthonormal,
+// w ascending; including repeated eigenvalues (a Gram matrix of rank 3) and n = 1.
+void test_symmetric_eigen() {
+    std::mt19937_64 rng(2);
+    std::normal_distribution<float> nd(0, 1);
+    for (const auto& [n, rank] : std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {6, 6}, {9, 3}, {40, 40}}) {
+        Tensor X({n, rank});
+        for (float& v : X.data) v = nd(rng);
+        const Tensor A = matmul(X, X, true);  // X X^T: symmetric, positive semi-definite
+        std::vector<float> a(A.data), w(static_cast<size_t>(n));
+        CHECK(detail::symmetric_eigen(n, a.data(), w.data()));
+        for (int64_t j = 0; j + 1 < n; ++j) CHECK(w[j] <= w[j + 1]);
+        const float scale = *std::ranges::max_element(A.data);
+        for (int64_t j = 0; j < n; ++j) {  // column j of a (column-major) is eigenvector j
+            for (int64_t i = 0; i < n; ++i) {
+                float av = 0;
+                for (int64_t k = 0; k < n; ++k) av += A.data[i * n + k] * a[j * n + k];
+                CHECK_NEAR(av, w[j] * a[j * n + i], 1e-4 * scale);
+            }
+            for (int64_t k = 0; k < n; ++k) {
+                float dot = 0;
+                for (int64_t i = 0; i < n; ++i) dot += a[j * n + i] * a[k * n + i];
+                CHECK_NEAR(dot, j == k ? 1 : 0, 1e-4);
+            }
+        }
+    }
 }
 
 // Every weight must have the shape the config implies: a model with any one weight a row (or an

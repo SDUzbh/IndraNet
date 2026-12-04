@@ -135,16 +135,10 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
     const NaiveRefs naive = naive_refs(m, t, corrupt);
     std::vector<bool> gpu_modes;
     if (cpu_parts) gpu_modes.push_back(false);
-#ifdef TFI_USE_ACCELERATE
     if (m.gpu()) gpu_modes.push_back(true);
-#endif
     for (const bool gpu : gpu_modes) {
-#ifdef TFI_USE_ACCELERATE
         detail::set_gpu_min_rows(gpu ? 1 : std::numeric_limits<int64_t>::max());
         detail::set_gpu_min_work(gpu ? 1 : 0);
-#else
-        (void)gpu;
-#endif
         for (const auto& [residual, heads] : std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {5, 9}, {0, 0}}) {
             detail::set_patch_batch_rows(residual, heads);
             for (int64_t pos : {8, 3}) {
@@ -179,7 +173,6 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
         set_num_threads(0);
     }
     detail::set_patch_batch_rows(0, 0);
-#ifdef TFI_USE_ACCELERATE
     // A copy of the model gets its own GPU context (the context caches weights by address) and the
     // same results.
     if (m.gpu()) {
@@ -235,7 +228,6 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
     }
     detail::set_gpu_min_rows(0);
     detail::set_gpu_min_work(0);
-#endif
     set_use_gpu(false);
     CHECK(!use_gpu());
     set_use_gpu(true);
@@ -928,13 +920,11 @@ void test_forward_cached_many_layers() {
     set_device(Device::Cpu);
     test_fp16_kv(m16, c);
     test_kv_clamped(m16, m);
-#ifdef TFI_USE_ACCELERATE
     if (detail::Gpu::create()) {  // GPU steps round and clamp on the GPU
         set_device(Device::Gpu);
         test_kv_clamped(m16, m);
         CHECK(m16.has_gpu());
     }
-#endif
     set_device(before);
 }
 

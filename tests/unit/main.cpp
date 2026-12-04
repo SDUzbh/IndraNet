@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     run("core", "messages about limited precision", test_numeric_messages);
     run("core", "reshape + linear", test_reshape_and_linear);
     run("core", "matmul", test_matmul);
+    run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
     for (const auto& [name, cfg] : configs()) {
         const Model m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });
@@ -146,155 +147,156 @@ int main(int argc, char** argv) {
     run("core", "safetensors: shapes that don't fit the file", test_safetensors_bad_shapes);
     run("core", "RoPE scaling: config checks, length limit", test_rope_scaling);
     run("core", "config: d_mlp 0 is the default width", test_d_mlp_zero_is_default);
+    run("gpu", "GPU backends: which one Gpu::create picks, what it offers", test_backend_registry);
     run("gpu", "chunked GPU work: packing, retries, failure", test_gpu_chunks);
     run("gpu", "which single passes go to the GPU", test_single_pass_rule);
-#ifdef TFI_USE_ACCELERATE
-    run("gpu", "GPU linear layer (macOS)", test_gpu_linear);
-    run("gpu", "memory-mapped weights on the GPU = CPU (macOS)", test_gpu_mapped_weights);
-    run("gpu", "heads too wide for GPU attention stay on the CPU in both mode (macOS)", test_gpu_wide_heads);
-    run("gpu", "GPU used only with enough work (macOS)", test_gpu_work_threshold);
-    run("gpu", "device modes: cpu, both, gpu (macOS)", test_device_modes);
-    run("gpu", "GPU batches: multiplies, block sums, argmaxes (macOS)", test_gpu_batch);
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "circuits on the GPU = CPU, chunked, retried, falling back (macOS): " + name,
-            [&] { test_gpu_circuits(random_model(cfg, 46)); });
-    run("gpu", "GPU block operations (macOS)", test_gpu_seq);
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "GPU-resident batched passes = per-layer and plain (macOS): " + name,
-            [&] { test_gpu_resident(random_model(cfg, 43)); });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "attention on the GPU: batched passes = per-layer and plain (macOS): " + name, [&] {
-            detail::set_gpu_attention(true);
-            const Model pm = random_model(cfg, 47);
-            for (bool tiled : {true, false}) {
-                detail::set_gpu_attention_tiled(tiled);
-                test_gpu_resident(random_model(cfg, 43));
-                test_optimized_patching_matches_naive(pm, /*cpu_parts=*/tiled);  // the CPU's parts once
-            }
-            detail::set_gpu_attention_tiled(true);
-            detail::set_gpu_attention(false);
-        });
-    run("gpu", "attention on the GPU: long sequences, both kernels = CPU (macOS)", test_gpu_attention_long);
-    run("gpu", "tiled GPU attention = attention in double: fp32 and fp16 runs, block sizes, fp16 overflow (macOS)",
-        test_gpu_attention_tiled);
-    run("gpu",
-        "split-key attention = attention in double: planned by context, window and rows, sequences of one "
-        "row, fp16 caches (macOS)",
-        test_gpu_attention_split);
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu",
-            "attention + its backward on the GPU: batched gradients = run_with_gradients, attribution = CPU (macOS): " +
-                name,
-            [&] {
+    if (detail::Gpu::any_built()) {  // the GPU tests, with a GPU backend built
+        run("gpu", "GPU linear layer", test_gpu_linear);
+        run("gpu", "memory-mapped weights on the GPU = CPU", test_gpu_mapped_weights);
+        run("gpu", "heads too wide for GPU attention stay on the CPU in both mode", test_gpu_wide_heads);
+        run("gpu", "GPU used only with enough work", test_gpu_work_threshold);
+        run("gpu", "device modes: cpu, both, gpu", test_device_modes);
+        run("gpu", "GPU batches: multiplies, block sums, argmaxes", test_gpu_batch);
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "circuits on the GPU = CPU, chunked, retried, falling back: " + name,
+                [&] { test_gpu_circuits(random_model(cfg, 46)); });
+        run("gpu", "GPU block operations", test_gpu_seq);
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "GPU-resident batched passes = per-layer and plain: " + name,
+                [&] { test_gpu_resident(random_model(cfg, 43)); });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "attention on the GPU: batched passes = per-layer and plain: " + name, [&] {
                 detail::set_gpu_attention(true);
+                const Model pm = random_model(cfg, 47);
                 for (bool tiled : {true, false}) {
                     detail::set_gpu_attention_tiled(tiled);
-                    test_gpu_gradients(random_model(cfg, 44));
+                    test_gpu_resident(random_model(cfg, 43));
+                    test_optimized_patching_matches_naive(pm, /*cpu_parts=*/tiled);  // the CPU's parts once
                 }
                 detail::set_gpu_attention_tiled(true);
-                test_gpu_attribution(random_model(cfg, 45));
                 detail::set_gpu_attention(false);
             });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "single passes on the GPU in GPU-only mode = CPU, hooks included (macOS): " + name,
-            [&] { test_gpu_single_pass(random_model(cfg, 53), 9); });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "capture hooks on the GPU next to editing hooks = CPU (macOS): " + name,
-            [&] { test_gpu_captures(random_model(cfg, 56), 9); });
-    run("gpu", "single passes in both mode with the default thresholds (macOS)", test_gpu_single_pass_defaults);
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "KV cache and generate on the GPU = forward (macOS): " + name,
-            [&] { test_gpu_forward_cached(random_model(cfg, 57)); });
-    run("gpu", "KV cache on the GPU: long sequences, split-key attention = CPU (macOS)", test_gpu_forward_cached_long);
-    run("gpu", "KVBatch on the GPU: 8 and 9 sequences of one token each, split-key attention for 8 = CPU (macOS)",
-        test_gpu_forward_cached_batch_long);
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "KV cache in fp16 on the GPU = whole pass with rounded keys and values (macOS): " + name, [&] {
-            const Model m16 = random_model(cfg, 42, WeightFormat::fp16);
-            if (!m16.gpu()) return;
-            for (const Device dev : {Device::Gpu, Device::Both}) {
-                set_device(dev);
-                detail::set_gpu_min_rows(2);
-                test_fp16_kv(m16, cfg);
-                detail::set_gpu_min_rows(0);
-            }
-            set_device(Device::Gpu);  // speculative steps on the fp16 cache, rolled back on the GPU
-            test_generate_speculative(m16, random_model(cfg, 43, WeightFormat::fp16));
-            set_device(Device::Both);
-        });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "GPU work committed in chunks = one command buffer, bit for bit (macOS): " + name,
-            [&] { test_gpu_chunked_commits(random_model(cfg, 69)); });
-    {
-        uint64_t seed = 100;
+        run("gpu", "attention on the GPU: long sequences, both kernels = CPU", test_gpu_attention_long);
+        run("gpu", "tiled GPU attention = attention in double: fp32 and fp16 runs, block sizes, fp16 overflow",
+            test_gpu_attention_tiled);
+        run("gpu",
+            "split-key attention = attention in double: planned by context, window and rows, sequences of one "
+            "row, fp16 caches",
+            test_gpu_attention_split);
         for (const auto& [name, cfg] : gpu_block_configs())
-            run("gpu", "KV caches on CPU and GPU: random operations = whole passes, copies consistent (macOS): " + name,
-                [&, s = seed++] {
-                    test_kv_random(random_model(cfg, 63), s);
-                    test_kv_random(random_model(cfg, 63, WeightFormat::fp16), s + 1000);  // the cache in fp16
-                });
-    }
-    run("gpu", "KV cache on the GPU with fp16 multiplies: one run, its fp32 repeat finds the inputs intact (macOS)",
-        test_gpu_fp16_cached_repeat);
-    run("gpu", "single passes on the GPU in GPU-only mode: long sequences (macOS)", [&] {
-        for (const auto& [name, cfg] : long_attention_configs()) test_gpu_single_pass(random_model(cfg, 54), 48);
-    });
-    run("gpu",
-        "attention + its backward on the GPU: long sequences, gradients = run_with_gradients, neural accelerators "
-        "on and off (macOS)",
-        [&] {
-            detail::set_gpu_attention(true);
-            for (const bool tensor : {true, false}) {
-                detail::set_gpu_attention_tensor(tensor);
-                for (const auto& [name, cfg] : long_attention_configs())
-                    test_gpu_gradients(random_model(cfg, 52), {48, 17, 33, 1});
-            }
-            detail::set_gpu_attention_tensor(true);
-            detail::set_gpu_attention(false);
-        });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "GPU batched gradients = run_with_gradients (macOS): " + name,
-            [&] { test_gpu_gradients(random_model(cfg, 44)); });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu",
-            "run_with_gradients on the GPU = CPU: every hook point, every row's logits, editing hooks (macOS): " + name,
-            [&] { test_gpu_run_with_gradients(random_model(cfg, 58), 9); });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        for (const WeightFormat f : {WeightFormat::fp32, WeightFormat::fp16})
             run("gpu",
-                std::format("pull back on the GPU = CPU{} (macOS): {}", f == WeightFormat::fp16 ? ", fp16" : "", name),
-                [&] { test_gpu_pull_back(random_model(cfg, 61, f), 9); });
-    run("gpu", "pull back on the GPU = CPU: long sequences (macOS)", [&] {
-        for (const auto& [name, cfg] : long_attention_configs()) test_gpu_pull_back(random_model(cfg, 62), 48);
-    });
-    run("gpu", "fp16 back-multiplies on the GPU (macOS)", test_gpu_half_linear_t);
-    run("gpu", "fp16 runs done in float32 are counted (macOS)", test_gpu_half_counts);
-    run("gpu", "run_with_gradients on the GPU = CPU: long sequences, editing hooks (macOS)", [&] {
-        for (const auto& [name, cfg] : long_attention_configs()) test_gpu_run_with_gradients(random_model(cfg, 59), 48);
-    });
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "attribution + mixed patching on the GPU = CPU (macOS): " + name,
-            [&] { test_gpu_attribution(random_model(cfg, 45)); });
-    run("gpu", "attribution: the corrupted run matches the clean one with gradients on the GPU, fp16 too (macOS)",
-        test_attribution_corrupted_run_matches_clean);
-    for (const auto& [name, cfg] : gpu_block_configs())
-        run("gpu", "fp16 weights on the GPU: = rounded float32 weights; gradients, attribution = CPU (macOS): " + name,
-            [&] {
-                test_gpu_fp16_matches_rounded(random_model(cfg, 43, WeightFormat::fp16));
-                test_gpu_gradients(random_model(cfg, 44, WeightFormat::fp16));
-                test_gpu_attribution(random_model(cfg, 45, WeightFormat::fp16));
+                "attention + its backward on the GPU: batched gradients = run_with_gradients, attribution = CPU: " +
+                    name,
+                [&] {
+                    detail::set_gpu_attention(true);
+                    for (bool tiled : {true, false}) {
+                        detail::set_gpu_attention_tiled(tiled);
+                        test_gpu_gradients(random_model(cfg, 44));
+                    }
+                    detail::set_gpu_attention_tiled(true);
+                    test_gpu_attribution(random_model(cfg, 45));
+                    detail::set_gpu_attention(false);
+                });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "single passes on the GPU in GPU-only mode = CPU, hooks included: " + name,
+                [&] { test_gpu_single_pass(random_model(cfg, 53), 9); });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "capture hooks on the GPU next to editing hooks = CPU: " + name,
+                [&] { test_gpu_captures(random_model(cfg, 56), 9); });
+        run("gpu", "single passes in both mode with the default thresholds", test_gpu_single_pass_defaults);
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "KV cache and generate on the GPU = forward: " + name,
+                [&] { test_gpu_forward_cached(random_model(cfg, 57)); });
+        run("gpu", "KV cache on the GPU: long sequences, split-key attention = CPU", test_gpu_forward_cached_long);
+        run("gpu", "KVBatch on the GPU: 8 and 9 sequences of one token each, split-key attention for 8 = CPU",
+            test_gpu_forward_cached_batch_long);
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "KV cache in fp16 on the GPU = whole pass with rounded keys and values: " + name, [&] {
+                const Model m16 = random_model(cfg, 42, WeightFormat::fp16);
+                if (!m16.gpu()) return;
+                for (const Device dev : {Device::Gpu, Device::Both}) {
+                    set_device(dev);
+                    detail::set_gpu_min_rows(2);
+                    test_fp16_kv(m16, cfg);
+                    detail::set_gpu_min_rows(0);
+                }
+                set_device(Device::Gpu);  // speculative steps on the fp16 cache, rolled back on the GPU
+                test_generate_speculative(m16, random_model(cfg, 43, WeightFormat::fp16));
+                set_device(Device::Both);
             });
-    for (const auto& [name, cfg] : gpu_block_configs())
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "GPU work committed in chunks = one command buffer, bit for bit: " + name,
+                [&] { test_gpu_chunked_commits(random_model(cfg, 69)); });
+        {
+            uint64_t seed = 100;
+            for (const auto& [name, cfg] : gpu_block_configs())
+                run("gpu", "KV caches on CPU and GPU: random operations = whole passes, copies consistent: " + name,
+                    [&, s = seed++] {
+                        test_kv_random(random_model(cfg, 63), s);
+                        test_kv_random(random_model(cfg, 63, WeightFormat::fp16), s + 1000);  // the cache in fp16
+                    });
+        }
+        run("gpu", "KV cache on the GPU with fp16 multiplies: one run, its fp32 repeat finds the inputs intact",
+            test_gpu_fp16_cached_repeat);
+        run("gpu", "single passes on the GPU in GPU-only mode: long sequences", [&] {
+            for (const auto& [name, cfg] : long_attention_configs()) test_gpu_single_pass(random_model(cfg, 54), 48);
+        });
         run("gpu",
-            "fp16 runs: multiplies' inputs written as fp16 where they are made = half_k's copies, float32 kept for "
-            "hooks, overflow repeated (macOS): " +
-                name,
-            [&] { test_gpu_half_outputs(random_model(cfg, 46, WeightFormat::fp16)); });
-    run("gpu", "fp16 runs: multiplies' inputs written as fp16 where they are made, long sequences (macOS)", [&] {
-        for (const auto& [name, cfg] : long_attention_configs())
-            test_gpu_half_outputs(random_model(cfg, 47, WeightFormat::fp16));
-    });
-#endif
+            "attention + its backward on the GPU: long sequences, gradients = run_with_gradients, neural accelerators "
+            "on and off",
+            [&] {
+                detail::set_gpu_attention(true);
+                for (const bool tensor : {true, false}) {
+                    detail::set_gpu_attention_tensor(tensor);
+                    for (const auto& [name, cfg] : long_attention_configs())
+                        test_gpu_gradients(random_model(cfg, 52), {48, 17, 33, 1});
+                }
+                detail::set_gpu_attention_tensor(true);
+                detail::set_gpu_attention(false);
+            });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "GPU batched gradients = run_with_gradients: " + name,
+                [&] { test_gpu_gradients(random_model(cfg, 44)); });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu",
+                "run_with_gradients on the GPU = CPU: every hook point, every row's logits, editing hooks: " + name,
+                [&] { test_gpu_run_with_gradients(random_model(cfg, 58), 9); });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            for (const WeightFormat f : {WeightFormat::fp32, WeightFormat::fp16})
+                run("gpu",
+                    std::format("pull back on the GPU = CPU{}: {}", f == WeightFormat::fp16 ? ", fp16" : "", name),
+                    [&] { test_gpu_pull_back(random_model(cfg, 61, f), 9); });
+        run("gpu", "pull back on the GPU = CPU: long sequences", [&] {
+            for (const auto& [name, cfg] : long_attention_configs()) test_gpu_pull_back(random_model(cfg, 62), 48);
+        });
+        run("gpu", "fp16 back-multiplies on the GPU", test_gpu_half_linear_t);
+        run("gpu", "fp16 runs done in float32 are counted", test_gpu_half_counts);
+        run("gpu", "run_with_gradients on the GPU = CPU: long sequences, editing hooks", [&] {
+            for (const auto& [name, cfg] : long_attention_configs()) test_gpu_run_with_gradients(random_model(cfg, 59), 48);
+        });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "attribution + mixed patching on the GPU = CPU: " + name,
+                [&] { test_gpu_attribution(random_model(cfg, 45)); });
+        run("gpu", "attribution: the corrupted run matches the clean one with gradients on the GPU, fp16 too",
+            test_attribution_corrupted_run_matches_clean);
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu", "fp16 weights on the GPU: = rounded float32 weights; gradients, attribution = CPU: " + name,
+                [&] {
+                    test_gpu_fp16_matches_rounded(random_model(cfg, 43, WeightFormat::fp16));
+                    test_gpu_gradients(random_model(cfg, 44, WeightFormat::fp16));
+                    test_gpu_attribution(random_model(cfg, 45, WeightFormat::fp16));
+                });
+        for (const auto& [name, cfg] : gpu_block_configs())
+            run("gpu",
+                "fp16 runs: multiplies' inputs written as fp16 where they are made = half_k's copies, float32 kept for "
+                "hooks, overflow repeated: " +
+                    name,
+                [&] { test_gpu_half_outputs(random_model(cfg, 46, WeightFormat::fp16)); });
+        run("gpu", "fp16 runs: multiplies' inputs written as fp16 where they are made, long sequences", [&] {
+            for (const auto& [name, cfg] : long_attention_configs())
+                test_gpu_half_outputs(random_model(cfg, 47, WeightFormat::fp16));
+        });
+    }
     run("analysis", "NaN never matches", test_nan_never_matches);
     run("analysis", "patch gap threshold", test_patch_gap_threshold);
     run("analysis", "per-layer head counts", test_heterogeneous_heads);

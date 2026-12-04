@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
-# macOS builds need macOS 26 or newer and its SDK (src/gpu/gpu.mm: Metal 4); set before project() so it takes effect.
+# macOS builds need macOS 26 or newer and its SDK (src/backend/metal/: Metal 4); set before project() so it takes effect.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS version")
 if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 26.0)
   message(WARNING "CMAKE_OSX_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET} is below macOS 26, which IndraNet needs "
-                  "(src/gpu/gpu.mm uses Metal 4); building for 26.0 instead")
+                  "(src/backend/metal/ uses Metal 4); building for 26.0 instead")
   set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
 project(IndraNet VERSION 0.1.0 LANGUAGES CXX)
@@ -28,14 +28,14 @@ option(TFI_BUILD_TOOLS "Build indra, tfi_golden and tfi_tests" ${tfi_tools_defau
 # lists them. The library is one archive of every layer; TFI_CHECK_LAYERS also builds each layer as a shared
 # library linked only to the layers below it, so that any call into a layer above fails to link, and
 # tools/check_layers.py (the ctest test "layers") checks the same of every #include.
-set(TFI_LAYERS support text core gpu model analysis generation)
+set(TFI_LAYERS support text core backend model analysis generation)
 set(tfi_deps_support)
 set(tfi_deps_text support)
 set(tfi_deps_core support)
-set(tfi_deps_gpu core support)
-set(tfi_deps_model gpu core text support)
-set(tfi_deps_analysis model gpu core text support)
-set(tfi_deps_generation analysis model gpu core text support)
+set(tfi_deps_backend core support)
+set(tfi_deps_model backend core text support)
+set(tfi_deps_analysis model backend core text support)
+set(tfi_deps_generation analysis model backend core text support)
 option(TFI_CHECK_LAYERS "Also link each layer of the library on its own, to check that none uses a layer above it" OFF)
 
 set(TFI_SOURCES)
@@ -61,7 +61,7 @@ target_compile_options(tfi PRIVATE -Wall -Wextra)
 find_package(Threads REQUIRED)
 target_link_libraries(tfi PUBLIC Threads::Threads)
 
-# macOS: Accelerate for matrix multiplies, Metal for the GPU path of batched patching (src/gpu/gpu.mm).
+# macOS: Accelerate for the CPU's matrix multiplies, and the Metal GPU backend (src/backend/metal/).
 # PUBLIC so the unit tests also exercise the macOS-only paths.
 if(APPLE)
   find_library(ACCELERATE Accelerate)
@@ -72,10 +72,10 @@ if(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-    target_sources(tfi PRIVATE src/gpu/gpu.mm)
-    list(APPEND tfi_sources_gpu src/gpu/gpu.mm)
-    set_source_files_properties(src/gpu/gpu.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_compile_definitions(tfi PUBLIC TFI_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
+    target_sources(tfi PRIVATE src/backend/metal/metal.mm)
+    list(APPEND tfi_sources_backend src/backend/metal/metal.mm)
+    set_source_files_properties(src/backend/metal/metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_compile_definitions(tfi PUBLIC TFI_USE_ACCELERATE ACCELERATE_NEW_LAPACK TFI_WITH_METAL)
     target_link_libraries(tfi PUBLIC "-framework Accelerate" "-framework Metal" "-framework MetalPerformanceShaders"
                                      "-framework Foundation")
   endif()

@@ -1,9 +1,10 @@
-// The GPU side of batched patching passes: matrix multiplies through Metal Performance Shaders, and
-// (Gpu::Seq) whole layers but for attention, with the residual stream kept on the GPU.
-// macOS only (TFI_USE_ACCELERATE); internal, not part of the public API.
+// The engine's GPU backend interface: what the model and the analyses ask of a GPU, whichever API runs it.
+// A backend implements Gpu (its matrix multiplies and capabilities), the op programs that Gpu::Seq records
+// (whole layers, the residual stream kept on the device) and Gpu::Batch's independent work; backend_impl.h is the
+// side only backends see. Metal (backend/metal/) is the one backend today; Gpu::create picks one at run time, and
+// with none built or no device it returns null and everything runs on the CPU.
+// Compiles on every platform: no GPU API here. Internal, not part of the public API.
 #pragma once
-
-#ifdef TFI_USE_ACCELERATE
 
 #include <algorithm>
 #include <cstdint>
@@ -11,7 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "gpu_chunks.h"
+#include "backend/chunks.h"
 #include "tfi/numerics.h"
 #include "tfi/tensor.h"
 #include "tfi/weight.h"
@@ -27,13 +28,29 @@ class Gpu {
     class Seq;
     class Batch;
 
-    // nullptr when there is no Metal device (e.g. some virtual machines): callers then use the CPU.
+    // The backend named by TFI_BACKEND ("metal", or "none" for no GPU; unset: the first one available), or
+    // nullptr when there is none: none built, no device (e.g. some virtual machines), or "none". Callers then use
+    // the CPU.
     static std::unique_ptr<Gpu> create();
+    // Whether any GPU backend was built into the library (no device needed).
+    static bool any_built();
+
+    // What a backend offers, for the placement rules and the tests.
+    struct Caps {
+        const char* name = "";             // "metal"
+        bool unified_memory = false;       // the CPU reads and writes device buffers in place (Seq::data, Batch)
+        bool fp16_multiply = false;        // fp16-input multiplies with fp32 sums (the fp16 runs)
+        int64_t max_buffer_bytes = 0;      // the largest single buffer
+        int64_t working_set_bytes = 0;     // what the device should hold at once (0: not known)
+    };
+    virtual const Caps& caps() const = 0;
 
     // The largest head size the attention kernels take (their threadgroup arrays hold one head's
     // query or key / value row). Layers with wider heads keep attention on the CPU.
     static constexpr int64_t kMaxHeadDim = 512;
-    ~Gpu();
+    virtual ~Gpu();
+    Gpu(const Gpu&) = delete;
+    Gpu& operator=(const Gpu&) = delete;
 
     // linear(x, W, b) on the GPU: x (..., k), W (n, k). A float32 W is copied to the GPU the first
     // time it is used; a half-precision W (WeightFormat::fp16) is used where it is, without a copy.
@@ -46,24 +63,28 @@ class Gpu {
     Tensor linear(const Tensor& x, const Weight& W, const Weight* b, bool fp16 = false);
 
     // (gpu_attention_tensor_available, gpu_attention_backward_accelerated)
-    bool attention_tensor_available(int64_t D);
-    bool attention_backward_tensor_available(int64_t D);
+    virtual bool attention_tensor_available(int64_t D) = 0;
+    virtual bool attention_backward_tensor_available(int64_t D) = 0;
 
     // linear(x, Ws[i], bs[i]) for every i in one GPU submission: x is copied to the GPU once and
     // the thread waits once, instead of once per weight. Results are identical to separate
     // linear() calls. bs[i] may be null; bs may be empty (no biases).
-    std::vector<Tensor> linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
-                                    const std::vector<const Weight*>& bs, bool fp16 = false);
+    virtual std::vector<Tensor> linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
+                                            const std::vector<const Weight*>& bs, bool fp16 = false) = 0;
 
     // fp16 work since this Gpu was made (linear_many, Seq::run), and what a caller that tries fp16 and then float32
     // itself adds. Thread-safe.
-    HalfCounts half_counts() const;
-    void count_half(bool fell_back);
+    virtual HalfCounts half_counts() const = 0;
+    virtual void count_half(bool fell_back) = 0;
 
-  private:
-    Gpu();
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // The backend's side of a Seq and a Batch (backend_impl.h).
+    struct SeqBackend;
+    struct BatchBackend;
+    virtual std::unique_ptr<SeqBackend> new_seq() = 0;
+    virtual std::unique_ptr<BatchBackend> new_batch() = 0;
+
+  protected:
+    Gpu() = default;
 };
 
 // Operations on GPU-resident fp32 buffers ("slots"), recorded and then run as one GPU submission:
@@ -205,9 +226,52 @@ class Gpu::Seq {
     // overwrite a slot that they read before writing it (anything the CPU or an earlier run left there).
     void run(bool fp16);
 
+    // An operation as recorded, for backends (which encode them in run()): its slots, sizes and arguments.
+    struct Op {
+        enum Kind {
+            Linear,
+            LinearT,
+            Norm,
+            NormBwd,
+            Act,
+            Glu,
+            Add,
+            Copy,
+            ActBwd,
+            GluBwd,
+            Rope,
+            Attention,
+            AttentionBwd,
+            Pattern,
+            Apply,
+            DPattern,
+            PatternBwd,
+            KvAppend,
+            RoundHalf,
+            SegSum
+        } kind;
+        int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = 0, j = -1;
+        int kb = -1;                        // Attention: each row's start in pk / pv (uint), or none
+        int more[4] = {0, 0, 0, 0};         // AttentionBwd: delta, dq, dk, dv
+        AttnShape attn{};                   // Attention
+        int64_t heads = 0, D = 0, rot = 0;  // Rope
+        float scale = 1.f;                  // Rope
+        int64_t rows = 0, n = 0;
+        int64_t offset = 0;             // Copy, KvAppend: where in slot a it starts (floats)
+        int64_t offset_y = 0;           // Copy: where in slot c it goes
+        const Tensor* W = nullptr;      // Norm, NormBwd
+        const Tensor* bias = nullptr;   // Norm
+        const Weight* lw = nullptr;     // Linear, LinearT
+        const Weight* lbias = nullptr;  // Linear
+        GpuAct act = GpuAct::Relu;
+        float eps = 0.f;
+        bool layernorm = false;
+        bool inverse = false;  // Rope
+    };
+
   private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::vector<Op> ops_;
+    std::unique_ptr<SeqBackend> impl_;
 };
 
 // A KVCache's copy on the GPU (Model::forward_cached): every layer's keys and values in slots of a
@@ -233,7 +297,7 @@ struct GpuKV {
 };
 
 // Independent GPU work whose results only come back to the CPU at the end (circuits). Operations
-// are recorded in groups; run() hands them to run_chunks (gpu_chunks.h): whole groups per command
+// are recorded in groups; run() hands them to run_chunks (chunks.h): whole groups per command
 // buffer under gpu_chunk_flops(), all committed before one wait, a failed one run again, and
 // GpuFailure if it keeps failing (the caller then computes the result on the CPU). So a group must
 // never read a scratch value that another group wrote.
@@ -282,8 +346,7 @@ class Gpu::Batch {
     void run();
 
   private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<BatchBackend> impl_;
 };
 
 // Gpu::Seq::run commits a command buffer every this many linear layers, so that the GPU starts on the
@@ -317,5 +380,3 @@ bool gpu_attention_backward_accelerated(Gpu& gpu, int64_t D);
 
 }  // namespace detail
 }  // namespace tfi
-
-#endif

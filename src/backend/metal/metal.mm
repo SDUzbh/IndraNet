@@ -1,7 +1,6 @@
 // GPU matrix multiplies through Metal Performance Shaders (see gpu.h).
-#include "gpu.h"
+#include "backend/backend.h"
 
-#ifdef TFI_USE_ACCELERATE
 
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -25,37 +24,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "backend/backend_impl.h"
+
 namespace tfi {
 namespace detail {
 
 namespace {
-constexpr int64_t kDefaultMinRows = 256;  // tuned on an M5 Pro
 constexpr size_t kPoolFloor = size_t(256) << 20;  // free buffers a pass ending may always leave pooled (Gpu::Seq)
-constexpr double kDefaultMinWork = 6e10;  // tuned on an M5 Pro (models of 1-85M parameters)
-std::atomic<int64_t> g_min_rows{0};
-std::atomic<double> g_min_work{0};
 }  // namespace
-
-int64_t gpu_min_rows() {
-    if (gpu_only()) return 1;  // GPU-only: no threshold
-    const int64_t r = g_min_rows.load();
-    return r > 0 ? r : kDefaultMinRows;
-}
-void set_gpu_min_rows(int64_t rows) { g_min_rows = rows; }
-double gpu_min_work() {
-    if (gpu_only()) return 0;  // GPU-only: no threshold
-    const double w = g_min_work.load();
-    return w > 0 ? w : kDefaultMinWork;
-}
-void set_gpu_min_work(double multiply_adds) { g_min_work = multiply_adds; }
-namespace {
-std::atomic<bool> g_attn_tensor{true};
-std::atomic<int64_t> g_split_dispatches{0}, g_split_chunks{0};  // Gpu::Seq::split_counts
-std::atomic<bool> g_half_outputs{true};
-std::atomic<int64_t> g_half_written{0}, g_f32_skipped{0};  // Gpu::Seq::half_output_counts
-}  // namespace
-void set_gpu_attention_tensor(bool on) { g_attn_tensor = on; }
-void set_gpu_half_outputs(bool on) { g_half_outputs = on; }
 
 // Kernels of Gpu::Seq, compiled when first needed. The math is src/support/vmath.h's (same polynomials),
 // so GPU and CPU agree to float rounding.
@@ -1295,7 +1271,7 @@ bool to_half(const float* src, __fp16* dst, int64_t n) {
     return out_of_range == 0;
 }
 
-struct Gpu::Impl {
+struct MetalImpl {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     std::mutex mutex;  // guards the weight caches and pool
@@ -1527,39 +1503,50 @@ struct Gpu::Impl {
     }
 };
 
-Gpu::Gpu() : impl_(new Impl) {}
-Gpu::~Gpu() = default;
+// The Metal backend's Gpu.
+class MetalGpu final : public Gpu {
+  public:
+    std::unique_ptr<MetalImpl> impl_ = std::make_unique<MetalImpl>();
+    Caps caps_;
 
-std::unique_ptr<Gpu> Gpu::create() {
+    const Caps& caps() const override { return caps_; }
+    bool attention_tensor_available(int64_t D) override;
+    bool attention_backward_tensor_available(int64_t D) override;
+    std::vector<Tensor> linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
+                                    const std::vector<const Weight*>& bs, bool fp16) override;
+    HalfCounts half_counts() const override;
+    void count_half(bool fell_back) override;
+    std::unique_ptr<SeqBackend> new_seq() override;
+    std::unique_ptr<BatchBackend> new_batch() override;
+};
+
+std::unique_ptr<Gpu> make_metal_gpu() {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device || !MPSSupportsMTLDevice(device)) return nullptr;
-        std::unique_ptr<Gpu> gpu(new Gpu);
+        auto gpu = std::make_unique<MetalGpu>();
         gpu->impl_->device = device;
         gpu->impl_->queue = [device newCommandQueue];
         if (!gpu->impl_->queue) return nullptr;
+        gpu->caps_.name = "metal";
+        gpu->caps_.unified_memory = device.hasUnifiedMemory;
+        gpu->caps_.fp16_multiply = true;
+        gpu->caps_.max_buffer_bytes = static_cast<int64_t>(device.maxBufferLength);
+        gpu->caps_.working_set_bytes = static_cast<int64_t>(device.recommendedMaxWorkingSetSize);
         return gpu;
     }
 }
 
-bool Gpu::attention_tensor_available(int64_t D) { return impl_->attn_tensor_kernel(D, false) != nil; }
-bool gpu_attention_tensor_available(Gpu& gpu, int64_t D) { return gpu.attention_tensor_available(D); }
-bool Gpu::attention_backward_tensor_available(int64_t D) {
+bool MetalGpu::attention_tensor_available(int64_t D) { return impl_->attn_tensor_kernel(D, false) != nil; }
+bool MetalGpu::attention_backward_tensor_available(int64_t D) {
     const auto [dq, dkv] = impl_->attn_tensor_bwd(D);
     return dq != nil && dkv != nil;
 }
-bool gpu_attention_backward_accelerated(Gpu& gpu, int64_t D) {
-    return g_attn_tensor.load() && gpu.attention_backward_tensor_available(D);
-}
 
-HalfCounts Gpu::half_counts() const { return {impl_->half_runs.load(), impl_->half_fell_back.load()}; }
-void Gpu::count_half(bool fell_back) { impl_->count_half(fell_back); }
+HalfCounts MetalGpu::half_counts() const { return {impl_->half_runs.load(), impl_->half_fell_back.load()}; }
+void MetalGpu::count_half(bool fell_back) { impl_->count_half(fell_back); }
 
-Tensor Gpu::linear(const Tensor& x, const Weight& W, const Weight* b, bool fp16) {
-    return std::move(linear_many(x, {&W}, {b}, fp16)[0]);
-}
-
-std::vector<Tensor> Gpu::linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
+std::vector<Tensor> MetalGpu::linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
                                      const std::vector<const Weight*>& bs, bool fp16) {
     if (!bs.empty() && bs.size() != Ws.size()) throw std::invalid_argument("linear_many: one bias per weight");
     const int64_t k = x.size(-1), m = k ? x.numel() / k : 0;
@@ -1575,12 +1562,12 @@ std::vector<Tensor> Gpu::linear_many(const Tensor& x, const std::vector<const We
         ys.emplace_back(std::move(shape));
     }
     if (m == 0) return ys;
-    Impl& g = *impl_;
+    MetalImpl& g = *impl_;
     const size_t nw = Ws.size();
     @autoreleasepool {
         // Each weight takes fp16 inputs if asked and both it and x fit, else fp32 inputs (with a
         // half-precision weight, fp32 x times its fp16 values: as exact as linear()).
-        std::vector<Impl::WBuf> wb(nw);
+        std::vector<MetalImpl::WBuf> wb(nw);
         std::vector<bool> half(nw, false);  // fp16 inputs
         id<MTLBuffer> xh = nil, xf = nil;
         if (fp16) {
@@ -1668,53 +1655,16 @@ std::vector<Tensor> Gpu::linear_many(const Tensor& x, const std::vector<const We
 
 // --- Gpu::Seq ---------------------------------------------------------------------------
 
-struct Gpu::Seq::Impl {
-    Gpu::Impl& g;
+struct MetalSeq final : Gpu::SeqBackend {
+    MetalImpl& g;
     struct Slot {
         id<MTLBuffer> buf = nil, half = nil;  // half: fp16 copy for half-precision multiplies
         int64_t floats = 0;
     };
-    struct Op {
-        enum Kind {
-            Linear,
-            LinearT,
-            Norm,
-            NormBwd,
-            Act,
-            Glu,
-            Add,
-            Copy,
-            ActBwd,
-            GluBwd,
-            Rope,
-            Attention,
-            AttentionBwd,
-            Pattern,
-            Apply,
-            DPattern,
-            PatternBwd,
-            KvAppend,
-            RoundHalf,
-            SegSum
-        } kind;
-        int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = 0, j = -1;
-        int kb = -1;                        // Attention: each row's start in pk / pv (uint), or none
-        int more[4] = {0, 0, 0, 0};         // AttentionBwd: delta, dq, dk, dv
-        Gpu::Seq::AttnShape attn{};         // Attention
-        int64_t heads = 0, D = 0, rot = 0;  // Rope
-        float scale = 1.f;                  // Rope
-        int64_t rows = 0, n = 0;
-        int64_t offset = 0;             // Copy, KvAppend: where in slot a it starts (floats)
-        int64_t offset_y = 0;           // Copy: where in slot c it goes
-        const Tensor* W = nullptr;      // Norm, NormBwd
-        const Tensor* bias = nullptr;   // Norm
-        const Weight* lw = nullptr;     // Linear, LinearT
-        const Weight* lbias = nullptr;  // Linear
-        GpuAct act = GpuAct::Relu;
-        float eps = 0.f;
-        bool layernorm = false;
-        bool inverse = false;  // Rope
-    };
+    using Op = Gpu::Seq::Op;
+    using AttnShape = Gpu::Seq::AttnShape;
+    using AttnSlots = Gpu::Seq::AttnSlots;
+    static constexpr int64_t kMaxHeadDim = Gpu::kMaxHeadDim;
     std::vector<Slot> slots;
     std::vector<Op> ops;
     id<MTLBuffer> flag = nil;   // set by half_k when an input does not fit fp16
@@ -1729,7 +1679,11 @@ struct Gpu::Seq::Impl {
     id<MTLComputeCommandEncoder> enc = nil;
     std::vector<bool> half_valid;
 
-    explicit Impl(Gpu::Impl& gpu) : g(gpu) {}
+    explicit MetalSeq(MetalImpl& gpu) : g(gpu) {}
+    ~MetalSeq() override;
+    float* reserve(int slot, int64_t floats) override;
+    float* data(int slot) override;
+    void run(std::vector<Op>& recorded, bool fp16) override;
 
     Slot& slot(int i) {
         if (i < 0 || static_cast<size_t>(i) >= slots.size() || !slots[i].buf)
@@ -1824,7 +1778,7 @@ struct Gpu::Seq::Impl {
                 const bool multiply = o.kind == Op::Linear || o.kind == Op::LinearT;
                 if (multiply && o.a == t && o.c != t) {
                     const int64_t reads = o.rows * (o.kind == Op::Linear ? o.lw->shape[1] : o.lw->shape[0]);
-                    const Gpu::Impl::WBuf wb = g.weight_for(*o.lw, true);
+                    const MetalImpl::WBuf wb = g.weight_for(*o.lw, true);
                     if (wb.buf && wb.half && reads <= n) half_reader = true;
                     else other_reader = true;
                     continue;
@@ -1875,7 +1829,7 @@ struct Gpu::Seq::Impl {
         need(op.c, m * n);
         if (m == 0 || n == 0) return;
         if (k == 0) throw std::logic_error("Gpu::Seq: linear with an empty input");
-        Gpu::Impl::WBuf wb = fp16 ? g.weight_for(W, true) : Gpu::Impl::WBuf{};
+        MetalImpl::WBuf wb = fp16 ? g.weight_for(W, true) : MetalImpl::WBuf{};
         const bool half = wb.buf && wb.half;  // fp16 inputs
         id<MTLBuffer> in = slot(op.a).buf;
         if (half) {
@@ -1924,7 +1878,7 @@ struct Gpu::Seq::Impl {
         need(op.c, m * k);
         if (m == 0 || k == 0) return;
         if (n == 0) throw std::logic_error("Gpu::Seq: linear_t with an empty input");
-        Gpu::Impl::WBuf wb = fp16 ? g.weight_for(W, true) : Gpu::Impl::WBuf{};
+        MetalImpl::WBuf wb = fp16 ? g.weight_for(W, true) : MetalImpl::WBuf{};
         const bool half = wb.buf && wb.half;  // fp16 inputs
         id<MTLBuffer> in = slot(op.a).buf;
         if (half) in = half_copy(op.a, m * n);
@@ -2143,8 +2097,7 @@ struct Gpu::Seq::Impl {
                                                            A.rows, A.window)
                              : 0;
                 if (nsplit > 0) {
-                    ++g_split_dispatches;
-                    g_split_chunks += nsplit;
+                    count_split(nsplit);
                     const size_t bytes = static_cast<size_t>(A.rows * A.H * nsplit * (A.D + 2)) * sizeof(float);
                     if (split_bytes < bytes) {
                         if (split)
@@ -2194,7 +2147,7 @@ struct Gpu::Seq::Impl {
                 // positions' keys and values (made here, flagging values outside fp16's range); otherwise on the
                 // float32 values, unless those keys and values are fp16 (the tiled kernel then).
                 id<MTLComputePipelineState> tensor_k =
-                    tiled && A.block_rows % 16 == 0 && g_attn_tensor.load() && (half_math || !A.half_prefix)
+                    tiled && A.block_rows % 16 == 0 && gpu_attention_tensor_on() && (half_math || !A.half_prefix)
                         ? g.attn_tensor_kernel(A.D, half_math)
                         : nil;
                 if (tensor_k) {
@@ -2412,7 +2365,7 @@ struct Gpu::Seq::Impl {
                                     0u,       0u,         A.scale,  A.cap};
                 // The neural accelerators where available, on the forward pass's blocks of rows.
                 using Pipes = std::pair<id<MTLComputePipelineState>, id<MTLComputePipelineState>>;
-                const auto [dq_k, dkv_k] = op.i >= 0 && A.blocks > 0 && A.block_rows % 16 == 0 && g_attn_tensor.load()
+                const auto [dq_k, dkv_k] = op.i >= 0 && A.blocks > 0 && A.block_rows % 16 == 0 && gpu_attention_tensor_on()
                                                ? g.attn_tensor_bwd(A.D)
                                                : Pipes{};
                 if (dq_k && dkv_k) {
@@ -2526,8 +2479,7 @@ struct Gpu::Seq::Impl {
         }
         if (out_plan & kHalfOut) {  // it wrote its fp16 copy itself (plan_half_outputs)
             half_valid[multiply_input(op).first] = true;
-            ++g_half_written;
-            if (out_plan & kSkipF32) ++g_f32_skipped;
+            count_half_output((out_plan & kSkipF32) != 0);
         }
     }
 
@@ -2555,7 +2507,7 @@ struct Gpu::Seq::Impl {
             };
             const int64_t every = commit_linears();
             const std::vector<uint8_t> plan =
-                fp16 && g_half_outputs.load() ? plan_half_outputs() : std::vector<uint8_t>(ops.size(), 0);
+                fp16 && gpu_half_outputs_on() ? plan_half_outputs() : std::vector<uint8_t>(ops.size(), 0);
             try {
                 int64_t linears = 0;
                 for (size_t i = 0; i < ops.size(); ++i) {
@@ -2586,20 +2538,22 @@ struct Gpu::Seq::Impl {
     }
 };
 
-Gpu::Seq::Seq(Gpu& gpu) : impl_(new Impl(*gpu.impl_)) {
-    gpu.impl_->load_kernels();
-    impl_->flag = gpu.impl_->acquire(sizeof(uint32_t));
+std::unique_ptr<Gpu::SeqBackend> MetalGpu::new_seq() {
+    auto s = std::make_unique<MetalSeq>(*impl_);
+    impl_->load_kernels();
+    s->flag = impl_->acquire(sizeof(uint32_t));
+    return s;
 }
 
-Gpu::Seq::~Seq() {
-    Impl& s = *impl_;
+MetalSeq::~MetalSeq() {
+    MetalSeq& s = *this;
     size_t bytes = 0;  // what this pass gives back
     auto give = [&](id<MTLBuffer> b) {
         if (!b) return;
         bytes += b.length;
         s.g.release(b);
     };
-    for (Impl::Slot& slot : s.slots) {
+    for (Slot& slot : s.slots) {
         give(slot.buf);
         give(slot.half);
     }
@@ -2609,11 +2563,10 @@ Gpu::Seq::~Seq() {
     s.g.trim(std::max(bytes, kPoolFloor));
 }
 
-float* Gpu::Seq::reserve(int slot, int64_t floats) {
-    if (slot < 0) throw std::invalid_argument("Gpu::Seq: negative slot");
-    Impl& s = *impl_;
+float* MetalSeq::reserve(int slot, int64_t floats) {
+    MetalSeq& s = *this;
     if (static_cast<size_t>(slot) >= s.slots.size()) s.slots.resize(static_cast<size_t>(slot) + 1);
-    Impl::Slot& sl = s.slots[slot];
+    Slot& sl = s.slots[slot];
     if (!sl.buf || sl.floats < floats) {
         if (sl.buf) s.g.release(sl.buf);
         sl.buf = s.g.acquire(static_cast<size_t>(std::max<int64_t>(floats, 1)) * sizeof(float));
@@ -2622,307 +2575,30 @@ float* Gpu::Seq::reserve(int slot, int64_t floats) {
     return static_cast<float*>(sl.buf.contents);
 }
 
-float* Gpu::Seq::data(int slot) { return static_cast<float*>(impl_->slot(slot).buf.contents); }
+float* MetalSeq::data(int i) { return static_cast<float*>(slot(i).buf.contents); }
 
-void Gpu::Seq::linear(int x, int y, int64_t rows, const Weight& W, const Weight* b) {
-    if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
-    if (b && b->is_fp16()) throw std::invalid_argument("Gpu::Seq: linear biases must be float32");
-    Impl::Op op{Impl::Op::Linear};
-    op.a = x;
-    op.c = y;
-    op.rows = rows;
-    op.lw = &W;
-    op.lbias = b;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::norm(int x, int y, int64_t rows, const Tensor& w, const Tensor* b, bool layernorm, float eps) {
-    if (b && !layernorm) throw std::invalid_argument("Gpu::Seq: rmsnorm has no bias");
-    Impl::Op op{Impl::Op::Norm};
-    op.a = x;
-    op.c = y;
-    op.rows = rows;
-    op.W = &w;
-    op.bias = b;
-    op.layernorm = layernorm;
-    op.eps = eps;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::activate(int x, int64_t n, GpuAct act) {
-    Impl::Op op{Impl::Op::Act};
-    op.a = x;
-    op.n = n;
-    op.act = act;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::glu(int gate, int up, int64_t n, GpuAct act) {
-    Impl::Op op{Impl::Op::Glu};
-    op.a = gate;
-    op.b = up;
-    op.n = n;
-    op.act = act;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::add(int a, int b, int out, int64_t n) {
-    Impl::Op op{Impl::Op::Add};
-    op.a = a;
-    op.b = b;
-    op.c = out;
-    op.n = n;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::copy(int x, int y, int64_t n, int64_t x_offset, int64_t y_offset) {
-    if (x_offset < 0 || y_offset < 0) throw std::invalid_argument("Gpu::Seq: negative copy offset");
-    Impl::Op op{Impl::Op::Copy};
-    op.a = x;
-    op.c = y;
-    op.n = n;
-    op.offset = x_offset;
-    op.offset_y = y_offset;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::segment_sum(int x, int y, int64_t segments, int64_t T, int64_t first, int64_t last, int64_t d) {
-    if (first < 0 || first > last || last > T) throw std::invalid_argument("Gpu::Seq: segment_sum rows out of range");
-    Impl::Op op{Impl::Op::SegSum};
-    op.a = x;
-    op.c = y;
-    op.rows = segments;
-    op.n = T;
-    op.offset = first;
-    op.offset_y = last;
-    op.D = d;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::linear_t(int dy, int dx, int64_t rows, const Weight& W) {
-    if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
-    Impl::Op op{Impl::Op::LinearT};
-    op.a = dy;
-    op.c = dx;
-    op.rows = rows;
-    op.lw = &W;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::norm_backward(int x, int dy, int dx, int64_t rows, const Tensor& w, bool layernorm, float eps) {
-    Impl::Op op{Impl::Op::NormBwd};
-    op.a = x;
-    op.b = dy;
-    op.c = dx;
-    op.rows = rows;
-    op.W = &w;
-    op.layernorm = layernorm;
-    op.eps = eps;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::round_half(int x, int64_t n) {
-    Impl::Op op{Impl::Op::RoundHalf};
-    op.a = x;
-    op.n = n;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::kv_append(int src, int dst, int64_t rows, int64_t heads, int64_t D, int64_t cap, int64_t start,
-                         int64_t src_row, bool half) {
-    if (src == dst) throw std::invalid_argument("Gpu::Seq: kv_append into the slot it reads");
-    if (src_row < 0) throw std::invalid_argument("Gpu::Seq: negative kv_append row");
-    Impl::Op op{Impl::Op::KvAppend};
-    op.inverse = half;
-    op.offset = src_row * heads * D;
-    op.a = src;
-    op.c = dst;
-    op.rows = rows;
-    op.heads = heads;
-    op.D = D;
-    op.n = cap;
-    op.rot = start;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::rope(int x, int y, int64_t rows, int64_t heads, int64_t D, int64_t rot, int inv_freq, int meta,
-                    bool inverse, float scale) {
-    if (rot < 0 || rot % 2 || rot > D)
-        throw std::invalid_argument("Gpu::Seq: RoPE rotates an even number of values, at most D");
-    if (x == y) throw std::invalid_argument("Gpu::Seq: RoPE works out of place");
-    Impl::Op op{Impl::Op::Rope};
-    op.a = x;
-    op.c = y;
-    op.d = inv_freq;
-    op.e = meta;
-    op.rows = rows;
-    op.heads = heads;
-    op.D = D;
-    op.rot = rot;
-    op.inverse = inverse;
-    op.scale = scale;
-    impl_->ops.push_back(op);
-}
-
-Gpu::Seq::SplitCounts Gpu::Seq::split_counts() { return {g_split_dispatches.load(), g_split_chunks.load()}; }
-Gpu::Seq::HalfOutputCounts Gpu::Seq::half_output_counts() { return {g_half_written.load(), g_f32_skipped.load()}; }
-
-void Gpu::Seq::attention(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
-                         int blk, int lse, int kbase) {
-    if (z == q || z == k || z == v) throw std::invalid_argument("Gpu::Seq: attention writes z to a slot of its own");
-    if (lse >= 0 && (lse == q || lse == k || lse == v || lse == z))
-        throw std::invalid_argument("Gpu::Seq: attention writes lse to a slot of its own");
-    Impl::Op op{Impl::Op::Attention};
-    op.a = q;
-    op.b = k;
-    op.c = z;
-    op.d = v;
-    op.e = pk;
-    op.f = pv;
-    op.g = meta;
-    op.h = slopes;
-    op.i = blk;
-    op.j = lse;
-    op.kb = kbase;
-    op.attn = shape;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::attention_pattern(int q, int k, int lse, int slopes, int P, const AttnShape& shape) {
-    if (P == q || P == k || P == lse) throw std::invalid_argument("Gpu::Seq: the pattern goes to a slot of its own");
-    Impl::Op op{Impl::Op::Pattern};
-    op.a = q;
-    op.b = k;
-    op.f = lse;
-    op.h = slopes;
-    op.c = P;
-    op.attn = shape;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::attention_apply(int P, int v, int z, const AttnShape& shape) {
-    if (z == P || z == v) throw std::invalid_argument("Gpu::Seq: attention writes z to a slot of its own");
-    Impl::Op op{Impl::Op::Apply};
-    op.a = P;
-    op.d = v;
-    op.c = z;
-    op.attn = shape;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::attention_dpattern(int dz, int v, int dP, const AttnShape& shape) {
-    if (dP == dz || dP == v) throw std::invalid_argument("Gpu::Seq: the pattern's gradient goes to a slot of its own");
-    Impl::Op op{Impl::Op::DPattern};
-    op.a = dz;
-    op.d = v;
-    op.c = dP;
-    op.attn = shape;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::attention_backward_pattern(const AttnSlots& in, int P, int dP, int dS, int delta, int dq, int dk, int dv,
-                                          const AttnShape& shape) {
-    const int outs[] = {dP, dS, delta, dq, dk, dv};
-    for (int o : outs) {
-        for (int i : {in.q, in.k, in.v, in.z, in.dz, P})
-            if (o == i) throw std::invalid_argument("Gpu::Seq: attention's backward pass writes to slots of its own");
-        if (std::ranges::count(outs, o) != 1)
-            throw std::invalid_argument("Gpu::Seq: attention's backward pass writes six different slots");
-    }
-    if (shape.Tp != 0) throw std::invalid_argument("Gpu::Seq: attention's backward pass takes no earlier positions");
-    Impl::Op op{Impl::Op::PatternBwd};
-    op.a = in.q;
-    op.b = in.k;
-    op.d = in.v;
-    op.c = in.z;
-    op.e = in.dz;
-    op.f = P;
-    op.g = dP;
-    op.h = dS;
-    op.more[0] = delta;
-    op.more[1] = dq;
-    op.more[2] = dk;
-    op.more[3] = dv;
-    op.attn = shape;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::attention_backward(const AttnSlots& in, int delta, int dq, int dk, int dv, const AttnShape& shape) {
-    for (int o : {delta, dq, dk, dv})
-        for (int i : {in.q, in.k, in.v, in.z, in.dz, in.lse, in.meta, in.slopes, in.blk})
-            if (o == i) throw std::invalid_argument("Gpu::Seq: attention's backward pass writes to slots of its own");
-    if (delta == dq || delta == dk || delta == dv || dq == dk || dq == dv || dk == dv)
-        throw std::invalid_argument("Gpu::Seq: attention's backward pass writes four different slots");
-    if (shape.Tp != 0) throw std::invalid_argument("Gpu::Seq: attention's backward pass takes no earlier positions");
-    Impl::Op op{Impl::Op::AttentionBwd};
-    op.a = in.q;
-    op.b = in.k;
-    op.d = in.v;
-    op.c = in.z;
-    op.e = in.dz;
-    op.f = in.lse;
-    op.g = in.meta;
-    op.h = in.slopes;
-    op.more[0] = delta;
-    op.more[1] = dq;
-    op.more[2] = dk;
-    op.more[3] = dv;
-    op.i = in.blk;
-    op.attn = shape;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::act_backward(int dpost, int pre, int dpre, int64_t n, GpuAct act) {
-    Impl::Op op{Impl::Op::ActBwd};
-    op.a = dpost;
-    op.b = pre;
-    op.c = dpre;
-    op.n = n;
-    op.act = act;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::glu_backward(int dpost, int pre, int up, int dpre, int dup, int64_t n, GpuAct act) {
-    Impl::Op op{Impl::Op::GluBwd};
-    op.a = dpost;
-    op.b = pre;
-    op.c = up;
-    op.d = dpre;
-    op.e = dup;
-    op.n = n;
-    op.act = act;
-    impl_->ops.push_back(op);
-}
-
-void Gpu::Seq::run(bool fp16) {
-    Impl& s = *impl_;
+void MetalSeq::run(std::vector<Op>& recorded, bool fp16) {
+    MetalSeq& s = *this;
+    s.ops.swap(recorded);  // recorded is left empty (ops was)
     if (s.ops.empty()) return;
     struct Clear {
-        std::vector<Impl::Op>& ops;
+        std::vector<Op>& ops;
         ~Clear() { ops.clear(); }
     } clear{s.ops};
     const bool overflow = s.attempt(fp16);
-    if (fp16 && std::ranges::any_of(s.ops, [](const Impl::Op& op) {
-            return op.kind == Impl::Op::Linear || op.kind == Impl::Op::LinearT || op.kind == Impl::Op::Attention;
+    if (fp16 && std::ranges::any_of(s.ops, [](const Op& op) {
+            return op.kind == Op::Linear || op.kind == Op::LinearT || op.kind == Op::Attention;
         }))
         s.g.count_half(overflow);
     if (overflow) s.attempt(false);
 }
 
-namespace {
-std::atomic<int64_t> g_commit_linears{0};  // 0: the default
-}  // namespace
-
-int64_t commit_linears() {
-    const int64_t n = g_commit_linears.load();
-    return n > 0 ? n : 8;
-}
-void set_commit_linears(int64_t n) { g_commit_linears = n; }
 
 // --- Gpu::Batch -------------------------------------------------------------------------
 
-struct Gpu::Batch::Impl {
-    Gpu::Impl& g;
+struct MetalBatch final : Gpu::BatchBackend {
+    using Mat = Gpu::Batch::Mat;
+    MetalImpl& g;
     struct Buf {
         id<MTLBuffer> buf = nil;
         bool half = false;   // fp16 values (a weight)
@@ -2943,7 +2619,21 @@ struct Gpu::Batch::Impl {
     std::vector<Op> current;
     std::map<std::tuple<int64_t, int64_t, int64_t, bool>, MPSMatrixMultiplication*> mms;
 
-    explicit Impl(Gpu::Impl& gpu) : g(gpu) {}
+    explicit MetalBatch(MetalImpl& gpu) : g(gpu) {}
+    ~MetalBatch() override;
+    int buffer(int64_t count, bool fp16) override;
+    float* floats(int buf) override;
+    uint16_t* halves(int buf) override;
+    int weight(const Weight& W, bool fp16) override;
+    bool is_fp16(int buf) override;
+    void release(int buf) override;
+    void matmul(Mat A, Mat B, Mat C, int64_t m, int64_t n, int64_t k, bool trans_b) override;
+    void block_sumsq(Mat C, int64_t rows, int64_t cols, int64_t bm, int64_t bn, int out, int64_t out_offset) override;
+    void row_argmax(Mat C, int64_t rows, int64_t n, int out, int64_t out_offset) override;
+    void to_half(int src, int dst, int64_t n) override;
+    bool overflowed() override;
+    void end_group() override;
+    void run() override;
 
     Buf& at(int i) {
         if (i < 0 || static_cast<size_t>(i) >= bufs.size() || !bufs[i].buf)
@@ -3050,9 +2740,9 @@ struct Gpu::Batch::Impl {
 
     // run_chunks' Metal side: a chunk is one command buffer.
     struct Backend : ChunkBackend {
-        Impl& s;
+        MetalBatch& s;
         std::vector<id<MTLCommandBuffer>> cmds;
-        explicit Backend(Impl& impl) : s(impl) {}
+        explicit Backend(MetalBatch& impl) : s(impl) {}
         size_t submit(const Chunk& c) override {
             id<MTLCommandBuffer> cmd = [s.g.queue commandBuffer];
             for (size_t i = c.first; i < c.last; ++i)
@@ -3068,52 +2758,54 @@ struct Gpu::Batch::Impl {
     };
 };
 
-Gpu::Batch::Batch(Gpu& gpu) : impl_(new Impl(*gpu.impl_)) {
-    gpu.impl_->load_kernels();
-    impl_->flag = gpu.impl_->acquire(sizeof(uint32_t));
-    *static_cast<uint32_t*>(impl_->flag.contents) = 0;
+std::unique_ptr<Gpu::BatchBackend> MetalGpu::new_batch() {
+    auto b = std::make_unique<MetalBatch>(*impl_);
+    impl_->load_kernels();
+    b->flag = impl_->acquire(sizeof(uint32_t));
+    *static_cast<uint32_t*>(b->flag.contents) = 0;
+    return b;
 }
 
-Gpu::Batch::~Batch() {
-    for (Impl::Buf& b : impl_->bufs)
-        if (b.buf && b.owned) impl_->g.release(b.buf);
-    if (impl_->flag) impl_->g.release(impl_->flag);
+MetalBatch::~MetalBatch() {
+    for (Buf& b : this->bufs)
+        if (b.buf && b.owned) this->g.release(b.buf);
+    if (this->flag) this->g.release(this->flag);
 }
 
-int Gpu::Batch::buffer(int64_t count, bool fp16) {
+int MetalBatch::buffer(int64_t count, bool fp16) {
     if (count < 0) throw std::invalid_argument("Gpu::Batch: negative buffer size");
-    Impl::Buf b;
+    Buf b;
     b.buf =
-        impl_->g.acquire(static_cast<size_t>(std::max<int64_t>(count, 1)) * (fp16 ? sizeof(__fp16) : sizeof(float)));
+        this->g.acquire(static_cast<size_t>(std::max<int64_t>(count, 1)) * (fp16 ? sizeof(__fp16) : sizeof(float)));
     b.half = fp16;
     b.owned = true;
-    impl_->bufs.push_back(b);
-    return static_cast<int>(impl_->bufs.size() - 1);
+    this->bufs.push_back(b);
+    return static_cast<int>(this->bufs.size() - 1);
 }
 
-float* Gpu::Batch::floats(int buf) {
-    Impl::Buf& b = impl_->at(buf);
+float* MetalBatch::floats(int buf) {
+    Buf& b = this->at(buf);
     if (b.half) throw std::logic_error("Gpu::Batch: an fp16 buffer has no float32 values");
     return static_cast<float*>(b.buf.contents);
 }
 
-uint16_t* Gpu::Batch::halves(int buf) {
-    Impl::Buf& b = impl_->at(buf);
+uint16_t* MetalBatch::halves(int buf) {
+    Buf& b = this->at(buf);
     if (!b.half || !b.owned) throw std::logic_error("Gpu::Batch: halves() is for the batch's own fp16 buffers");
     return static_cast<uint16_t*>(b.buf.contents);
 }
 
-bool Gpu::Batch::is_fp16(int buf) { return impl_->at(buf).half; }
+bool MetalBatch::is_fp16(int buf) { return this->at(buf).half; }
 
-bool Gpu::Batch::overflowed() { return *static_cast<uint32_t*>(impl_->flag.contents) != 0; }
+bool MetalBatch::overflowed() { return *static_cast<uint32_t*>(this->flag.contents) != 0; }
 
-void Gpu::Batch::to_half(int src, int dst, int64_t n) {
-    Impl& s = *impl_;
+void MetalBatch::to_half(int src, int dst, int64_t n) {
+    MetalBatch& s = *this;
     if (s.at(src).half || !s.at(dst).half) throw std::invalid_argument("Gpu::Batch: to_half goes from float32 to fp16");
     s.writable(dst);
     s.check(Mat{src, 0, n}, n ? 1 : 0, n);
     s.check(Mat{dst, 0, n}, n ? 1 : 0, n);
-    Impl::Op op{Impl::Op::ToHalf};
+    Op op{Op::ToHalf};
     op.c = Mat{src, 0, n};
     op.out = dst;
     op.n = n;
@@ -3121,30 +2813,30 @@ void Gpu::Batch::to_half(int src, int dst, int64_t n) {
     s.current.push_back(op);
 }
 
-int Gpu::Batch::weight(const Weight& W, bool fp16) {
-    const Gpu::Impl::WBuf w = impl_->g.weight_for(W, fp16);
-    Impl::Buf b;
+int MetalBatch::weight(const Weight& W, bool fp16) {
+    const MetalImpl::WBuf w = this->g.weight_for(W, fp16);
+    Buf b;
     b.buf = w.buf;
     b.half = w.half;
-    impl_->bufs.push_back(b);
-    return static_cast<int>(impl_->bufs.size() - 1);
+    this->bufs.push_back(b);
+    return static_cast<int>(this->bufs.size() - 1);
 }
 
-void Gpu::Batch::release(int buf) {
-    Impl::Buf& b = impl_->at(buf);
-    if (b.owned) impl_->g.release(b.buf);
-    b = Impl::Buf();
+void MetalBatch::release(int buf) {
+    Buf& b = this->at(buf);
+    if (b.owned) this->g.release(b.buf);
+    b = Buf();
 }
 
-void Gpu::Batch::matmul(Mat A, Mat B, Mat C, int64_t m, int64_t n, int64_t k, bool trans_b) {
-    Impl& s = *impl_;
+void MetalBatch::matmul(Mat A, Mat B, Mat C, int64_t m, int64_t n, int64_t k, bool trans_b) {
+    MetalBatch& s = *this;
     s.check(A, m, k);
     if (trans_b) s.check(B, n, k);
     else s.check(B, k, n);
     s.check(C, m, n);
     s.writable(C.buf);
     if (s.at(C.buf).half) throw std::invalid_argument("Gpu::Batch: multiplies write float32 (to_half converts)");
-    Impl::Op op{Impl::Op::MatMul};
+    Op op{Op::MatMul};
     op.a = A;
     op.b = B;
     op.c = C;
@@ -3156,15 +2848,15 @@ void Gpu::Batch::matmul(Mat A, Mat B, Mat C, int64_t m, int64_t n, int64_t k, bo
     s.current.push_back(op);
 }
 
-void Gpu::Batch::block_sumsq(Mat C, int64_t rows, int64_t cols, int64_t bm, int64_t bn, int out, int64_t out_offset) {
-    Impl& s = *impl_;
+void MetalBatch::block_sumsq(Mat C, int64_t rows, int64_t cols, int64_t bm, int64_t bn, int out, int64_t out_offset) {
+    MetalBatch& s = *this;
     if (bm <= 0 || bn <= 0 || rows % bm || cols % bn)
         throw std::invalid_argument("Gpu::Batch: blocks must tile the matrix");
     s.check(C, rows, cols);
     s.check(Mat{out, out_offset, (rows / bm) * (cols / bn)}, rows ? 1 : 0, (rows / bm) * (cols / bn));
     if (s.at(C.buf).half) throw std::invalid_argument("Gpu::Batch: block sums read float32 values");
     s.writable(out);
-    Impl::Op op{Impl::Op::BlockSumsq};
+    Op op{Op::BlockSumsq};
     op.c = C;
     op.m = rows;
     op.n = cols;
@@ -3176,13 +2868,13 @@ void Gpu::Batch::block_sumsq(Mat C, int64_t rows, int64_t cols, int64_t bm, int6
     s.current.push_back(op);
 }
 
-void Gpu::Batch::row_argmax(Mat C, int64_t rows, int64_t n, int out, int64_t out_offset) {
-    Impl& s = *impl_;
+void MetalBatch::row_argmax(Mat C, int64_t rows, int64_t n, int out, int64_t out_offset) {
+    MetalBatch& s = *this;
     s.check(C, rows, n);
     s.check(Mat{out, out_offset, rows}, rows ? 1 : 0, rows);
     if (s.at(C.buf).half) throw std::invalid_argument("Gpu::Batch: argmaxes read float32 values");
     s.writable(out);
-    Impl::Op op{Impl::Op::Argmax};
+    Op op{Op::Argmax};
     op.c = C;
     op.m = rows;
     op.n = n;
@@ -3192,34 +2884,32 @@ void Gpu::Batch::row_argmax(Mat C, int64_t rows, int64_t n, int out, int64_t out
     s.current.push_back(op);
 }
 
-void Gpu::Batch::end_group() {
-    Impl& s = *impl_;
+void MetalBatch::end_group() {
+    MetalBatch& s = *this;
     if (!s.current.empty()) s.groups.push_back(std::move(s.current));
     s.current.clear();
 }
 
-void Gpu::Batch::run() {
-    Impl& s = *impl_;
+void MetalBatch::run() {
+    MetalBatch& s = *this;
     end_group();
     struct Clear {
-        std::vector<std::vector<Impl::Op>>& groups;
+        std::vector<std::vector<Op>>& groups;
         ~Clear() { groups.clear(); }
     } clear{s.groups};
     if (s.groups.empty()) return;
     std::vector<double> flops;
-    for (const std::vector<Impl::Op>& group : s.groups) {
+    for (const std::vector<Op>& group : s.groups) {
         double f = 0;
-        for (const Impl::Op& op : group) f += op.flops;
+        for (const Op& op : group) f += op.flops;
         flops.push_back(f);
     }
     *static_cast<uint32_t*>(s.flag.contents) = 0;
     @autoreleasepool {
-        Impl::Backend backend(s);
+        Backend backend(s);
         run_chunks(backend, pack_chunks(flops, gpu_chunk_flops()));
     }
 }
 
 }  // namespace detail
 }  // namespace tfi
-
-#endif

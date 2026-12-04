@@ -20,8 +20,8 @@ class Model;
 
 namespace detail {
 
-class Gpu;     // gpu.h (macOS)
-struct GpuKV;  // gpu.h (macOS): a KVCache's copy on the GPU
+class Gpu;     // backend/backend.h
+struct GpuKV;  // backend/backend.h: a KVCache's copy on the GPU
 
 void activate_(Tensor& t, const std::string& act);
 // d act(x) / dx, elementwise, for the pre-activation x.

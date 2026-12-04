@@ -12,12 +12,13 @@ void set_num_threads(int n);
 int num_threads();
 
 // Where the computations run (results agree up to float rounding):
-//   Both (the default): on macOS with a Metal GPU, the GPU for the work large enough to repay
+//   Both (the default): with a GPU (Metal on macOS), the GPU for the work large enough to repay
 //     starting it (the batched passes of patching, ablation and reference means, attribution's
 //     gradient runs, the circuits computations), the CPU for the rest;
 //   Cpu: everything on the CPU;
 //   Gpu: the GPU for everything it can run, whatever the size, and never the CPU instead: setting it
-//     throws if there is no Metal GPU (or not macOS), and GPU work that keeps failing is an error.
+//     throws if no GPU backend finds a device (Metal is the only one so far), and GPU work that keeps
+//     failing is an error.
 // Until set_device is called, the TFI_NO_GPU environment variable (any value but 0; read at first use)
 // selects Cpu.
 enum class Device { Cpu, Both, Gpu };

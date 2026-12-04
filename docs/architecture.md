@@ -13,9 +13,9 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 |---|---|---|---|
 | support | `src/support/` | JSON, fp16 conversion, vector math, what limited precision did and its messages (`numerics.h`), threads (`parallel.h`: `parallel_for`, `side_by_side`; `set_num_threads`) | nothing |
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
-| core | `src/core/` | tensors, the float32 matrix multiply, weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
-| gpu | `src/gpu/` | the Metal device (`gpu.mm`: kernels, `Gpu::Seq`), chunked GPU work, the device setting (`set_device`) | core, support |
-| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); where each pass runs (`placement.cpp`) | gpu, core, text, support |
+| core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
+| backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
+| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -44,6 +44,25 @@ cmake -S . -B build-layers -DTFI_CHECK_LAYERS=ON -DTFI_BUILD_TOOLS=OFF && cmake 
 A new source file goes in its layer's directory, and CMake and make pick it up there. A file
 anywhere else in `src/` stops CMake with an error.
 
+## GPU backends
+
+The model and the analyses reach a GPU only through `src/backend/backend.h`:
+- `Gpu`: a backend's matrix multiplies (`linear`, `linear_many`) and what it offers (`caps()`, which attention
+  kernels a head size can use);
+- `Gpu::Seq`: an op program of whole layers (linear, norm, activation, RoPE, attention and their backward passes,
+  KV appends), recorded backend-neutrally and handed to the backend to run as one submission, the residual
+  stream staying on the device in slots the CPU reads and writes between runs;
+- `Gpu::Batch`: independent multiplies and reductions, run in chunks (`chunks.h`);
+- `GpuKV`: a KV cache's copy on the device.
+
+A backend implements the side in `backend_impl.h` in a folder of its own. Metal (`src/backend/metal/`) is the
+only one so far; `Gpu::create` picks the first one built that finds a device (`TFI_BACKEND` names one, or
+`none`), and with none every pass runs on the CPU. Only a backend's folder may include its GPU API's headers
+(`tools/check_layers.py` checks it), and only `src/backend/` and the CPU's linear algebra (`src/core/tensor.cpp`)
+may test the platform macros (`TFI_WITH_METAL`, `TFI_USE_ACCELERATE`): the rest asks at runtime (`Gpu::create`,
+`Gpu::any_built`). The CPU is the reference every backend is tested against: a backend passes the `gpu` group
+(`TFI_BACKEND=<name> build/tfi_tests --group gpu`), which skips its GPU tests in a build without one.
+
 ## CPU or GPU
 
 Every rule that chooses between the CPU and the GPU for a pass lives in `src/model/placement.h`:
@@ -58,8 +77,8 @@ Analyses and the model ask placement instead of comparing sizes themselves. That
 must agree are always placed alike. Attribution patching's clean and corrupted runs are one
 example: their metrics must equal exact patching's, bit for bit.
 
-The GPU's own thresholds and capabilities (`gpu_min_rows`, `gpu_min_work`, which kernels a head
-size can use) stay in `src/gpu/`. The tests' switches for these rules (`set_gpu_attention` and the
+The GPU's own thresholds and capabilities (`gpu_min_rows`, `gpu_min_work`, `Gpu::caps`, which kernels a head
+size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the
 others) are in placement.h too.
 
 The GPU computes what the CPU computes. `gpu_lowering.cpp` records each block, and its backward

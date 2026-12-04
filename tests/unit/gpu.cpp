@@ -1,5 +1,29 @@
-// Unit tests, group "gpu": the GPU paths (macOS) and the placement rules.
+// Unit tests, group "gpu": the GPU paths (with a GPU backend) and the placement rules.
 #include "tests.h"
+
+// Gpu::create picks a backend: TFI_BACKEND=none gives none, an unknown name is an error, a backend's own name
+// gives that backend, and none is found in a build without one. What a backend says it offers is sane.
+void test_backend_registry() {
+    const char* env = std::getenv("TFI_BACKEND");
+    const std::string saved = env ? env : "";
+    ::setenv("TFI_BACKEND", "none", 1);
+    CHECK(!detail::Gpu::create());
+    ::setenv("TFI_BACKEND", "no-such-backend", 1);
+    CHECK_THROWS(detail::Gpu::create());
+    ::unsetenv("TFI_BACKEND");
+    const std::unique_ptr<detail::Gpu> g = detail::Gpu::create();
+    if (!detail::Gpu::any_built()) CHECK(!g);
+    if (g) {
+        const detail::Gpu::Caps& c = g->caps();
+        CHECK(std::string(c.name).size() > 0);
+        CHECK(c.max_buffer_bytes > 0 && c.working_set_bytes >= 0);
+        ::setenv("TFI_BACKEND", c.name, 1);
+        const std::unique_ptr<detail::Gpu> same = detail::Gpu::create();
+        CHECK(same && std::string(same->caps().name) == c.name);
+    }
+    if (env) ::setenv("TFI_BACKEND", saved.c_str(), 1);
+    else ::unsetenv("TFI_BACKEND");
+}
 
 // The portable half of chunked GPU work: packing groups under a budget, and running chunks through a
 // fake backend that logs every call and fails on command. Every chunk is submitted before the first
@@ -78,12 +102,11 @@ void test_gpu_chunks() {
     detail::set_gpu_chunk_flops(0);
 }
 
-#ifdef TFI_USE_ACCELERATE
-// The GPU linear layer (macOS) against the CPU one, on awkward sizes, with and without a bias.
+// The GPU linear layer against the CPU one, on awkward sizes, with and without a bias.
 void test_gpu_linear() {
     std::unique_ptr<detail::Gpu> gpu = detail::Gpu::create();
     if (!gpu) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     std::mt19937 rng(5);
@@ -157,7 +180,7 @@ void test_gpu_linear() {
 // (which caches weights by address) is gone before they are.
 void test_gpu_seq() {
     if (!detail::Gpu::create()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     std::mt19937 rng(11);
@@ -298,7 +321,7 @@ void test_gpu_attention_long() {
     for (const auto& [name, c] : long_attention_configs()) {
         const Model m = random_model(c, 51);
         if (!m.gpu()) {
-            std::printf("     (no Metal device: GPU path not tested)\n");
+            std::printf("     (no GPU device: GPU path not tested)\n");
             return;
         }
         detail::set_gpu_min_rows(1);
@@ -349,7 +372,7 @@ void test_gpu_attention_long() {
 void test_gpu_attention_tiled() {
     const auto gpu = detail::Gpu::create();
     if (!gpu) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     struct Case {
@@ -477,7 +500,7 @@ void test_gpu_attention_split() {
 
     const auto gpu = detail::Gpu::create();
     if (!gpu) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const int64_t H = 4, Hkv = 2, D = 64, C = 1024, rep = H / Hkv;
@@ -587,7 +610,7 @@ void test_gpu_attention_split() {
 void test_gpu_single_pass(const Model& m, int64_t T) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens t = seq(T, 31);
@@ -673,7 +696,7 @@ void test_gpu_single_pass(const Model& m, int64_t T) {
 // the edited activation and one registered before sees it unedited.
 void test_gpu_captures(const Model& m, int64_t T) {
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens t = seq(T, 32);
@@ -717,7 +740,7 @@ void test_gpu_single_pass_defaults() {
                                  }),
                                  55);
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     double weights = 0;
@@ -741,7 +764,7 @@ void test_gpu_single_pass_defaults() {
 void test_gpu_resident(const Model& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     detail::set_gpu_min_rows(1);
@@ -823,7 +846,7 @@ void test_gpu_resident(const Model& m) {
 void test_gpu_gradients(const Model& m, const std::vector<int64_t>& lens) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const int64_t L = m.cfg().n_layers, V = m.cfg().vocab_size, d = m.cfg().d_model;
@@ -897,14 +920,12 @@ void test_gpu_gradients(const Model& m, const std::vector<int64_t>& lens) {
     later.start[1] = 2;
     CHECK_THROWS(m.gradients_rows(x0, later, [&](int64_t, const Tensor& l) { return Tensor(l.shape, 0.f); }, nullptr));
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // Model::pull_back on the GPU = on the CPU, at every layer, with several backward passes from one forward pass and a
 // last group of fewer directions: in GPU-only mode, in both mode, and with fp16 multiplies (a model with fp16 weights).
 void test_gpu_pull_back(const Model& m, int64_t T) {
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const int64_t d = m.cfg().d_model, L = m.cfg().n_layers;
@@ -952,7 +973,7 @@ void test_gpu_half_counts() {
     CHECK(m.half_counts().runs == 0);
     detail::Gpu* g = m.gpu();
     if (!g) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     auto counted = [](const Model& model, const std::function<void()>& f) {
@@ -1017,7 +1038,7 @@ void test_gpu_half_linear_t() {
     const Model m = random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 73, WeightFormat::fp16);
     detail::Gpu* g = m.gpu();
     if (!g) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Weight& W = m.weight("blocks.0.attn.o_proj.weight");
@@ -1067,9 +1088,7 @@ void test_gpu_half_linear_t() {
     CHECK(passes == 3 && repeated == 3);
     for (size_t i = 0; i < layers.size(); ++i) CHECK(same_values(got[i], want[i]));
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // run_with_gradients on the GPU = on the CPU, at every hook point, for a gradient on every row's logits: without
 // hooks, with hooks that edit every activation (q, k, v, the pattern, z and hook_final included), with hooks that
 // edit only the patterns, and with the activations wanted (captures). In GPU-only mode, and in both mode where a
@@ -1077,7 +1096,7 @@ void test_gpu_half_linear_t() {
 void test_gpu_run_with_gradients(const Model& m, int64_t T) {
     const HalfTolerance half_tolerance(m);
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens t = seq(T, 37);
@@ -1138,9 +1157,7 @@ void test_gpu_run_with_gradients(const Model& m, int64_t T) {
                 set_device(Device::Both);
             }
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // Attribution patching with step 0's gradients on the small-batch path while run_with_gradients goes to the GPU
 // (layers big enough for a short single pass there): the corrupted activations still come from a forward pass, as
 // the clean ones do, so its metric is exact patching's and the positions before the corruption have no effect, bit
@@ -1155,7 +1172,7 @@ void test_attribution_corrupted_run_matches_clean() {
     for (const WeightFormat f : {WeightFormat::fp32, WeightFormat::fp16}) {
         const Model m = random_model(cfg, 71, f);
         if (!m.gpu()) {
-            std::printf("     (no Metal device: GPU path not tested)\n");
+            std::printf("     (no GPU device: GPU path not tested)\n");
             return;
         }
         set_device(Device::Gpu);
@@ -1173,15 +1190,13 @@ void test_attribution_corrupted_run_matches_clean() {
             for (int64_t p = 0; p < 3; ++p) CHECK(atp.effect.at({i, p}) == 0.f);
     }
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // Attribution and mixed patching with their gradient runs batched on the GPU: close to the CPU's
 // results for any batch size, the same for any thread count, and the CPU tests' invariants hold.
 void test_gpu_attribution(const Model& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens clean = seq(8, 6);
@@ -1242,12 +1257,10 @@ void test_gpu_attribution(const Model& m) {
     detail::set_gpu_min_rows(0);
     detail::set_gpu_min_work(0);
 }
-#endif
 
 // fp16 weights on the GPU: batched passes (resident and one linear layer at a time, fp32 and fp16
 // inputs) and batched gradients are bit for bit those of the float32 model with the rounded weights.
-#ifdef TFI_USE_ACCELERATE
-// fp16 runs on the GPU (macOS): the operations that make a multiply's input (norms, activations and GLU, attention)
+// fp16 runs on the GPU: the operations that make a multiply's input (norms, activations and GLU, attention)
 // write its fp16 copy themselves, and leave out float32 values nothing else reads. The logits, a KV cache's steps
 // and every activation run_with_cache keeps are bit for bit those of half_k's copies (set_gpu_half_outputs off);
 // a forward pass writes fp16 copies and leaves out float32 values, a run capturing every activation leaves none
@@ -1255,7 +1268,7 @@ void test_gpu_attribution(const Model& m) {
 // flagged and the run repeated in float32, as half_k does; the float32 values the host reads after a run are kept.
 void test_gpu_half_outputs(const Model& m16) {
     if (!m16.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     using Seq = detail::Gpu::Seq;
@@ -1405,9 +1418,7 @@ void test_gpu_fp16_matches_rounded(const Model& m16) {
     detail::set_gpu_min_rows(0);
     detail::set_gpu_min_work(0);
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // The GPU is used only when the batches big enough for it add up to enough work to repay starting it:
 // a tiny model never starts it, whatever the batch sizes, unless the threshold is lowered.
 void test_gpu_work_threshold() {
@@ -1428,7 +1439,7 @@ void test_gpu_work_threshold() {
         detail::set_gpu_min_work(1);
         const Model g = random_model(cfg, 2);
         check_close(patch_residual(g, clean, corrupt, "resid_pre", 11, 1, 2).effect, r);
-        CHECK(g.has_gpu() || !detail::Gpu::create());  // now it starts (when there is a Metal device)
+        CHECK(g.has_gpu() || !detail::Gpu::create());  // now it starts (when there is a GPU device)
         check_close(attribution_patch_residual(g, clean, corrupt, "resid_pre", 11, 1, 2, 8).effect, h);
         check_close(head_ablation(g, clean, Ablation::Zero, {}), a);
     }
@@ -1436,9 +1447,7 @@ void test_gpu_work_threshold() {
     CHECK(detail::gpu_min_work() == 6e10);
     detail::set_gpu_min_rows(0);
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // Gpu::Batch's operations against the CPU: multiplies on sub-matrices (offsets, strides, transposed
 // or not, fp16 weights in place), block sums of squares, row argmaxes (the first on ties), and
 // layouts that don't fit their buffers refused.
@@ -1599,7 +1608,6 @@ void test_gpu_circuits(const Model& m) {
     }
     detail::set_gpu_min_work(0);
 }
-#endif
 
 // Which single passes go to the GPU (detail::single_pass_on_gpu), with the default thresholds and
 // GPU-only mode's.
@@ -1619,7 +1627,6 @@ void test_single_pass_rule() {
     CHECK(single_pass_on_gpu(1, 2, 1e3, false, 1, 0));          // GPU-only: everything
 }
 
-#ifdef TFI_USE_ACCELERATE
 // One control for where computations run: Cpu, Both (sizes decide), Gpu (no thresholds, no CPU
 // fallback). set_use_gpu is the earlier interface to the same setting.
 void test_device_modes() {
@@ -1676,9 +1683,7 @@ void test_device_modes() {
     detail::set_gpu_min_work(0);
     CHECK(detail::gpu_min_rows() == 256 && detail::gpu_min_work() == 6e10);
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // Memory-mapped weights on the GPU: a model loaded in place from an aligned file (float32 and fp16)
 // gives what the CPU gives on every GPU path, the GPU using the mapping as it uses its own memory.
 void test_gpu_mapped_weights() {
@@ -1709,7 +1714,7 @@ void test_gpu_mapped_weights() {
 void test_gpu_wide_heads() {
     const Model probe = random_model(tiny(), 1);
     if (!probe.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens t = seq(9, 61);
@@ -1758,15 +1763,13 @@ void test_gpu_wide_heads() {
         }
     }
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
-// forward_cached and generate on the GPU (macOS): GPU-only mode, where every cached step runs there,
+// forward_cached and generate on the GPU: GPU-only mode, where every cached step runs there,
 // and both mode with chunks of 2 rows or more on the GPU.
 void test_gpu_forward_cached(const Model& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     set_device(Device::Gpu);
@@ -1786,15 +1789,13 @@ void test_gpu_forward_cached(const Model& m) {
     test_runtime_mispredictions(m);  // passes of several tokens on the GPU, single tokens computed again on the CPU
     detail::set_gpu_min_rows(0);
 }
-#endif
 
-#ifdef TFI_USE_ACCELERATE
 // Gpu::Seq::run commits its work in several command buffers (every few linear layers) so the GPU starts
 // while the rest is encoded: the same kernels in the same order, so bit for bit what one command buffer
 // gives, for cached decoding, a batch, batched patching passes and gradient passes.
 void test_gpu_chunked_commits(const Model& m) {
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     auto everything = [&] {
@@ -1828,7 +1829,7 @@ void test_gpu_chunked_commits(const Model& m) {
 void test_kv_random(const Model& m, uint64_t seed) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     detail::set_check_kv(true);
@@ -1975,7 +1976,7 @@ void test_gpu_fp16_cached_repeat() {
                                  }),
                                  61, WeightFormat::fp16);
     if (!m.gpu()) {
-        std::printf("     (no Metal device: GPU path not tested)\n");
+        std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens t = seq(14, 62);
@@ -2004,7 +2005,7 @@ void test_gpu_fp16_cached_repeat() {
     }
 }
 
-// A long cached sequence on the GPU (macOS): steps of 1-8 tokens over ~600 earlier positions use
+// A long cached sequence on the GPU: steps of 1-8 tokens over ~600 earlier positions use
 // split-key attention (several chunks of keys merged), longer chunks the usual kernels; all = the CPU's
 // whole pass, with windows, softcaps, ALiBi, GQA and head sizes of every kernel.
 void test_gpu_forward_cached_long() {
@@ -2013,7 +2014,7 @@ void test_gpu_forward_cached_long() {
         c.max_seq_len = 1024;
         const Model m = random_model(c, 58);
         if (!m.gpu()) {
-            std::printf("     (no Metal device: GPU path not tested)\n");
+            std::printf("     (no GPU device: GPU path not tested)\n");
             return;
         }
         const Tokens t = seq(620, 59);
@@ -2036,7 +2037,7 @@ void test_gpu_forward_cached_long() {
     }
 }
 
-// Several sequences on the GPU at once (macOS): a KVBatch of 8 or 9 sequences with 300 to 600 earlier positions, then
+// Several sequences on the GPU at once: a KVBatch of 8 or 9 sequences with 300 to 600 earlier positions, then
 // steps of one token each. 8 rows take split-key attention, in as many chunks as the longest context in each layer's
 // window needs (none past a short window), not the batch's whole cache; 9 rows take the usual kernels. The logits =
 // each sequence's whole pass on the CPU, with windows, softcaps, ALiBi, GQA and head sizes of every kernel.
@@ -2046,7 +2047,7 @@ void test_gpu_forward_cached_batch_long() {
         c.max_seq_len = 1024;
         const Model m = random_model(c, 63);
         if (!m.gpu()) {
-            std::printf("     (no Metal device: GPU path not tested)\n");
+            std::printf("     (no GPU device: GPU path not tested)\n");
             return;
         }
         for (const int64_t S : {detail::Gpu::Seq::kSplitRows, detail::Gpu::Seq::kSplitRows + 1}) {
@@ -2087,4 +2088,3 @@ void test_gpu_forward_cached_batch_long() {
         set_device(Device::Both);
     }
 }
-#endif
