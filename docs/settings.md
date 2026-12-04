@@ -9,7 +9,8 @@ at most by the CPU's and GPU's rounding (about 1e-3 relative with fp16 weights, 
 that change results on purpose, such as `--fp16`, stay flags of their own.
 
 Most defaults were tuned on an M5 Pro. On another machine, other values may be faster: put them in a config file
-instead of editing the code.
+instead of editing the code. `build/tfi_tune` (in [tools/bench](../tools/bench/README.md), with the benchmark
+`build/tfi_bench`) searches them on your machine and models and writes the fastest to your config file.
 
 ## Where the values come from
 

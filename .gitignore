@@ -12,6 +12,5 @@ python/tfi/_tfi*.so
 python/tfi/_tfi*.pyd
 build-asan/
 build-tsan/
-# Local tools (not tracked): the benchmark, the tuner and their results
-tool/
+# The benchmark's results (tools/bench)
 bench-results/
