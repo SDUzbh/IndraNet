@@ -25,10 +25,10 @@
   against finite differences. Attribution patching must equal exact patching where the model is
   linear in a site. Mixed patching must measure exactly the top-K estimated sites and agree with
   exact patching (bit for bit when it measures every site). Batched patching must agree with
-  naive patching for every batch size (on macOS with the GPU on and off), the GPU linear
+  naive patching for every batch size (with a GPU backend, with the GPU on and off), the GPU linear
   layer with the CPU one, and a fused GPU submission with separate calls (bit for bit). Batched
-  ablation and reference means must agree with one plain pass per head and per reference. On
-  macOS, each GPU kernel must match its CPU counterpart. Passes that keep the residual stream on
+  ablation and reference means must agree with one plain pass per head and per reference. With
+  a GPU backend, each GPU kernel must match its CPU counterpart. Passes that keep the residual stream on
   the GPU must match both the plain forward pass and the one-multiply-at-a-time GPU path. That's
   checked for 14 model types, including post-norm and every activation, with hooks on both sides.
   On the same 14 types, batched GPU gradients must match one CPU backward pass per sequence at
@@ -69,7 +69,7 @@ The C++ unit tests are in five groups, one file each in `tests/unit/` (`common.h
 | `analysis` | per model type: cache and hooks, logit lens, DLA, patching, ablation, circuits |
 | `grad` | gradients against finite differences, attribution and mixed patching |
 | `fp16` | fp16 conversion and weights, and the analysis invariants rerun with fp16 weights |
-| `gpu` | GPU work chunking and thresholds; on macOS also the kernels, resident passes, GPU attention and its backward |
+| `gpu` | which GPU backend `Gpu::create` picks, GPU work chunking and thresholds; with a GPU backend also the kernels, resident passes, GPU attention and its backward |
 
 ```bash
 make test GROUPS=gpu,fp16            # only these groups

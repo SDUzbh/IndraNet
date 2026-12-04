@@ -58,7 +58,10 @@ The model and the analyses reach a GPU only through `src/backend/backend.h`:
 A backend implements the side in `backend_impl.h` in a folder of its own. Metal (`src/backend/metal/`) is the
 only one so far; `Gpu::create` picks the first one built that finds a device (`TFI_BACKEND` names one, or
 `none`), and with none every pass runs on the CPU. Only a backend's folder may include its GPU API's headers
-(`tools/check_layers.py` checks it). The CPU is the reference every backend is tested against.
+(`tools/check_layers.py` checks it), and only `src/backend/` and the CPU's linear algebra (`src/core/tensor.cpp`)
+may test the platform macros (`TFI_WITH_METAL`, `TFI_USE_ACCELERATE`): the rest asks at runtime (`Gpu::create`,
+`Gpu::any_built`). The CPU is the reference every backend is tested against: a backend passes the `gpu` group
+(`TFI_BACKEND=<name> build/tfi_tests --group gpu`), which skips its GPU tests in a build without one.
 
 ## CPU or GPU
 

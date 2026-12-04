@@ -29,6 +29,7 @@ void test_bias_parts();
 void test_tokenizer_parts();
 void test_weight_shapes_checked();
 void test_gpu_chunks();
+void test_backend_registry();
 void test_d_mlp_zero_is_default();
 void test_safetensors_bad_shapes();
 void test_vector_math();

@@ -35,6 +35,10 @@ PUBLIC_OWNER = {
 GPU_API = re.compile(r"\s*#\s*(?:include|import)\s+<(Metal|MetalKit|MetalPerformanceShaders|MetalPerformancePrimitives|"
                      r"Foundation|QuartzCore|cuda|cublas|cudnn|hip|rocblas)[/_.]")
 
+# The platform macros: only the CPU's linear algebra (src/core/tensor.cpp) and src/backend/ may test them; everything
+# else asks at runtime (detail::Gpu::create, Gpu::any_built, detail::gemm_prefers_batches).
+PLATFORM_MACRO = re.compile(r"\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(TFI_USE_ACCELERATE|TFI_WITH_METAL)\b")
+
 
 def read_layers(cmake: str):
     layers = re.search(r"set\(TFI_LAYERS ([^)]*)\)", cmake).group(1).split()
@@ -75,9 +79,15 @@ def main() -> int:
             bad += 1
             continue
         in_backend = rel.parts[:2] == ("src", "backend") and len(rel.parts) > 3  # src/backend/<name>/...
+        may_test_platform = rel.parts[:2] == ("src", "backend") or rel.as_posix() == "src/core/tensor.cpp"
         for n, line in enumerate(path.read_text().splitlines(), 1):
             if GPU_API.match(line) and not in_backend:
                 print(f"{rel}:{n}: a GPU API's header outside src/backend/<name>/")
+                bad += 1
+                continue
+            pm = PLATFORM_MACRO.match(line)
+            if pm and not may_test_platform:
+                print(f"{rel}:{n}: tests {pm.group(1)} outside src/backend/ and src/core/tensor.cpp")
                 bad += 1
                 continue
             m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
@@ -91,7 +101,7 @@ def main() -> int:
                 print(f"{rel}:{n}: {layer} includes {m.group(1)} from {target}, a layer it may not use")
                 bad += 1
     if bad:
-        print(f"{bad} include(s) break the layers")
+        print(f"{bad} line(s) break the layers")
         return 1
     print(f"layers: {len(files)} files, every include within its layer or below")
     return 0

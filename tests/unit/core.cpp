@@ -2,7 +2,7 @@
 #include "tests.h"
 
 // RoPE scaling: what the config accepts, and the length limit of "dynamic" and "longrope", on the CPU
-// and (macOS) the GPU. The frequencies themselves are checked against PyTorch and transformers by the
+// and (with a GPU) the GPU. The frequencies themselves are checked against PyTorch and transformers by the
 // golden tests (python/tests/test_golden.py, test_hf.py).
 void test_rope_scaling() {
     auto parse = [](const char* s) { return RopeScaling::from_json(json::parse(s)); };
@@ -31,15 +31,13 @@ void test_rope_scaling() {
             parse(R"({"type": "longrope", "short_factor": [1, 2, 3, 4], "original_max_position_embeddings": 10})");
     });
     CHECK_THROWS(detail::rope_table(wrong));
-#ifdef TFI_USE_ACCELERATE
-    if (m.gpu()) {  // (a Mac can have no Metal device)
+    if (m.gpu()) {  // (a GPU backend may find no device)
         const Device before = device();
         set_device(Device::Gpu);  // single passes on the GPU: the GPU path checks the length too
         CHECK(m.run_with_cache(seq(10, 1), cache).shape == (Shape{10, 50}));
         CHECK_THROWS(m.run_with_cache(seq(11, 1), cache));
         set_device(before);
     }
-#endif
 }
 
 void test_json() {
