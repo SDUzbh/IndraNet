@@ -65,7 +65,7 @@ The C++ unit tests are in five groups, one file each in `tests/unit/` (`common.h
 
 | Group | Covers |
 |---|---|
-| `core` | JSON, tensors, matrix multiplies, vector math, weight shapes |
+| `core` | JSON, settings and config files, tensors, matrix multiplies, vector math, weight shapes |
 | `analysis` | per model type: cache and hooks, logit lens, DLA, patching, ablation, circuits |
 | `grad` | gradients against finite differences, attribution and mixed patching |
 | `fp16` | fp16 conversion and weights, and the analysis invariants rerun with fp16 weights |

@@ -30,7 +30,8 @@ try:
         direct_logit_attribution, fit_jacobian_lens, generate, generate_batch, head_ablation, head_scores,
         head_weights, jacobian_lens, jacobian_token_vectors, lens_grid,
         logit_lens, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch,
-        read_metadata, set_device, set_num_threads,
+        read_metadata, reload_settings, reset_setting, set_device, set_num_threads, set_settings, setting, settings,
+        settings_json,
     )
 except ImportError as e:  # pragma: no cover - depends on the build
     raise ImportError(f"the tfi bindings are not built ({e}); run `pip install .` in the repository root, "
@@ -41,5 +42,6 @@ __all__ = [
     "composition_scores", "device", "direct_logit_attribution", "fit_jacobian_lens", "generate", "generate_batch",
     "head_ablation", "head_scores", "head_weights", "jacobian_lens", "jacobian_token_vectors", "lens_grid",
     "logit_lens", "logit_metric", "metric_gradients", "next_token_loss", "num_threads", "ov_copying_scores",
-    "patch", "read_metadata", "set_device", "set_num_threads",
+    "patch", "read_metadata", "reload_settings", "reset_setting", "set_device", "set_num_threads", "set_settings",
+    "setting", "settings", "settings_json",
 ]

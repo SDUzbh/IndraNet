@@ -212,6 +212,34 @@ def test_vocab_tokenizer_and_settings(tfi, tmp_path):
     tfi.set_num_threads(threads)
 
 
+def test_settings(tfi):
+    """The engine's settings: the defaults are config/tfi.json's, set_settings overrides and reset_setting drops it,
+    and an unknown key or a bad value is a ValueError."""
+    import json
+    shipped = json.loads((ROOT / "config" / "tfi.json").read_text())
+    s = tfi.settings()
+    assert {f"{sec}.{k}" for sec, keys in shipped.items() if sec != "schema" for k in keys} == set(s)
+    for sec, keys in shipped.items():
+        if sec != "schema":
+            for k, v in keys.items():
+                assert s[f"{sec}.{k}"]["default"] == v and s[f"{sec}.{k}"]["help"]
+    key = "patching.batch_rows"
+    before = tfi.setting(key)
+    try:
+        tfi.set_settings({key: 64})
+        assert tfi.setting(key) == 64 and tfi.settings()[key]["source"] == "set_setting"
+        assert json.loads(tfi.settings_json(True))["patching"][key.split(".")[1]] == 64
+    finally:
+        tfi.reset_setting(key)
+    assert tfi.setting(key) == before
+    with pytest.raises(ValueError, match="unknown setting"):
+        tfi.set_settings({"patching.batch_rowz": 64})
+    with pytest.raises(ValueError, match="whole number"):
+        tfi.set_settings({key: 1.5})
+    doc = (ROOT / "docs" / "settings.md").read_text()
+    assert all(f"| `{k}` |" in doc for k in s), "docs/settings.md lists every setting"
+
+
 def test_releases_the_gil(tfi, tmp_path):
     """Two threads run the engine at once and get the same answers as one after the other."""
     _, path = exported(tmp_path, d_model=64, n_layers=4, max_seq_len=512)

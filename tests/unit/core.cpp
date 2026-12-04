@@ -699,3 +699,116 @@ void test_numeric_messages() {
     c += {2, 2};
     CHECK(c.runs == 7 && c.fell_back == 3 && (c - HalfCounts{5, 1}).runs == 2);
 }
+
+// The settings (tfi/settings.h): the defaults equal config/tfi.json; the user's file, then TFI_CONFIG, then
+// TFI_THREADS, then set_setting, each overriding only the keys it sets, with sources to match; a bad file (unknown
+// section or key, not a number, a fraction for a whole number, out of range, another schema, not JSON) is an error
+// naming the file and key that keeps the previous values; settings_json reads back the same; and the library reads
+// them (num_threads).
+void test_settings() {
+    const std::string dir = std::format("/tmp/tfi-settings-test-{}", ::getpid());
+    const std::string user_dir = dir + "/xdg", project = dir + "/project.json", user = user_dir + "/tfi/config.json";
+    std::filesystem::create_directories(user_dir + "/tfi");
+    auto write = [](const std::string& path, const std::string& text) { std::ofstream(path) << text; };
+    auto source = [](const std::string& key) {
+        for (const Setting& s : settings())
+            if (s.key == key) return s.source;
+        return std::string("?");
+    };
+    const char* threads_env = std::getenv("TFI_THREADS");
+    const std::string saved_threads = threads_env ? threads_env : "";
+    const char* xdg_env = std::getenv("XDG_CONFIG_HOME");
+    const std::string saved_xdg = xdg_env ? xdg_env : "";
+    ::unsetenv("TFI_THREADS");
+    reload_settings();
+
+    // The defaults, and config/tfi.json (from the repository root, where make test runs).
+    for (const Setting& s : settings()) {
+        CHECK(s.value == s.default_value && s.source == "default" && !s.help.empty());
+        CHECK(s.default_value >= s.min && s.default_value <= s.max);
+    }
+    if (std::ifstream f("config/tfi.json"); f) {
+        std::stringstream ss;
+        ss << f.rdbuf();
+        CHECK(ss.str() == settings_json());
+    } else {
+        std::printf("     (config/tfi.json not found from here: not compared)\n");
+    }
+
+    // Precedence: user file < TFI_CONFIG < TFI_THREADS < set_setting.
+    write(user, R"({"schema": 1, "about": {"tuned": "x"}, "placement": {"gpu_min_rows": 100, "gpu_min_work": 5e9},
+                    "cpu": {"threads": 2}})");
+    write(project, R"({"placement": {"gpu_min_rows": 200}})");
+    ::setenv("XDG_CONFIG_HOME", user_dir.c_str(), 1);
+    ::setenv("TFI_CONFIG", project.c_str(), 1);
+    reload_settings();
+    CHECK(setting("placement.gpu_min_rows") == 200 && source("placement.gpu_min_rows") == project);
+    CHECK(setting("placement.gpu_min_work") == 5e9 && source("placement.gpu_min_work") == user);
+    CHECK(setting("cpu.threads") == 2 && num_threads() == 2);
+    CHECK(setting("patching.batch_rows") == 1024 && source("patching.batch_rows") == "default");
+    ::setenv("TFI_THREADS", "3", 1);
+    reload_settings();
+    CHECK(num_threads() == 3 && source("cpu.threads") == "TFI_THREADS");
+    set_num_threads(5);
+    CHECK(num_threads() == 5 && source("cpu.threads") == "set_setting");
+    set_setting("placement.gpu_min_rows", 7);
+    reload_settings();  // keeps set_setting's
+    CHECK(setting("placement.gpu_min_rows") == 7 && num_threads() == 5);
+    reset_setting("placement.gpu_min_rows");
+    set_num_threads(0);
+    CHECK(setting("placement.gpu_min_rows") == 200 && num_threads() == 3);
+    CHECK(settings_json(true).find("\"gpu_min_rows\": 200") != std::string::npos);
+    CHECK(settings_json(true).find("batch_rows") == std::string::npos);
+
+    // settings_json reads back the same.
+    const std::string all = settings_json();
+    write(project, all);
+    reload_settings();
+    CHECK(settings_json() == all);
+
+    // Bad files: an error naming the file and the key, the previous values kept.
+    const std::vector<std::pair<std::string, std::string>> bad = {
+        {R"({"placement": {"gpu_min_rowz": 3}})", "placement.gpu_min_rowz"},
+        {R"({"placment": {"gpu_min_rows": 3}})", "placment.gpu_min_rows"},
+        {R"({"placement": {"gpu_min_rows": "3"}})", "must be a number"},
+        {R"({"placement": {"gpu_min_rows": 2.5}})", "whole number"},
+        {R"({"placement": {"gpu_min_rows": 0}})", "outside"},
+        {R"({"cpu": {"threads": -1}})", "outside"},
+        {R"({"schema": 2})", "schema"},
+        {R"({"placement": 3})", "placement"},
+        {R"({"placement": {)", project},
+        {R"([1, 2])", "object"},
+    };
+    for (const auto& [text, expect] : bad) {
+        write(project, text);
+        std::string msg;
+        try {
+            reload_settings();
+        } catch (const std::runtime_error& e) {
+            msg = e.what();
+        }
+        CHECK(msg.find(project) != std::string::npos && msg.find(expect) != std::string::npos);
+        CHECK(setting("placement.gpu_min_rows") == 200 && num_threads() == 3);  // as before
+    }
+    ::setenv("TFI_CONFIG", (dir + "/missing.json").c_str(), 1);
+    CHECK_THROWS(reload_settings());  // a file named in TFI_CONFIG must exist
+
+    // set_setting checks like a file; the library's own setters clamp.
+    CHECK_THROWS(set_setting("no.such", 1));
+    CHECK_THROWS(set_setting("cpu.threads", 1.5));
+    CHECK_THROWS(set_setting("placement.gpu_min_rows", 0));
+    CHECK_THROWS(set_setting("gpu.chunk_flops", std::numeric_limits<double>::infinity()));
+    CHECK_THROWS(setting("no.such"));
+    detail::set_gpu_min_rows(std::numeric_limits<int64_t>::max());
+    CHECK(setting("placement.gpu_min_rows") == 1e12);
+    detail::set_gpu_min_rows(0);
+
+    // Back to the defaults (and the caller's TFI_THREADS).
+    ::unsetenv("TFI_CONFIG");
+    ::setenv("XDG_CONFIG_HOME", saved_xdg.c_str(), 1);
+    if (threads_env) ::setenv("TFI_THREADS", saved_threads.c_str(), 1);
+    else ::unsetenv("TFI_THREADS");
+    reload_settings();
+    CHECK(setting("placement.gpu_min_rows") == 256 && setting("placement.gpu_min_work") == 6e10);
+    std::filesystem::remove_all(dir);
+}

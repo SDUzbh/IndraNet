@@ -30,6 +30,7 @@
 #include "tfi/jlens.h"
 #include "tfi/model.h"
 #include "tfi/safetensors.h"
+#include "tfi/settings.h"
 #include "tfi/tokenizer.h"
 
 namespace nb = nanobind;
@@ -296,8 +297,39 @@ NB_MODULE(_tfi, mod) {
         "Where computations run: 'cpu', 'both' (default: the GPU for large batched work) or 'gpu'.");
     mod.def("device", [] { return std::string(device_name(device())); });
     mod.def("set_num_threads", &set_num_threads, "n"_a,
-            "Threads for patching, ablation and means (0: TFI_THREADS, else every core).");
+            "Threads for patching, ablation and means (0: the setting cpu.threads, TFI_THREADS, else every core).");
     mod.def("num_threads", &num_threads);
+    mod.def(
+        "settings",
+        [] {
+            nb::dict out;
+            for (const Setting& s : settings()) {
+                nb::dict d;
+                d["value"] = s.integer ? nb::cast(static_cast<long long>(s.value)) : nb::cast(s.value);
+                d["default"] = s.integer ? nb::cast(static_cast<long long>(s.default_value)) : nb::cast(s.default_value);
+                d["min"] = s.min;
+                d["max"] = s.max;
+                d["source"] = s.source;
+                d["help"] = s.help;
+                out[s.key.c_str()] = d;
+            }
+            return out;
+        },
+        "The engine's settings (thresholds, batch sizes): {key: {value, default, min, max, source, help}}. They "
+        "choose where and in what batches work runs, not what it computes. Sources: the defaults, "
+        "~/.config/tfi/config.json, a file named in TFI_CONFIG, TFI_THREADS, then set_settings.");
+    mod.def("setting", &setting, "key"_a, "The value in effect for a setting.");
+    mod.def(
+        "set_settings",
+        [](const std::map<std::string, double>& values) {
+            for (const auto& [k, v] : values) set_setting(k, v);
+        },
+        "values"_a, "Overrides settings for this process, e.g. {'placement.gpu_min_rows': 128}.");
+    mod.def("reset_setting", &reset_setting, "key"_a,
+            "Drops set_settings' override of a setting: the files, the environment or the default decide again.");
+    mod.def("reload_settings", &reload_settings, "Reads the config files and the environment again.");
+    mod.def("settings_json", &settings_json, "only_changed"_a = false,
+            "The settings in effect as a config file (only those that differ from the defaults with only_changed).");
     mod.def("read_metadata", &read_safetensors_metadata, "path"_a, nb::call_guard<nb::gil_scoped_release>(),
             "The string metadata of a safetensors file's header (no tensor is read).");
 

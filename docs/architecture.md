@@ -11,7 +11,7 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 
 | Layer | Directory | What it holds | May use |
 |---|---|---|---|
-| support | `src/support/` | JSON, fp16 conversion, vector math, what limited precision did and its messages (`numerics.h`), threads (`parallel.h`: `parallel_for`, `side_by_side`; `set_num_threads`) | nothing |
+| support | `src/support/` | JSON, fp16 conversion, vector math, what limited precision did and its messages (`numerics.h`), threads (`parallel.h`: `parallel_for`, `side_by_side`; `set_num_threads`), the engine's settings and their config files (`settings.h`) | nothing |
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
@@ -19,7 +19,7 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
-Each public header belongs to the layer that implements it: `json.h`, `device.h` and `numerics.h` to support,
+Each public header belongs to the layer that implements it: `json.h`, `device.h`, `numerics.h` and `settings.h` to support,
 `tokenizer.h` to text, `tensor.h`, `weight.h`, `config.h` and `safetensors.h` to core,
 `model.h` to model, `analysis.h` and `jlens.h` to analysis, and `generate.h` and `runtime.h` to generation.
 Internal headers live next to their sources and are included by path (`"model/ops.h"`). Those
@@ -77,8 +77,9 @@ Analyses and the model ask placement instead of comparing sizes themselves. That
 must agree are always placed alike. Attribution patching's clean and corrupted runs are one
 example: their metrics must equal exact patching's, bit for bit.
 
-The GPU's own thresholds and capabilities (`gpu_min_rows`, `gpu_min_work`, `Gpu::caps`, which kernels a head
-size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the
+The thresholds the rules compare against are settings ([settings.md](settings.md)): numbers a config file can change
+without rebuilding, listed in `src/support/settings.h` and read where they are used (`gpu_min_rows`, `gpu_min_work`
+in `src/backend/`). The GPU's capabilities (`Gpu::caps`, which kernels a head size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the
 others) are in placement.h too.
 
 The GPU computes what the CPU computes. `gpu_lowering.cpp` records each block, and its backward

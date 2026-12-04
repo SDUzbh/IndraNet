@@ -29,9 +29,9 @@ Gpu* gpu_for_work(const Model& m, double work);
 // Whether a single pass (Model::forward_from) of T rows through `layers` blocks of `layer_weights`
 // weights each goes to the GPU, `started` saying whether it is running, with the batched passes'
 // thresholds min_rows and min_work (gpu_min_rows, gpu_min_work). The batched passes' rule, or, once
-// the GPU is running, from 2 rows when a layer holds kSinglePassLayerWeights weights or the rows x
-// a layer's weights reach kSinglePassRowWork (tuned on an M5 Pro, models of 4x256 to 24x1024).
-constexpr double kSinglePassLayerWeights = 3e6, kSinglePassRowWork = 5e7;
+// the GPU is running, from 2 rows when a layer holds placement.single_pass_layer_weights weights or the rows x
+// a layer's weights reach placement.single_pass_row_work (the settings; tuned on an M5 Pro, models of 4x256 to
+// 24x1024).
 bool single_pass_on_gpu(int64_t T, int64_t layers, double layer_weights, bool started, int64_t min_rows,
                         double min_work);
 // The GPU for a single pass of T rows from `layer` (single_pass_on_gpu), or null.
@@ -40,11 +40,11 @@ Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T);
 // A generated token's pass (forward_cached) goes to the GPU in both mode when the blocks hold at least
 // this many weights: then reading them takes the CPU longer than the GPU's whole pass, fixed costs
 // included (M5 Pro, fp16: Llama 3.2 1B's 1.0e9 is 1.5x faster on the GPU, Qwen2.5 0.5B's 3.6e8 about
-// even, faster with long contexts; smaller models are faster on the CPU).
-constexpr double kDecodeWeights = 3e8;
+// even, faster with long contexts; smaller models are faster on the CPU): the setting placement.decode_weights.
+//
 // The GPU for a cached pass (forward_cached) of `rows` new rows, or null: a first pass (`fresh`, an empty cache)
-// as a single pass; later ones when the rows are many, the model large (kDecodeWeights), or in GPU-only mode.
-// Never when a layer's heads are too wide for the GPU's attention. (A hook reading the pattern is the caller's to
+// as a single pass; later ones when the rows are many, the model large (placement.decode_weights), or in GPU-only
+// mode. Never when a layer's heads are too wide for the GPU's attention. (A hook reading the pattern is the caller's to
 // check: only the CPU's cached attention hands it over.)
 Gpu* cached_pass_gpu(const Model& m, int64_t rows, bool fresh);
 

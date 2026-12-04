@@ -24,6 +24,7 @@
 #include "tfi/json.h"
 #include "tfi/model.h"
 #include "tfi/safetensors.h"
+#include "tfi/settings.h"
 #include "tfi/tokenizer.h"
 
 using namespace tfi;
@@ -31,6 +32,7 @@ using namespace tfi;
 namespace {
 
 const char* kUsage = R"(usage: indra <command> <model.safetensors> [options]
+       indra config [--changed] [--json] [--set KEY=VALUE,...]
 
 Commands
   info       config, parameter count and hook point names
@@ -89,7 +91,10 @@ Token input
   --pos P                      position to analyse (default: last; negative counts from the end)
 
 Performance
-  --threads N                  threads for patch / ablate (default: TFI_THREADS, else all cores)
+  --threads N                  threads for patch / ablate (default: the setting cpu.threads, TFI_THREADS,
+                               else all cores)
+  --set KEY=VALUE,...          engine settings for this run (thresholds, batch sizes: indra config lists
+                               them). They choose where and in what batches work runs, not what it computes
   --device cpu|both|gpu        where computations run (default both). both: the GPU (if any) for
                                work large enough to repay starting it, the CPU for the rest.
                                cpu: everything on the CPU (also --no-gpu, or TFI_NO_GPU=1).
@@ -148,7 +153,7 @@ Args parse_args(int argc, char** argv) {
 
 // The options each command reads; anything else on its command line is an error, so that a misspelled
 // option isn't silently ignored. Every command also takes kCommonOptions.
-const std::set<std::string> kCommonOptions = {"threads", "device", "no-gpu", "fp16", "fp32"};
+const std::set<std::string> kCommonOptions = {"threads", "device", "no-gpu", "fp16", "fp32", "set"};
 const std::map<std::string, std::set<std::string>>& command_options() {
     static const std::map<std::string, std::set<std::string>> opts = [] {
         const std::set<std::string> input = {"tokens", "text", "repeat-random", "seed", "no-special-tokens"};
@@ -310,6 +315,49 @@ std::vector<std::string> head_labels(const Model& m) {
 // --- commands -------------------------------------------------------------------------
 
 // Token ids for text, from the file's header alone (its tokenizer, or its vocabulary): no weights.
+// --set KEY=VALUE,...: set_setting for each.
+void apply_set(const std::string& spec) {
+    std::stringstream ss(spec);
+    for (std::string item; std::getline(ss, item, ',');) {
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos) throw std::invalid_argument(std::format("--set expects KEY=VALUE, got '{}'", item));
+        const std::string key = item.substr(0, eq), value = item.substr(eq + 1);
+        size_t used = 0;
+        double v = 0;
+        try {
+            v = std::stod(value, &used);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used == 0 || used != value.size())
+            throw std::invalid_argument(std::format("--set {}: '{}' is not a number", key, value));
+        set_setting(key, v);
+    }
+}
+
+// indra config: every setting's value in effect and which source set it (tfi/settings.h); --changed only those that
+// differ from the defaults; --json as a config file, ready to save as ~/.config/tfi/config.json.
+int cmd_config(int argc, char** argv) {
+    bool json = false, changed = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string o = argv[i];
+        if (o == "--json") json = true;
+        else if (o == "--changed") changed = true;
+        else if (o == "--set" && i + 1 < argc) apply_set(argv[++i]);
+        else throw std::invalid_argument(std::format("indra config: unexpected argument '{}'", o));
+    }
+    if (json) {
+        std::fputs(settings_json(changed).c_str(), stdout);
+        return 0;
+    }
+    auto show = [](const Setting& s) { return s.integer ? std::format("{}", static_cast<long long>(s.value)) : std::format("{}", s.value); };
+    for (const Setting& s : settings()) {
+        if (changed && s.value == s.default_value) continue;
+        std::printf("%-36s %-14s %s\n", s.key.c_str(), show(s).c_str(), s.source.c_str());
+    }
+    return 0;
+}
+
 int cmd_tokenize(const Args& a) {
     const std::map<std::string, std::string> meta = read_safetensors_metadata(a.model);
     std::vector<std::string> vocab;
@@ -980,8 +1028,10 @@ int main(int argc, char** argv) {
         return argc < 2 ? 2 : 0;
     }
     try {
+        if (std::string(argv[1]) == "config") return cmd_config(argc, argv);
         const Args a = parse_args(argc, argv);
         check_options(a);
+        if (a.has("set")) apply_set(a.get("set"));
         if (a.has("threads")) set_num_threads(static_cast<int>(a.get_int("threads", 0)));
         if (a.has("device") || a.has("no-gpu")) {
             const std::string dev = a.has("device") ? a.get("device") : "cpu";

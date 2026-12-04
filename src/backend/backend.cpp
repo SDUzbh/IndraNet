@@ -8,6 +8,7 @@
 
 #include "backend/backend_impl.h"
 #include "backend/device.h"
+#include "support/settings.h"
 
 namespace tfi {
 namespace detail {
@@ -15,35 +16,36 @@ namespace detail {
 // --- Settings and counters ------------------------------------------------------------------
 
 namespace {
-constexpr int64_t kDefaultMinRows = 256;  // tuned on an M5 Pro
-constexpr double kDefaultMinWork = 6e10;  // tuned on an M5 Pro (models of 1-85M parameters)
-std::atomic<int64_t> g_min_rows{0};
-std::atomic<double> g_min_work{0};
-std::atomic<int64_t> g_commit_linears{0};  // 0: the default
 std::atomic<bool> g_attn_tensor{true};
 std::atomic<bool> g_half_outputs{true};
 std::atomic<int64_t> g_split_dispatches{0}, g_split_chunks{0};  // Gpu::Seq::split_counts
 std::atomic<int64_t> g_half_written{0}, g_f32_skipped{0};       // Gpu::Seq::half_output_counts
 }  // namespace
 
+// The settings (support/settings.h): placement.gpu_min_rows, placement.gpu_min_work, gpu.commit_linears. The tests'
+// setters override them, 0 or less resetting.
 int64_t gpu_min_rows() {
     if (gpu_only()) return 1;  // GPU-only: no threshold
-    const int64_t r = g_min_rows.load();
-    return r > 0 ? r : kDefaultMinRows;
+    return knob_int(Knob::gpu_min_rows);
 }
-void set_gpu_min_rows(int64_t rows) { g_min_rows = rows; }
+void set_gpu_min_rows(int64_t rows) {
+    if (rows > 0) set_knob(Knob::gpu_min_rows, static_cast<double>(rows));
+    else reset_knob(Knob::gpu_min_rows);
+}
 double gpu_min_work() {
     if (gpu_only()) return 0;  // GPU-only: no threshold
-    const double w = g_min_work.load();
-    return w > 0 ? w : kDefaultMinWork;
+    return knob(Knob::gpu_min_work);
 }
-void set_gpu_min_work(double multiply_adds) { g_min_work = multiply_adds; }
+void set_gpu_min_work(double multiply_adds) {
+    if (multiply_adds > 0) set_knob(Knob::gpu_min_work, multiply_adds);
+    else reset_knob(Knob::gpu_min_work);
+}
 
-int64_t commit_linears() {
-    const int64_t n = g_commit_linears.load();
-    return n > 0 ? n : 8;
+int64_t commit_linears() { return knob_int(Knob::commit_linears); }
+void set_commit_linears(int64_t n) {
+    if (n > 0) set_knob(Knob::commit_linears, static_cast<double>(n));
+    else reset_knob(Knob::commit_linears);
 }
-void set_commit_linears(int64_t n) { g_commit_linears = n; }
 
 void set_gpu_attention_tensor(bool on) { g_attn_tensor = on; }
 bool gpu_attention_tensor_on() { return g_attn_tensor.load(); }

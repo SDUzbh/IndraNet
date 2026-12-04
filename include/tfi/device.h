@@ -6,7 +6,8 @@
 namespace tfi {
 
 // Patching, ablation and head_means run their independent forward passes on this many threads.
-// The default (n = 0) is the TFI_THREADS environment variable (read at first use), else every core.
+// n = 0 goes back to the setting cpu.threads (tfi/settings.h: a config file or TFI_THREADS), whose default is
+// every core.
 // Results are the same for any thread count.
 void set_num_threads(int n);
 int num_threads();

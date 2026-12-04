@@ -8,6 +8,7 @@ void test_json();
 void test_reshape_and_linear();
 void test_matmul();
 void test_symmetric_eigen();
+void test_settings();
 void test_cache_and_hooks(const std::string& name, const Model& m);
 void test_logit_lens(const Model& m);
 void test_dla(const Model& m);

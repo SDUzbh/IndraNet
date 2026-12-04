@@ -151,6 +151,7 @@ hook names.
 | [docs/methods.md](docs/methods.md) | The full induction walkthrough, attribution and mixed patching, the Jacobian lens, every method's limits |
 | [docs/testing.md](docs/testing.md) | What the tests check (golden tests against PyTorch and transformers), test groups, CI, releases |
 | [docs/architecture.md](docs/architecture.md) | The engine's layers, how they are checked, where CPU-or-GPU is decided |
+| [docs/settings.md](docs/settings.md) | The engine's tunable settings (thresholds, batch sizes) and the config files that set them |
 
 | Path | What it is |
 |---|---|

@@ -6,6 +6,7 @@
 #include "backend/backend.h"
 #include "backend/device.h"
 #include "model/ops.h"
+#include "support/settings.h"
 #include "tfi/device.h"
 #include "tfi/model.h"
 
@@ -43,7 +44,8 @@ bool single_pass_on_gpu(int64_t T, int64_t layers, double layer_weights, bool st
     // CPU longer to read than the GPU's fixed cost per layer (about 0.4 ms), or the multiply-adds
     // take it longer to do.
     return started && T >= 2 &&
-           (layer_weights >= kSinglePassLayerWeights || static_cast<double>(T) * layer_weights >= kSinglePassRowWork);
+           (layer_weights >= knob(Knob::single_pass_layer_weights) ||
+            static_cast<double>(T) * layer_weights >= knob(Knob::single_pass_row_work));
 }
 
 namespace {
@@ -66,7 +68,7 @@ Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T) {
 Gpu* cached_pass_gpu(const Model& m, int64_t rows, bool fresh) {
     if (!may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
-    if (gpu_only() || rows >= gpu_min_rows() || block_weights(m) >= kDecodeWeights) return m.gpu();
+    if (gpu_only() || rows >= gpu_min_rows() || block_weights(m) >= knob(Knob::decode_weights)) return m.gpu();
     return nullptr;
 }
 

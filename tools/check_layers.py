@@ -17,6 +17,7 @@ import sys
 PUBLIC_OWNER = {
     "json.h": "support",
     "numerics.h": "support",
+    "settings.h": "support",
     "device.h": "support",  # set_num_threads in support; set_device in backend, which may read it
     "tokenizer.h": "text",
     "tensor.h": "core",

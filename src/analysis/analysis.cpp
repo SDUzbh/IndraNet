@@ -26,6 +26,7 @@
 #include "model/placement.h"
 #include "support/half.h"
 #include "support/parallel.h"
+#include "support/settings.h"
 
 
 namespace tfi {
@@ -453,22 +454,28 @@ PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corru
     return p;
 }
 
-// Stacked rows per batch. Where larger multiplies run faster (detail::gemm_prefers_batches; tuned on an
-// M5 Pro): head patching has few passes per layer and needs smaller batches to keep every thread busy,
-// and ablation and reference means have fewer passes still: 256 rows is the GPU threshold and leaves
-// several batches. Otherwise one pass per batch keeps every thread busy.
-int64_t default_rows(int64_t rows) { return detail::gemm_prefers_batches() ? rows : 1; }
+// Stacked rows per batch: the settings patching.batch_rows, head_batch_rows and ablation_batch_rows (tuned on an
+// M5 Pro: head patching has few passes per layer and needs smaller batches to keep every thread busy, and ablation
+// and reference means have fewer passes still: 256 rows is the GPU threshold and leaves several batches). Where
+// larger multiplies are no faster (detail::gemm_prefers_batches: no BLAS), one pass per batch keeps every thread
+// busy.
+int64_t rows_setting(detail::Knob k) { return detail::gemm_prefers_batches() ? detail::knob_int(k) : 1; }
 std::atomic<int64_t> g_batch_rows{0}, g_head_batch_rows{0};  // test overrides
-int64_t batch_rows() { return g_batch_rows ? g_batch_rows.load() : default_rows(1024); }
-int64_t head_batch_rows() { return g_head_batch_rows ? g_head_batch_rows.load() : default_rows(512); }
-int64_t ablation_batch_rows() { return g_head_batch_rows ? g_head_batch_rows.load() : default_rows(256); }
+int64_t batch_rows() { return g_batch_rows ? g_batch_rows.load() : rows_setting(detail::Knob::batch_rows); }
+int64_t head_batch_rows() {
+    return g_head_batch_rows ? g_head_batch_rows.load() : rows_setting(detail::Knob::head_batch_rows);
+}
+int64_t ablation_batch_rows() {
+    return g_head_batch_rows ? g_head_batch_rows.load() : rows_setting(detail::Knob::ablation_batch_rows);
+}
 // Attribution patching's gradient runs (steps sequences of P rows), tuned on an M5 Pro: aim for 8
-// batches running in parallel, at most 256 rows each, and at least the rows of a batch that goes to the GPU
-// (detail::min_gradient_batch_rows).
+// batches running in parallel, at most patching.gradient_batch_rows rows each, and at least the rows of a batch that
+// goes to the GPU (detail::min_gradient_batch_rows).
 int64_t gradient_batch_rows(int64_t steps, int64_t P) {
     if (g_head_batch_rows) return g_head_batch_rows.load();
     const int64_t min_rows = detail::min_gradient_batch_rows();
-    const int64_t per = std::min(std::max((steps + 7) / 8, (min_rows + P - 1) / P), std::max<int64_t>(1, 256 / P));
+    const int64_t most = detail::knob_int(detail::Knob::gradient_batch_rows);
+    const int64_t per = std::min(std::max((steps + 7) / 8, (min_rows + P - 1) / P), std::max<int64_t>(1, most / P));
     return per * P;
 }
 
@@ -1221,18 +1228,14 @@ HeadWeights head_weights(const Model& m, int64_t layer, int64_t head) {
 Tensor ov_matrix(const HeadWeights& h) { return matmul(h.W_O, h.W_V); }
 Tensor qk_matrix(const HeadWeights& h) { return matmul(transpose2d(h.W_Q), h.W_K); }
 
-namespace {
-std::atomic<int64_t> g_circuits_run_bytes{0};
-}  // namespace
-
-void detail::set_circuits_run_bytes(int64_t bytes) { g_circuits_run_bytes = bytes; }
-
-namespace {
-
-int64_t circuits_run_bytes() {
-    const int64_t b = g_circuits_run_bytes.load();
-    return b > 0 ? b : int64_t(512) << 20;
+void detail::set_circuits_run_bytes(int64_t bytes) {
+    if (bytes > 0) set_knob(Knob::circuits_run_bytes, static_cast<double>(bytes));
+    else reset_knob(Knob::circuits_run_bytes);
 }
+
+namespace {
+
+int64_t circuits_run_bytes() { return detail::knob_int(detail::Knob::circuits_run_bytes); }  // gpu.circuits_run_bytes
 
 
 // How a GPU circuits computation went: too little work (the CPU does it), done, or a value too

@@ -73,7 +73,8 @@ Tensor q_rows = Wq.rows(0, 16);                              // read as float32 
 ```
 
 `set_num_threads` and `set_device` (where work runs, as `indra --device`) are declared in `tfi/device.h`, which
-`tfi/analysis.h` includes.
+`tfi/analysis.h` includes. The engine's tunable settings (placement thresholds, batch sizes) are in `tfi/settings.h`
+and config files: see [settings.md](settings.md).
 
 `tfi/numerics.h` says what limited precision did to a computation (`NumericReport`) and words it
 (`numeric_messages`): the messages the CLI prints and Python warns with.

@@ -746,7 +746,7 @@ void test_gpu_single_pass_defaults() {
     double weights = 0;
     for (const auto& [name, w] : m.weights())
         if (w.dim() == 2 && name.starts_with("blocks.0.")) weights += static_cast<double>(w.numel());
-    CHECK(weights >= detail::kSinglePassLayerWeights);
+    CHECK(weights >= setting("placement.single_pass_layer_weights"));
     for (int64_t T : {1, 2}) {
         const Tokens t = seq(T, 33);
         set_device(Device::Cpu);

@@ -1,24 +1,22 @@
 #include "support/parallel.h"
 
-#include <cstdlib>
+#include "support/settings.h"
 
 namespace tfi {
 
-namespace {
-std::atomic<int> g_threads{0};  // 0 = TFI_THREADS, else every core
-}  // namespace
-
-void set_num_threads(int n) { g_threads = n < 0 ? 0 : n; }
+// The setting cpu.threads (TFI_THREADS sets it too); 0, its default, is every core.
+void set_num_threads(int n) {
+    if (n > 0) detail::set_knob(detail::Knob::threads, n);
+    else detail::reset_knob(detail::Knob::threads);
+}
 
 int num_threads() {
-    if (const int n = g_threads.load(); n > 0) return n;
-    static const int from_env = [] {  // TFI_THREADS, else the cores: read once, as every linear layer asks
-        if (const char* env = std::getenv("TFI_THREADS"))
-            if (const int n = std::atoi(env); n > 0) return n;
+    if (const int64_t n = detail::knob_int(detail::Knob::threads); n > 0) return static_cast<int>(n);
+    static const int cores = [] {
         const unsigned n = std::thread::hardware_concurrency();
         return n ? static_cast<int>(n) : 1;
     }();
-    return from_env;
+    return cores;
 }
 
 }  // namespace tfi

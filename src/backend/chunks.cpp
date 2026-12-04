@@ -4,13 +4,13 @@
 #include <format>
 #include <string>
 
+#include "support/settings.h"
+
 namespace tfi {
 namespace detail {
 
 namespace {
 
-constexpr double kDefaultChunkFlops = 1.5e12;  // about 0.25 s at the fp32 multiply rate of an M5 Pro
-std::atomic<double> g_chunk_flops{0};
 std::atomic<int> g_fail_chunks{0};
 
 // Whether a test asked for this finished chunk to count as failed (using up one request).
@@ -27,11 +27,11 @@ bool finished_ok(ChunkBackend& backend, size_t ticket) {
 
 }  // namespace
 
-double gpu_chunk_flops() {
-    const double f = g_chunk_flops.load();
-    return f > 0 ? f : kDefaultChunkFlops;
+double gpu_chunk_flops() { return knob(Knob::chunk_flops); }  // the setting gpu.chunk_flops
+void set_gpu_chunk_flops(double flops) {
+    if (flops > 0) set_knob(Knob::chunk_flops, flops);
+    else reset_knob(Knob::chunk_flops);
 }
-void set_gpu_chunk_flops(double flops) { g_chunk_flops = flops; }
 void set_gpu_fail_chunks(int n) { g_fail_chunks = n; }
 
 std::vector<Chunk> pack_chunks(const std::vector<double>& group_flops, double budget) {

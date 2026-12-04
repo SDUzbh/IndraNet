@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "placement": {
+    "gpu_min_rows": 256,
+    "gpu_min_work": 6e+10,
+    "single_pass_layer_weights": 3e+06,
+    "single_pass_row_work": 5e+07,
+    "decode_weights": 3e+08
+  },
+  "patching": {
+    "batch_rows": 1024,
+    "head_batch_rows": 512,
+    "ablation_batch_rows": 256,
+    "gradient_batch_rows": 256
+  },
+  "gpu": {
+    "chunk_flops": 1.5e+12,
+    "commit_linears": 8,
+    "circuits_run_bytes": 536870912
+  },
+  "cpu": {
+    "threads": 0,
+    "direct_max_rows": 16,
+    "direct_query_rows": 16,
+    "prefix_tile": 512,
+    "causal_block_rows": 128,
+    "kv_side_by_side": 524288
+  }
+}

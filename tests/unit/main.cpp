@@ -14,6 +14,9 @@ static int usage(const char* argv0) {
 }
 
 int main(int argc, char** argv) {
+    // The settings come from the defaults (and TFI_THREADS), never from the user's or a project's config file.
+    ::setenv("XDG_CONFIG_HOME", "/nonexistent/tfi-tests", 1);
+    ::unsetenv("TFI_CONFIG");
     std::vector<std::string> only;
     std::string filter;
     bool list = false;
@@ -66,6 +69,7 @@ int main(int argc, char** argv) {
     run("core", "reshape + linear", test_reshape_and_linear);
     run("core", "matmul", test_matmul);
     run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
+    run("core", "settings: files, precedence, bad keys and values", test_settings);
     for (const auto& [name, cfg] : configs()) {
         const Model m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });

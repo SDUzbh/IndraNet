@@ -14,6 +14,7 @@
 #include "core/gemm.h"
 #include "support/half.h"
 #include "support/parallel.h"
+#include "support/settings.h"
 
 namespace tfi {
 
@@ -34,8 +35,9 @@ constexpr int64_t kDirectRows = 4;
 // the weights in turn, chunk by chunk, so that a chunk read from memory for the first group is still in
 // the cache for the others. Each row's sums are the same instructions whatever the group, so a row's
 // output doesn't depend on how many rows the call has. Measured on an M5 Pro (8192x2048, 16 rows): 0.98 ms
-// against the library's 1.44 on float32 weights, 0.69 against 2.0 on fp16 (converted blocks).
-constexpr int64_t kDirectMaxRows = 16;
+// against the library's 1.44 on float32 weights, 0.69 against 2.0 on fp16 (converted blocks). The setting
+// cpu.direct_max_rows (16).
+int64_t direct_max_rows() { return detail::knob_int(detail::Knob::direct_max_rows); }
 
 // sum[r] += x[r][k] * w[k] for k in [k0, in), one statement each for the multiply and the add (a
 // compiler may fuse a multiply-add within one). Both weight types' scalar steps go through this one
@@ -169,7 +171,7 @@ const float* converted_rows(const Weight& W, int64_t j, int64_t n) {
     return dst;
 }
 
-// Several weights reading the same x rows (1..kDirectMaxRows): their rows taken as one range, so that a
+// Several weights reading the same x rows (1..direct_max_rows()): their rows taken as one range, so that a
 // single run_row_chunks (one wake of the threads) covers them all. y[i] receives W[i]'s output.
 void linear_direct_many(const float* x, int64_t n_rows, const std::vector<const Weight*>& Ws,
                         const std::vector<float*>& y) {
@@ -333,7 +335,7 @@ Tensor linear(const Tensor& x, const Weight& W, const Weight* b) {
     Tensor y(std::move(s));
     const int64_t n_rows = in ? x.numel() / in : 0;
     if (n_rows && out) {
-        if (n_rows <= kDirectMaxRows) {
+        if (n_rows <= direct_max_rows()) {
             linear_direct_many(x.ptr(), n_rows, {&W}, {y.ptr()});
         } else if (!W.is_fp16()) {
             detail::gemm(/*trans_b=*/true, n_rows, out, in, x.ptr(), in, W.f32_data(), in, y.ptr(), out);
@@ -360,7 +362,7 @@ std::vector<Tensor> linear_many(const Tensor& x, const std::vector<const Weight*
     if (!bs.empty() && bs.size() != Ws.size())
         throw std::invalid_argument("linear_many: one bias (or null) per weight");
     const int64_t in = x.size(-1), n_rows = in ? x.numel() / in : 0;
-    bool direct = n_rows >= 1 && n_rows <= kDirectMaxRows && Ws.size() > 1;
+    bool direct = n_rows >= 1 && n_rows <= direct_max_rows() && Ws.size() > 1;
     for (const Weight* W : Ws) direct = direct && W->dim() == 2 && W->shape[1] == in && W->shape[0] > 0;
     std::vector<Tensor> out;
     if (!direct) {  // separate calls (they check the shapes)

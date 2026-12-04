@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -42,6 +44,7 @@
 #include "tfi/model.h"
 #include "tfi/runtime.h"
 #include "tfi/safetensors.h"
+#include "tfi/settings.h"
 #include "tfi/tokenizer.h"
 
 using namespace tfi;

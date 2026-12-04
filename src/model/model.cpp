@@ -20,6 +20,7 @@
 #include "model/ops.h"
 #include "model/placement.h"
 #include "support/half.h"
+#include "support/settings.h"
 #include "support/parallel.h"
 #include "support/vmath.h"
 #include "tfi/device.h"
@@ -353,6 +354,7 @@ Model::Model(ModelConfig cfg, std::map<std::string, Weight> weights, WeightForma
 }
 
 void Model::check_shapes() {
+    (void)detail::knob(detail::Knob::threads);  // reads the settings' files here, so that a bad one is an error now
     cfg_.validate();
     for (int64_t i = 0; i < cfg_.n_layers; ++i) layer_cfgs_.push_back(cfg_.layer_config(i));
     for (int64_t i = 0; i < cfg_.n_layers; ++i)
@@ -757,19 +759,17 @@ Prefix prefix_of(const detail::KVRef* r, int64_t g, int64_t row = 0) {
     return r->h ? Prefix{nullptr, r->h + at} : Prefix{r->f + at, nullptr};
 }
 
-// With fp16 earlier keys and values (a KV cache kept in fp16): up to kDirectQueryRows query rows (a generated
+// With fp16 earlier keys and values (a KV cache kept in fp16): up to direct_query_rows() query rows (a generated
 // token's, a speculative step's) read them straight from the cache, widening 8 at a time in registers, so attention
-// reads half the bytes; more rows (a chunk continuing a cache) widen tiles of kPrefixTile positions into a buffer
-// that stays in the cache and multiply in the library.
-constexpr int64_t kDirectQueryRows = 16, kPrefixTile = 512;
+// reads half the bytes; more rows (a chunk continuing a cache) widen tiles of prefix_tile() positions into a buffer
+// that stays in the cache and multiply in the library. The settings cpu.direct_query_rows (16) and cpu.prefix_tile
+// (512).
+int64_t direct_query_rows() { return detail::knob_int(detail::Knob::direct_query_rows); }
+int64_t prefix_tile() { return detail::knob_int(detail::Knob::prefix_tile); }
 // ... and the key / value heads go side by side from this many cached keys (of one layer): M5 Pro, 0.9B model,
 // 1500 positions: 14.0 ms a token against 15.6 for float32; under it waking the threads costs more than it saves.
-constexpr int64_t kSideBySideValues = int64_t(1) << 19;
-std::atomic<int64_t> g_side_by_side{0};  // set_kv_side_by_side's; 0: kSideBySideValues
-int64_t side_by_side_values() {
-    const int64_t v = g_side_by_side.load();
-    return v > 0 ? v : kSideBySideValues;
-}
+// The setting cpu.kv_side_by_side (2^19).
+int64_t side_by_side_values() { return detail::knob_int(detail::Knob::kv_side_by_side); }
 
 float* prefix_buffer(int64_t floats) {
     thread_local std::vector<float> buf;
@@ -854,15 +854,15 @@ void in_row_groups(int64_t rows, F&& f) {
 
 // probs[r * ld + j] = q_r . k_j for the `first` fp16 keys k (rows of D).
 void scores_half(const float* q, int64_t rows, int64_t first, int64_t D, const uint16_t* k, float* probs, int64_t ld) {
-    if (rows <= kDirectQueryRows) {
+    if (rows <= direct_query_rows()) {
         in_row_groups(rows, [&](int64_t r, auto n) {
             scores_half_rows<decltype(n)::value>(q + r * D, first, D, k, probs + r * ld, ld);
         });
         return;
     }
-    float* wide = prefix_buffer(std::min(first, kPrefixTile) * D);
-    for (int64_t j = 0; j < first; j += kPrefixTile) {
-        const int64_t n = std::min(kPrefixTile, first - j);
+    float* wide = prefix_buffer(std::min(first, prefix_tile()) * D);
+    for (int64_t j = 0; j < first; j += prefix_tile()) {
+        const int64_t n = std::min(prefix_tile(), first - j);
         detail::halves_to_floats(k + j * D, wide, n * D);
         detail::gemm(/*trans_b=*/true, rows, n, D, q, D, wide, D, probs + j, ld);
     }
@@ -871,15 +871,15 @@ void scores_half(const float* q, int64_t rows, int64_t first, int64_t D, const u
 // out (rows, stride ldo) = probs[:, :first] @ v for the `first` fp16 values v (rows of D).
 void apply_half(const float* probs, int64_t rows, int64_t first, int64_t ld, int64_t D, const uint16_t* v, float* out,
                 int64_t ldo) {
-    if (rows <= kDirectQueryRows) {
+    if (rows <= direct_query_rows()) {
         in_row_groups(rows, [&](int64_t r, auto n) {
             apply_half_rows<decltype(n)::value>(probs + r * ld, first, ld, D, v, out + r * ldo, ldo);
         });
         return;
     }
-    float* wide = prefix_buffer(std::min(first, kPrefixTile) * D);
-    for (int64_t j = 0; j < first; j += kPrefixTile) {
-        const int64_t n = std::min(kPrefixTile, first - j);
+    float* wide = prefix_buffer(std::min(first, prefix_tile()) * D);
+    for (int64_t j = 0; j < first; j += prefix_tile()) {
+        const int64_t n = std::min(prefix_tile(), first - j);
         detail::halves_to_floats(v + j * D, wide, n * D);
         detail::gemm(/*trans_b=*/false, rows, D, n, probs + j, ld, wide, D, out, ldo, /*accumulate=*/j > 0);
     }
@@ -890,8 +890,8 @@ void apply_half(const float* probs, int64_t rows, int64_t first, int64_t ld, int
 // rows of D floats. `probs` (n rows, stride ld >= first + n) receives the attention pattern: each
 // row is masked and softmaxed over the keys it may attend to (j <= its position, within the
 // window); disallowed entries are exactly 0.
-// Query rows per block of a whole sequence's attention on the CPU (Model::attend_into).
-constexpr int64_t kCausalBlockRows = 128;
+// Query rows per block of a whole sequence's attention on the CPU (Model::attend_into): the setting
+// cpu.causal_block_rows (128).
 
 struct HeadAttention {
     int64_t D;
@@ -1023,7 +1023,7 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
         // Heads go side by side, each with weights of its own (M5 Pro, a 0.9B model's prompt pass of 4096 tokens:
         // 1.6x faster than with the whole pattern, 1.1x with heads one after another; blocks of 64 to 512 rows
         // about as fast).
-        const int64_t BQ = kCausalBlockRows;
+        const int64_t BQ = detail::knob_int(detail::Knob::causal_block_rows);
         side_by_side(H, [&](int64_t h) {
             HeadAttention hh = ha;  // (its slope is the head's)
             hh.slope = slopes.empty() ? 0.f : slopes[h];
@@ -1447,7 +1447,10 @@ std::atomic<int> g_check_kv{-1};  // -1: TFI_CHECK_KV decides
 }  // namespace
 
 void detail::set_check_kv(bool on) { g_check_kv = on ? 1 : 0; }
-void detail::set_kv_side_by_side(int64_t values) { g_side_by_side = values; }
+void detail::set_kv_side_by_side(int64_t values) {
+    if (values > 0) set_knob(Knob::kv_side_by_side, static_cast<double>(values));
+    else reset_knob(Knob::kv_side_by_side);
+}
 
 void KVCache::check() const {
     if (g_check_kv.load() < 0) {
@@ -1547,7 +1550,7 @@ void Model::use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64
     // The GPU, with the cache kept there (detail::GpuKV), for: the prompt when a single pass of it would
     // go to the GPU (its keys and values then go straight into the GPU's copy); later chunks of tokens big
     // enough; single tokens of models large enough that reading their weights takes the CPU longer than
-    // the GPU's pass (kDecodeWeights); and every step in GPU-only mode. Not when a hook reads the
+    // the GPU's pass (placement.decode_weights); and every step in GPU-only mode. Not when a hook reads the
     // pattern, which only the CPU's cached attention (and a whole pass) hands over, or when a layer's heads
     // are too wide for the GPU's attention.
     bool pattern_hook = false;
