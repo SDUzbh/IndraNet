@@ -109,6 +109,29 @@ def test_hooks(tfi, tmp_path):
     final = m.final_norm(cache["blocks.1.hook_resid_post"])
     np.testing.assert_allclose(m.logits_from_final(final), m.forward(TOKENS), atol=1e-5)
 
+    # Interventions: the same edits, made by the pass itself.
+    d_head = cache["blocks.0.attn.hook_z"].shape[2]
+    got = m.forward(TOKENS, hooks={"blocks.0.attn.hook_z": tfi.Intervention.set_head(1, d_head)})
+    np.testing.assert_allclose(got, want, atol=1e-4)
+    steer = np.linspace(-0.1, 0.1, cache["blocks.0.hook_resid_post"].shape[1]).astype(np.float32)
+    def add_steer(a, name):
+        a += steer
+    np.testing.assert_allclose(
+        m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": tfi.Intervention.add(steer)}),
+        m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": add_steer}), atol=0)
+    e = tfi.Intervention("multiply", 2.0, rows=[0, -1], offset=1, length=2)
+    assert (e.op, e.rows, e.offset, e.length, list(e.values)) == ("multiply", [0, -1], 1, 2, [2.0])
+    def double_some(a, name):
+        a[[0, -1], 1:3] *= 2
+    np.testing.assert_allclose(m.forward(TOKENS, hooks={"hook_embed": e}),
+                               m.forward(TOKENS, hooks={"hook_embed": double_some}), atol=0)
+    with pytest.raises(ValueError, match="op must be"):
+        tfi.Intervention("nope", 1.0)
+    with pytest.raises(ValueError, match="values for spans"):
+        m.forward(TOKENS, hooks={"hook_embed": tfi.Intervention("set", [1.0, 2.0, 3.0])})
+    with pytest.raises(ValueError, match="hook_pattern"):
+        m.forward(TOKENS, hooks={"blocks.0.attn.hook_pattern": tfi.Intervention.scale(2.0)})
+
     with pytest.raises(ValueError, match="boom"):
         m.forward(TOKENS, hooks={"hook_embed": lambda a, n: (_ for _ in ()).throw(ValueError("boom"))})
     with pytest.raises(ValueError, match="returned shape"):

@@ -91,3 +91,10 @@ others) are in placement.h too.
 The GPU computes what the CPU computes. `gpu_lowering.cpp` records each block, and its backward
 pass, as `Gpu::Seq` operations, from the same weights and config as `Model::block` and grad.cpp's
 backward pass. The unit tests hold the two to each other (see [testing.md](testing.md)).
+
+Hooks reach a GPU pass in two ways. Captures with no hook function (`Hooks::add_store`, `run_with_cache`) and
+declarative interventions (`Hooks::add_intervention`) become ops of the pass (`Hooks::device_steps`): a capture is
+a copy into a capture slot, handed to the store after the run on another thread while the next layer runs; an
+intervention is the backend's `edit` op. A hook function instead ends the run at its hook point, reads the
+activation to the host and uploads what the function leaves, which costs a round trip per hook point (and on a
+device with memory of its own, a copy each way).

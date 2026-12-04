@@ -68,7 +68,14 @@ inline int g_failures = 0, g_checks = 0;
         }                                                                                                              \
     } while (0)
 
-#define CHECK_NEAR(a, b, tol) CHECK(std::fabs(double(a) - double(b)) <= (tol))
+// Prints both values and the tolerance when it fails.
+#define CHECK_NEAR(a, b, tol)                                                                                          \
+    do {                                                                                                               \
+        const double near_a_ = double(a), near_b_ = double(b), near_tol_ = double(tol);                                \
+        CHECK(std::fabs(near_a_ - near_b_) <= near_tol_);                                                              \
+        if (!(std::fabs(near_a_ - near_b_) <= near_tol_))                                                              \
+            std::printf("    %.9g vs %.9g (tolerance %.3g)\n", near_a_, near_b_, near_tol_);                            \
+    } while (0)
 
 #define CHECK_THROWS(expr)                                                                                             \
     do {                                                                                                               \
@@ -639,9 +646,11 @@ inline void check_mixed(const PatchResult& mixed, const PatchResult& atp, const 
         if (mixed.exact[i]) {
             ++flagged;
             CHECK(can);
-            // Measured: the same up to float rounding (batched passes group different sites).
-            CHECK_NEAR(mixed.effect.data[i], exact.effect.data[i],
-                       std::max(1e-5, g_half_tol) * std::max(1.f, std::fabs(exact.effect.data[i])));
+            // Measured: the same up to float rounding (batched passes group different sites), which scales with
+            // the metrics an effect is the difference of, not with the effect.
+            const float scale = std::max({1.f, std::fabs(exact.effect.data[i]), std::fabs(exact.clean_metric),
+                                          std::fabs(exact.corrupt_metric)});
+            CHECK_NEAR(mixed.effect.data[i], exact.effect.data[i], std::max(1e-5, g_half_tol) * scale);
             min_flagged = std::min(min_flagged, std::fabs(est));
         } else {
             CHECK(std::isnan(est) ? std::isnan(mixed.effect.data[i]) : mixed.effect.data[i] == est);

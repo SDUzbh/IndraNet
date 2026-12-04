@@ -36,6 +36,12 @@ const Tensor& pattern = cache.at("blocks.1.attn.hook_pattern");   // (H, T, T)
 Hooks hooks;                                                 // interventions
 hooks.add("blocks.0.attn.hook_z", [](const std::string&, Tensor& z) { /* edit (T, H, D) in place */ });
 Tensor edited = m.forward(t, &hooks);
+Hooks steer;                                                 // declarative interventions: add, multiply or set a span
+steer.add_intervention("blocks.6.hook_resid_post", Intervention::add(direction));   // of each position's values
+steer.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(3, d_head)); // (zero ablation of head 3)
+Tensor steered = m.forward(t, &steer);                       // on the GPU these run as ops: no copy to the host
+ActivationCache store;                                       // captures with no hook function: also kept on the
+steer.add_store([](const std::string& n) { return n.ends_with("hook_z"); }, store);  // GPU until handed over
 
 DLAResult dla = direct_logit_attribution(m, t, /*pos=*/4, /*target=*/3, /*other=*/9);
 Composition comp = composition_scores(m);                    // weights only
@@ -115,6 +121,8 @@ logits, cache = m.run_with_cache(t, names=["blocks.9.attn.hook_pattern"])   # nu
 def knock_out(z, name):                    # a hook gets a copy of the activation; editing it in place,
     z[:, 7, :] = 0                         # or returning a new array, replaces the activation
 logits = m.forward(t, hooks={"blocks.15.attn.hook_z": knock_out})
+logits = m.forward(t, hooks={"blocks.15.attn.hook_z": tfi.Intervention.set_head(7, d_head),  # the same as ops,
+                             "blocks.6.hook_resid_post": tfi.Intervention.add(direction)})    # faster on the GPU
 
 mary, john = m.tokenize(" Mary", False)[0], m.tokenize(" John", False)[0]
 dla = tfi.direct_logit_attribution(m, t, pos=-1, target=mary, other=john)     # labels, values, sum, actual

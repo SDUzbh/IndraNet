@@ -4,9 +4,11 @@
 // e.g. "blocks.0.attn.hook_pattern" is (H, T, T) here and (1, H, T, T) in PyTorch.
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,16 +50,58 @@ using ActivationCache = std::map<std::string, Tensor>;
 using HookFn = std::function<void(const std::string& name, Tensor& act)>;
 using NameFilter = std::function<bool(const std::string& name)>;
 
+// An edit of an activation that the pass makes itself (Hooks::add_intervention): on the GPU it runs there, so the
+// pass need not stop and copy the activation back as it does for a hook function. Positions are the activation's
+// rows: its first dimension, or for attn.hook_q, hook_k and hook_v, which are (heads, rows, D), its second. Within a
+// position, the span offset .. offset + length - 1 of its values in order is edited: hook_z's (H, D), say, has head h
+// at offset h * D, length D (and hook_q, hook_k, hook_v the same). Not for attn.hook_pattern.
+struct Intervention {
+    enum class Op { add, multiply, set };  // value + v, value * v, v
+    Op op = Op::set;
+    std::vector<int64_t> rows;  // the positions (negative: from the end), in any order, none twice; empty: every one
+    int64_t offset = 0;         // the span's start in each position's values
+    int64_t length = 0;         // the span's length; 0: to the end of the position's values
+    // v: one value for every entry; or one span's values (length of them) for every position; or a span's for each
+    // position edited, in order (those listed in rows, or every one: positions x length).
+    std::vector<float> values;
+
+    static Intervention add(std::vector<float> v);  // every position's values (from the first) + v
+    static Intervention scale(float s);             // every value x s
+    // Head `head` (of head_dim values) of every position, or of `rows`, set to `values` (one head's, or a head's
+    // for each position edited), or to 0 when values is empty: zero ablation of a head at hook_z.
+    static Intervention set_head(int64_t head, int64_t head_dim, std::vector<float> values = {},
+                                 std::vector<int64_t> rows = {});
+};
+
 class Hooks {
   public:
     Hooks& add(const std::string& name, HookFn fn);   // exact hook name
     Hooks& add_filter(NameFilter filter, HookFn fn);  // every hook the filter accepts
+    // An edit made in order with the other hooks, at the hook point `name` or every one the filter accepts.
+    Hooks& add_intervention(const std::string& name, Intervention edit);
+    Hooks& add_intervention(NameFilter filter, Intervention edit);
     // A hook that only reads (e.g. caches) the activations the filter accepts: on the GPU it may be
     // called after the pass has moved on, and out of order with other hooks, with a copy of the
     // activation as it was at the hook point, so the pass need not stop for it.
     Hooks& add_capture(NameFilter filter, HookFn fn);
+    // A capture that stores the activations the filter accepts in `store`, by hook name (replacing an entry already
+    // there, in its memory when the size matches). It costs one copy at most: the copy a GPU pass hands over moves
+    // into the store. The store must outlive the passes, and only one pass at a time may fill it.
+    Hooks& add_store(NameFilter filter, ActivationCache& store);
     Hooks& extend(const Hooks& other);
     void run(const std::string& name, Tensor& act) const;  // in registration order
+    // run() for an activation that is the caller's own copy, no longer needed (a GPU pass's capture): the last
+    // store that wants it takes it without copying. Internal: with first / last, only the entries first .. last - 1
+    // (DeviceStep::entry numbers; all captures).
+    void run_owned(const std::string& name, Tensor&& act, size_t first = 0, size_t last = SIZE_MAX) const;
+    // Internal (a GPU pass): what wants `name`, in order, when it can all happen on the device: each entry's number
+    // and its intervention, or null for a capture. Empty when nothing wants it; nullopt when a hook function that
+    // may change the activation wants it (the pass must stop and hand it over).
+    struct DeviceStep {
+        size_t entry;
+        const Intervention* edit;
+    };
+    std::optional<std::vector<DeviceStep>> device_steps(const std::string& name) const;
     bool matches(const std::string& name) const;           // whether run(name) would call anything
     bool changes(const std::string& name) const;           // ... anything but captures
     bool empty() const { return entries_.empty(); }
@@ -67,6 +111,8 @@ class Hooks {
         NameFilter filter;
         HookFn fn;
         bool capture;
+        ActivationCache* store = nullptr;     // add_store's (fn unused)
+        std::shared_ptr<Intervention> edit = nullptr;  // add_intervention's (fn unused)
     };
     std::vector<Entry> entries_;
 };

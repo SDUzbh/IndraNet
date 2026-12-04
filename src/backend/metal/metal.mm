@@ -30,7 +30,7 @@ namespace tfi {
 namespace detail {
 
 namespace {
-constexpr size_t kPoolFloor = size_t(256) << 20;  // free buffers a pass ending may always leave pooled (Gpu::Seq)
+constexpr size_t kPoolFloor = size_t(256) << 20;  // free buffers a pass ending may always leave pooled (MetalImpl::trim)
 }  // namespace
 
 // Kernels of Gpu::Seq, compiled when first needed. The math is src/support/vmath.h's (same polynomials),
@@ -181,6 +181,17 @@ kernel void add_k(device const float* a [[buffer(0)]], device const float* b [[b
 kernel void copy_k(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant uint& n [[buffer(2)]],
                    uint i [[thread_position_in_grid]]) {
     if (i < n) y[i] = x[i];
+}
+
+// An intervention (Gpu::Seq::edit): x (rows, width) in place, one thread per (span value j, listed row i).
+struct EditArgs { uint width, offset, length, n_rows, op, values_per, listed; };
+kernel void edit_k(device float* x [[buffer(0)]], device const uint* rows [[buffer(1)]], device const float* v [[buffer(2)]],
+                   constant EditArgs& a [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= a.length || at.y >= a.n_rows) return;
+    const uint row = a.listed != 0 ? rows[at.y] : at.y;
+    const float val = a.values_per == 0 ? v[0] : a.values_per == 1 ? v[at.x] : v[ulong(at.y) * a.length + at.x];
+    device float* p = x + ulong(row) * a.width + a.offset + at.x;
+    *p = a.op == 0 ? *p + val : a.op == 1 ? *p * val : val;
 }
 
 // y (S, d): for each segment of T consecutive rows of x, the sum of its rows first .. last - 1.
@@ -477,24 +488,57 @@ static float attn_score(float raw, constant AttnArgs& a, float slope, uint pos_i
 }
 
 // One whole sequence (rows at positions 0..T-1): the attention pattern P (H, T, T) from q, k and the
-// forward pass's lse, as Model::attend's hook_pattern (entries a row may not attend to are 0), one
-// thread per entry; and z (T, H D) = P v, one thread per value.
+// forward pass's lse, as Model::attend's hook_pattern (entries a row may not attend to are 0); and
+// z (T, H D) = P v, one thread per value. The pattern runs in 32 x 32 tiles of one head, 16 x 16 threads
+// with 2 x 2 entries each, q and k staged through threadgroup memory 32 dimensions at a time (the sum over
+// dimensions keeps the same order as one thread per entry); tiles no row may attend to are only zeroed.
 kernel void attn_pattern_k(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* lse [[buffer(2)]],
                            device const float* slopes [[buffer(3)]], constant AttnArgs& a [[buffer(4)]], device float* P [[buffer(5)]],
-                           constant uint& T [[buffer(6)]], uint t [[thread_position_in_grid]]) {
-    if (t >= a.H * T * T) return;
-    const uint j = t % T, i = (t / T) % T, h = t / (T * T), g = h / (a.H / a.Hkv);
-    const uint lo = (a.window != 0 && i + 1 > a.window) ? i + 1 - a.window : 0;
-    float p = 0.f;
-    if (j <= i && j >= lo) {
-        device const float* qr = q + (ulong(i) * a.H + h) * a.D;
-        device const float* kr = k + (ulong(j) * a.Hkv + g) * a.D;
-        float raw = 0.f;
-        for (uint d = 0; d < a.D; ++d) raw += qr[d] * kr[d];
-        float dcap;
-        p = vexp(attn_score(raw, a, a.has_slopes != 0 ? slopes[h] : 0.f, i, j, dcap) - lse[ulong(i) * a.H + h]);
+                           constant uint& T [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                           uint3 tp [[thread_position_in_threadgroup]]) {
+    constexpr uint B = 32, C = 32, N = 16;
+    threadgroup float qs[B][C + 1], ks[B][C + 1];
+    const uint h = tg.z, i0 = tg.y * B, j0 = tg.x * B, g = h / (a.H / a.Hkv);
+    const uint tx = tp.x, ty = tp.y, tid = ty * N + tx;
+    const uint i_last = min(i0 + B, T) - 1;
+    const bool live = j0 <= i_last && (a.window == 0 || j0 + B - 1 + a.window >= i0 + 1);
+    float acc[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+    if (live) {
+        for (uint d0 = 0; d0 < a.D; d0 += C) {
+            for (uint e = tid; e < B * C; e += N * N) {
+                const uint r = e / C, c = e % C, d = d0 + c;
+                qs[r][c] = (i0 + r < T && d < a.D) ? q[(ulong(i0 + r) * a.H + h) * a.D + d] : 0.f;
+                ks[r][c] = (j0 + r < T && d < a.D) ? k[(ulong(j0 + r) * a.Hkv + g) * a.D + d] : 0.f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint n = min(C, a.D - d0);
+            for (uint c = 0; c < n; ++c) {
+                const float q0 = qs[ty][c], q1 = qs[ty + N][c], k0 = ks[tx][c], k1 = ks[tx + N][c];
+                acc[0][0] += q0 * k0;
+                acc[0][1] += q0 * k1;
+                acc[1][0] += q1 * k0;
+                acc[1][1] += q1 * k1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
-    P[t] = p;
+    const float slope = a.has_slopes != 0 ? slopes[h] : 0.f;
+    for (uint u = 0; u < 2; ++u) {
+        const uint i = i0 + ty + u * N;
+        if (i >= T) continue;
+        const uint lo = (a.window != 0 && i + 1 > a.window) ? i + 1 - a.window : 0;
+        const float l = live ? lse[ulong(i) * a.H + h] : 0.f;
+        for (uint v = 0; v < 2; ++v) {
+            const uint j = j0 + tx + v * N;
+            if (j >= T) continue;
+            float p = 0.f;
+            if (live && j <= i && j >= lo) {
+                float dcap;
+                p = vexp(attn_score(acc[u][v], a, slope, i, j, dcap) - l);
+            }
+            P[(ulong(h) * T + i) * T + j] = p;
+        }
+    }
 }
 kernel void attn_apply_k(device const float* P [[buffer(0)]], device const float* v [[buffer(1)]], device float* z [[buffer(2)]],
                          constant AttnArgs& a [[buffer(3)]], constant uint& T [[buffer(4)]], uint t [[thread_position_in_grid]]) {
@@ -1280,6 +1324,9 @@ struct MetalImpl {
     std::unordered_map<const float*, id<MTLBuffer>> weights, weights_fp16;
     std::unordered_map<const void*, id<MTLBuffer>> shared;
     std::vector<id<MTLBuffer>> pool;  // free scratch buffers
+    // When each scratch buffer was last acquired (a count of acquires), and the count at the last trim.
+    uint64_t acquires = 0, trimmed_at = 0;
+    std::unordered_map<const void*, uint64_t> last_acquired;
 
     // Where a multiply reads a weight from, and whether those values are fp16.
     struct WBuf {
@@ -1330,6 +1377,7 @@ struct MetalImpl {
     }
 
     id<MTLBuffer> acquire(size_t bytes) {
+        id<MTLBuffer> b = nil;
         {
             // The smallest free buffer that fits, so small requests don't take large buffers.
             std::scoped_lock lock(mutex);
@@ -1337,13 +1385,14 @@ struct MetalImpl {
             for (size_t i = 0; i < pool.size(); ++i)
                 if (pool[i].length >= bytes && (best == pool.size() || pool[i].length < pool[best].length)) best = i;
             if (best < pool.size()) {
-                id<MTLBuffer> b = pool[best];
+                b = pool[best];
                 pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(best));
-                return b;
             }
         }
-        id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!b) b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!b) throw std::runtime_error("GPU: could not allocate a buffer");
+        std::scoped_lock lock(mutex);
+        last_acquired[(__bridge const void*)b] = ++acquires;
         return b;
     }
 
@@ -1351,15 +1400,27 @@ struct MetalImpl {
         std::scoped_lock lock(mutex);
         pool.push_back(b);
     }
-    // Frees pooled buffers, oldest first, until those left hold at most `keep` bytes. A pass ending keeps about
-    // its own buffers' worth for the next (Gpu::Seq::~Seq), so passes of one size reuse each other's while a
-    // peak of several at once (attribution's steps side by side) is given back instead of held for good.
-    void trim(size_t keep) {
+    // Frees pooled buffers, those acquired longest ago first, until those left hold at most what was acquired
+    // since the last trim (or `floor`, if more). A pass ending (Gpu::Seq::~Seq) so keeps what a pass like it
+    // needs, the multiplies' outputs it makes outside its Seq (the logits) included, while a peak of several at
+    // once (attribution's steps side by side) is given back by the next pass's trim instead of held for good.
+    void trim(size_t floor) {
         std::scoped_lock lock(mutex);
-        size_t idle = 0;
-        for (id<MTLBuffer> b : pool) idle += b.length;
+        auto when = [&](id<MTLBuffer> b) { return last_acquired[(__bridge const void*)b]; };
+        size_t idle = 0, recent = 0;
+        for (id<MTLBuffer> b : pool) {
+            idle += b.length;
+            if (when(b) > trimmed_at) recent += b.length;
+        }
+        trimmed_at = acquires;
+        const size_t keep = std::max(floor, recent);
+        if (idle <= keep) return;
+        std::sort(pool.begin(), pool.end(), [&](id<MTLBuffer> x, id<MTLBuffer> y) { return when(x) < when(y); });
         size_t n = 0;
-        while (idle > keep && n < pool.size()) idle -= pool[n++].length;
+        for (; idle > keep && n < pool.size(); ++n) {
+            idle -= pool[n].length;
+            last_acquired.erase((__bridge const void*)pool[n]);
+        }
         pool.erase(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(n));
     }
 
@@ -1374,7 +1435,7 @@ struct MetalImpl {
     id<MTLComputePipelineState> kv_append_k, attn_split_k, attn_combine_k;
     // ... with earlier positions' keys and values in fp16 (a KV cache kept in fp16), and the rounding to it
     id<MTLComputePipelineState> kv_append_k_h, attn_k_h, attn_split_k_h, round_half_k;
-    id<MTLComputePipelineState> segment_sum_k;
+    id<MTLComputePipelineState> segment_sum_k, edit_k;
     id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
         block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_delta_k, attn_bwd_dq_k, attn_bwd_dkv_k,
         attn_pattern_k, attn_apply_k, attn_dpattern_k, attn_dscore_k, attn_apply_t_k;
@@ -1472,6 +1533,7 @@ struct MetalImpl {
                 add_k = make("add_k");
                 copy_k = make("copy_k");
                 segment_sum_k = make("segment_sum_k");
+                edit_k = make("edit_k");
                 kv_append_k = make("kv_append_k");
                 kv_append_k_h = make("kv_append_k_h");
                 round_half_k = make("round_half_k");
@@ -2262,7 +2324,9 @@ struct MetalSeq final : Gpu::SeqBackend {
                     [e setBytes:&args length:sizeof args atIndex:4];
                     [e setBuffer:slot(op.c).buf offset:0 atIndex:5];
                     [e setBytes:&t32 length:sizeof t32 atIndex:6];
-                    dispatch(g.attn_pattern_k, A.H * T * T);
+                    const NSUInteger tiles = NSUInteger((T + 31) / 32);
+                    [e dispatchThreadgroups:MTLSizeMake(tiles, tiles, NSUInteger(A.H))
+                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                 } else {  // P a, v d, z c
                     need(op.a, A.H * T * T);
                     need(op.d, T * A.Hkv * A.D);
@@ -2428,6 +2492,36 @@ struct MetalSeq final : Gpu::SeqBackend {
                 }
                 break;
             }
+            case Edit: {
+                need(op.a, op.rows * op.D);
+                const int64_t n_rows = op.rows_listed->empty() ? op.rows : std::ssize(*op.rows_listed);
+                if (n_rows == 0 || op.n == 0) break;
+                const uint32_t args[7] = {u32(op.D),    u32(op.offset), u32(op.n),          u32(n_rows),
+                                          u32(op.heads), u32(op.rot),   u32(!op.rows_listed->empty())};
+                id<MTLComputeCommandEncoder> e = compute();
+                [e setComputePipelineState:g.edit_k];
+                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
+                // Small lists go inline; larger ones in pooled buffers, released once this attempt's command
+                // buffers have finished.
+                auto bind = [&](const void* p, size_t bytes, NSUInteger index) {
+                    static const uint32_t none = 0;
+                    if (bytes == 0) [e setBytes:&none length:sizeof none atIndex:index];
+                    else if (bytes <= 4096) [e setBytes:p length:bytes atIndex:index];
+                    else {
+                        id<MTLBuffer> b = g.acquire(bytes);
+                        std::memcpy(b.contents, p, bytes);
+                        retired.push_back(b);
+                        [e setBuffer:b offset:0 atIndex:index];
+                    }
+                };
+                bind(op.rows_listed->data(), op.rows_listed->size() * sizeof(uint32_t), 1);
+                bind(op.values->data(), op.values->size() * sizeof(float), 2);
+                [e setBytes:args length:sizeof args atIndex:3];
+                const NSUInteger tg = std::min<NSUInteger>(256, g.edit_k.maxTotalThreadsPerThreadgroup);
+                [e dispatchThreads:MTLSizeMake(NSUInteger(op.n), NSUInteger(n_rows), 1)
+                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                break;
+            }
             case SegSum: {  // x a, y c; S rows, segments of n rows, first offset, last offset_y, width D
                 need(op.a, op.rows * op.n * op.D);
                 need(op.c, op.rows * op.D);
@@ -2547,11 +2641,8 @@ std::unique_ptr<Gpu::SeqBackend> MetalGpu::new_seq() {
 
 MetalSeq::~MetalSeq() {
     MetalSeq& s = *this;
-    size_t bytes = 0;  // what this pass gives back
     auto give = [&](id<MTLBuffer> b) {
-        if (!b) return;
-        bytes += b.length;
-        s.g.release(b);
+        if (b) s.g.release(b);
     };
     for (Slot& slot : s.slots) {
         give(slot.buf);
@@ -2560,7 +2651,7 @@ MetalSeq::~MetalSeq() {
     give(s.flag);
     give(s.split);
     give(s.halves);
-    s.g.trim(std::max(bytes, kPoolFloor));
+    s.g.trim(kPoolFloor);
 }
 
 float* MetalSeq::reserve(int slot, int64_t floats) {

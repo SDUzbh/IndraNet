@@ -664,14 +664,11 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
         Tensor x({rb.rows(), d});  // the corrupted residual stream, positions t..pos of each pass
         for (size_t s = 0; s < b.items.size(); ++s)
             std::copy(start[i]->ptr() + b.items[s] * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
-        const Tensor* sp = src[i];
+        Intervention patch;  // each pass's first row: the clean activation at its position
+        patch.rows.assign(rb.offset.begin(), rb.offset.end());
+        for (int64_t t : b.items) patch.values.insert(patch.values.end(), src[i]->ptr() + t * d, src[i]->ptr() + (t + 1) * d);
         Hooks hooks;
-        hooks.add(hook_name(i), [&](const std::string&, Tensor& act) {  // patch each pass's first row
-            for (size_t s = 0; s < b.items.size(); ++s) {
-                const int64_t t = b.items[s];
-                std::copy(sp->ptr() + t * d, sp->ptr() + (t + 1) * d, act.ptr() + rb.offset[s] * d);
-            }
-        });
+        hooks.add_intervention(hook_name(i), std::move(patch));
         const Tensor logits = m.forward_rows(i, std::move(x), rb, &hooks);
         for (size_t s = 0; s < b.items.size(); ++s)
             r.effect.data[i * T + b.items[s]] =
@@ -746,16 +743,17 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
         Tensor x({rb.rows(), d});  // the corrupted residual stream, positions first..pos of each pass
         for (size_t s = 0; s < b.items.size(); ++s)
             std::copy(start[i]->ptr() + rb.start[s] * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
-        const Tensor* sp = src[i];
         Hooks hooks;
-        hooks.add(lp(i) + "attn.hook_z", [&](const std::string&, Tensor& act) {  // each pass's head, every position
-            for (size_t s = 0; s < b.items.size(); ++s) {
-                const int64_t h = b.items[s], off = rb.offset[s], t0 = rb.start[s];
-                for (int64_t t = t0; t < P; ++t)
-                    std::copy(sp->ptr() + (t * Hl + h) * D, sp->ptr() + (t * Hl + h + 1) * D,
-                              act.ptr() + ((off + t - t0) * Hl + h) * D);
+        for (size_t s = 0; s < b.items.size(); ++s) {  // each pass's head at its positions: the clean output
+            const int64_t h = b.items[s], off = rb.offset[s], t0 = rb.start[s];
+            std::vector<float> values;
+            std::vector<int64_t> rows;
+            for (int64_t t = t0; t < P; ++t) {
+                values.insert(values.end(), src[i]->ptr() + (t * Hl + h) * D, src[i]->ptr() + (t * Hl + h + 1) * D);
+                rows.push_back(off + t - t0);
             }
-        });
+            hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values), std::move(rows)));
+        }
         const Tensor logits = m.forward_rows(i, std::move(x), rb, &hooks);
         for (size_t s = 0; s < b.items.size(); ++s)
             r.effect.data[i * H + b.items[s]] =
@@ -1166,21 +1164,15 @@ Hooks ablate_head(const Model& m, int64_t layer, int64_t head, Ablation mode, co
             throw std::invalid_argument("mean ablation needs reference means (see head_means)");
         mean = &means->layers[layer];
     }
+    // An intervention, so that a pass on the GPU makes it there. Per-position means fit inputs of their length only.
+    std::vector<float> values;  // zeros: none
+    if (mean) {
+        const int64_t rows = mean->shape[0];
+        for (int64_t t = 0; t < rows; ++t)
+            values.insert(values.end(), mean->ptr() + (t * Hl + head) * D, mean->ptr() + (t * Hl + head + 1) * D);
+    }
     Hooks hooks;
-    hooks.add(lp(layer) + "attn.hook_z", [head, Hl, D, mean](const std::string&, Tensor& z) {
-        const int64_t T = z.shape[0];
-        if (mean && mean->shape[0] != 1 && mean->shape[0] != T)
-            throw std::invalid_argument(std::format(
-                "per-position reference means were computed for length {}, input has length {}", mean->shape[0], T));
-        for (int64_t t = 0; t < T; ++t) {
-            float* dst = z.ptr() + (t * Hl + head) * D;
-            if (!mean) std::fill_n(dst, D, 0.f);
-            else {
-                const float* src = mean->ptr() + ((mean->shape[0] == 1 ? 0 : t) * Hl + head) * D;
-                std::copy_n(src, D, dst);
-            }
-        }
-    });
+    hooks.add_intervention(lp(layer) + "attn.hook_z", Intervention::set_head(head, D, std::move(values)));
     return hooks;
 }
 
@@ -1249,7 +1241,7 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
     constexpr int64_t kMaxLogits = int64_t(1) << 23;
     parallel_for(std::ssize(batches), [&](int64_t j) {
         const Batch& b = batches[j];
-        const int64_t i = b.layer, Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
+        const int64_t i = b.layer, D = m.layer_cfg(i).head_dim();
         const int64_t S = std::ssize(b.items);
         detail::RowBatch rb;
         rb.gpu = gpu;
@@ -1258,15 +1250,17 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
         Tensor x({rb.rows(), d});
         for (int64_t s = 0; s < S; ++s) std::copy_n(start[i]->ptr(), T * d, x.ptr() + rb.offset[s] * d);
         Hooks hooks;
-        hooks.add(lp(i) + "attn.hook_z", [&](const std::string&, Tensor& z) {  // each pass's head, every position
-            for (int64_t s = 0; s < S; ++s) {
-                const int64_t h = b.items[s];
-                for (int64_t t = 0; t < T; ++t) {
-                    const float* src = replacement(i, h, t);
-                    std::copy_n(src, D, z.ptr() + ((rb.offset[s] + t) * Hl + h) * D);
-                }
+        for (int64_t s = 0; s < S; ++s) {  // each pass's head, every position: its replacement
+            const int64_t h = b.items[s];
+            std::vector<float> values;
+            std::vector<int64_t> rows;
+            for (int64_t t = 0; t < T; ++t) {
+                const float* src = replacement(i, h, t);
+                values.insert(values.end(), src, src + D);
+                rows.push_back(rb.offset[s] + t);
             }
-        });
+            hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values), std::move(rows)));
+        }
         const Tensor fin = m.forward_rows_final(i, std::move(x), rb, &hooks);
         // Next-token loss of each pass: rows 0..T-2 predict tokens 1..T-1.
         const int64_t per = std::max<int64_t>(1, kMaxLogits / ((T - 1) * V));

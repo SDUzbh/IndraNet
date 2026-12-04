@@ -17,6 +17,21 @@ inline void hook(const Hooks* hooks, const std::string& name, Tensor& act) {
 
 inline std::string layer_prefix(int64_t layer) { return std::format("blocks.{}.", layer); }
 
+// An intervention checked against an activation at hook point `name` of `rows` positions of `width` values each:
+// the positions it edits (listed, from 0; or all), the span's length and how its values are laid out. Throws
+// std::invalid_argument when it does not fit (or the hook point is hook_pattern).
+struct ResolvedEdit {
+    std::vector<int64_t> rows;  // empty: every position
+    int64_t length = 0;
+    enum Values { one, span, per_row } values = one;
+};
+ResolvedEdit resolve_edit(const Intervention& e, const std::string& name, int64_t rows, int64_t width);
+
+// Whether a hook point's activation is (heads, rows, D): attn.hook_q, hook_k, hook_v.
+inline bool heads_first_hook(const std::string& name) {
+    return name.ends_with("attn.hook_q") || name.ends_with("attn.hook_k") || name.ends_with("attn.hook_v");
+}
+
 // Model::run_with_gradients on the GPU (gpu_lowering.cpp), where a single pass of the tokens would go there
 // (placement.h: gradients_go_to_gpu); false, nothing done, otherwise. grad.cpp asks it first.
 bool gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,

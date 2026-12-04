@@ -13,6 +13,7 @@ void test_cache_and_hooks(const std::string& name, const Model& m);
 void test_logit_lens(const Model& m);
 void test_dla(const Model& m);
 void test_run_batch(const Model& m);
+void test_interventions(const Model& m);
 void test_patching(const Model& m);
 void test_patching_edge_cases(const Model& m);
 void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts = true);

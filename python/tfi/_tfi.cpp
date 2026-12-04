@@ -129,6 +129,10 @@ std::optional<Hooks> python_hooks(const Model& m, const std::optional<nb::dict>&
             if (!known.contains(name))
                 throw std::invalid_argument(
                     std::format("no hook point named '{}' (Model.hook_names() lists them)", name));
+            if (std::string_view(what) == "hook" && nb::isinstance<Intervention>(value)) {  // made by the pass itself
+                h.add_intervention(name, nb::cast<Intervention>(value));
+                continue;
+            }
             if (!PyCallable_Check(value.ptr()))
                 throw std::invalid_argument(std::format("the {} for '{}' is not callable", what, name));
             add(name, nb::handle(value));
@@ -360,6 +364,64 @@ NB_MODULE(_tfi, mod) {
                 return utf8_str(t.decode(ids, skip_special_tokens));
             },
             "ids"_a, "skip_special_tokens"_a = false, "Text for token ids.");
+
+    // --- interventions ---------------------------------------------------------------------
+    auto float_values = [](const nb::handle& v) {
+        if (PyFloat_Check(v.ptr()) || PyLong_Check(v.ptr())) return std::vector<float>{nb::cast<float>(v)};
+        FloatIn a;
+        if (nb::try_cast(v, a)) return std::vector<float>(a.data(), a.data() + a.size());
+        std::vector<float> list;
+        if (nb::try_cast(v, list)) return list;
+        throw std::invalid_argument("values must be a number, a list of numbers or a float array");
+    };
+    nb::class_<Intervention>(
+        mod, "Intervention",
+        "An edit the pass makes itself, given in hooks= in place of a function: on the GPU it runs there without "
+        "stopping the pass. op: 'add', 'multiply' or 'set'. Positions are the activation's rows (hook_q, hook_k, "
+        "hook_v: its second dimension); rows lists some (negative from the end), or all when None. In each, the "
+        "values offset .. offset + length - 1 (length 0: to the end; hook_z's head h is offset h * d_head) are "
+        "edited with values: one number, one span's values, or a span's for each position edited (flattened).")
+        .def(
+            "__init__",
+            [float_values](Intervention* e, const std::string& op, nb::handle values,
+                           std::optional<std::vector<int64_t>> rows, int64_t offset, int64_t length) {
+                new (e) Intervention();
+                if (op == "add") e->op = Intervention::Op::add;
+                else if (op == "multiply") e->op = Intervention::Op::multiply;
+                else if (op == "set") e->op = Intervention::Op::set;
+                else throw std::invalid_argument("op must be 'add', 'multiply' or 'set', got '" + op + "'");
+                e->values = float_values(values);
+                e->rows = rows.value_or(std::vector<int64_t>{});
+                e->offset = offset;
+                e->length = length;
+            },
+            "op"_a, "values"_a, "rows"_a = nb::none(), "offset"_a = 0, "length"_a = 0)
+        .def_static(
+            "add", [float_values](nb::handle v) { return Intervention::add(float_values(v)); }, "vector"_a,
+            "Every position's values (from the first) + vector: e.g. a steering vector at hook_resid_post.")
+        .def_static("scale", &Intervention::scale, "factor"_a, "Every value x factor.")
+        .def_static(
+            "set_head",
+            [float_values](int64_t head, int64_t head_dim, std::optional<nb::handle> values,
+                           std::optional<std::vector<int64_t>> rows) {
+                return Intervention::set_head(head, head_dim,
+                                              values && !values->is_none() ? float_values(*values) : std::vector<float>{},
+                                              rows.value_or(std::vector<int64_t>{}));
+            },
+            "head"_a, "head_dim"_a, "values"_a = nb::none(), "rows"_a = nb::none(),
+            "Head `head` of every position (or of rows) set to values, or to 0 without: zero ablation at hook_z.")
+        .def_prop_ro("op",
+                     [](const Intervention& e) {
+                         return e.op == Intervention::Op::add        ? "add"
+                                : e.op == Intervention::Op::multiply ? "multiply"
+                                                                     : "set";
+                     })
+        .def_ro("rows", &Intervention::rows)
+        .def_ro("offset", &Intervention::offset)
+        .def_ro("length", &Intervention::length)
+        .def_prop_ro("values", [](const Intervention& e) {
+            return to_numpy(std::vector<float>(e.values), {e.values.size()});
+        });
 
     // --- KV cache ------------------------------------------------------------------------
     nb::class_<KVCache>(mod, "KVCache",

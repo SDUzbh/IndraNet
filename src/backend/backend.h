@@ -113,6 +113,11 @@ class Gpu::Seq {
     void add(int a, int b, int out, int64_t n);         // out = a + b; out may be a or b
     void copy(int x, int y, int64_t n, int64_t x_offset = 0,
               int64_t y_offset = 0);  // y[y_offset..][0, n) = x[x_offset..][0, n)
+    // An edit of x (rows, width) in place: in each row listed (every row when rows_listed is empty), values
+    // offset .. offset + length - 1 become x + v, x * v or v (op 0, 1, 2), v being values[0] (values_per 0),
+    // values[j] (1: one span for every row) or values[i * length + j] (2: a span per row edited).
+    void edit(int x, int64_t rows, int64_t width, int op, int64_t offset, int64_t length,
+              std::vector<uint32_t> rows_listed, std::vector<float> values, int values_per);
     // A KV cache's new positions: rows src_row.. of `src` (rows, heads * D) into `dst` (heads, cap, D), as
     // positions start .. start + rows - 1 (start + rows <= cap).
     // With half, dst holds fp16 values (2 per float of the slot), each rounded as it is written.
@@ -248,7 +253,8 @@ class Gpu::Seq {
             PatternBwd,
             KvAppend,
             RoundHalf,
-            SegSum
+            SegSum,
+            Edit
         } kind;
         int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = 0, j = -1;
         int kb = -1;                        // Attention: each row's start in pk / pv (uint), or none
@@ -267,6 +273,10 @@ class Gpu::Seq {
         float eps = 0.f;
         bool layernorm = false;
         bool inverse = false;  // Rope
+        // Edit: x a, op (0 add, 1 multiply, 2 set) in heads, values_per in rot, offset, n = length, rows, D = width;
+        // the rows listed and the values
+        std::shared_ptr<const std::vector<uint32_t>> rows_listed = nullptr;
+        std::shared_ptr<const std::vector<float>> values = nullptr;
     };
 
   private:

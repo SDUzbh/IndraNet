@@ -180,6 +180,29 @@ void Gpu::Seq::copy(int x, int y, int64_t n, int64_t x_offset, int64_t y_offset)
     ops_.push_back(op);
 }
 
+void Gpu::Seq::edit(int x, int64_t rows, int64_t width, int op_kind, int64_t offset, int64_t length,
+                    std::vector<uint32_t> rows_listed, std::vector<float> values, int values_per) {
+    if (op_kind < 0 || op_kind > 2 || values_per < 0 || values_per > 2 || offset < 0 || length < 0 ||
+        offset + length > width || values.empty())
+        throw std::invalid_argument("Gpu::Seq: a bad edit");
+    const int64_t n_rows = rows_listed.empty() ? rows : std::ssize(rows_listed);
+    const int64_t want = values_per == 0 ? 1 : values_per == 1 ? length : n_rows * length;
+    if (std::ssize(values) != want) throw std::invalid_argument("Gpu::Seq: an edit's values don't match its span");
+    for (uint32_t r : rows_listed)
+        if (r >= rows) throw std::invalid_argument("Gpu::Seq: an edit's row outside the slot");
+    Op op{Op::Edit};
+    op.a = x;
+    op.rows = rows;
+    op.D = width;
+    op.offset = offset;
+    op.n = length;
+    op.heads = op_kind;
+    op.rot = values_per;
+    op.rows_listed = std::make_shared<const std::vector<uint32_t>>(std::move(rows_listed));
+    op.values = std::make_shared<const std::vector<float>>(std::move(values));
+    ops_.push_back(op);
+}
+
 void Gpu::Seq::segment_sum(int x, int y, int64_t segments, int64_t T, int64_t first, int64_t last, int64_t d) {
     if (first < 0 || first > last || last > T) throw std::invalid_argument("Gpu::Seq: segment_sum rows out of range");
     Op op{Op::SegSum};

@@ -1829,3 +1829,158 @@ void test_runtime_interface() {
         CHECK(Sampler(g).greedy());
     }
 }
+// Interventions (Hooks::add_intervention) = the same edits made by hook functions, on the CPU exactly, on the GPU
+// (one pass, stacked passes, a KV cache) to rounding; captures before and after an edit at the same hook point see
+// it before and after; bad interventions are refused.
+void test_interventions(const Model& m) {
+    const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
+    const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, T = 9;
+    const int64_t H0 = m.layer_cfg(0).n_heads, D0 = m.layer_cfg(0).head_dim();
+    const int64_t Hk0 = m.layer_cfg(0).kv_heads();
+    const Tokens t = seq(T, 81);
+    std::vector<float> steer(static_cast<size_t>(d));
+    for (int64_t j = 0; j < d; ++j) steer[static_cast<size_t>(j)] = 0.01f * static_cast<float>(j % 7) - 0.02f;
+    std::vector<float> head_rows(static_cast<size_t>(2 * D0));
+    for (size_t j = 0; j < head_rows.size(); ++j) head_rows[j] = 0.1f * static_cast<float>(j % 5);
+    const std::string last = std::format("blocks.{}.", L - 1);
+
+    // The interventions, and the same edits as functions.
+    Hooks edits, fns;
+    edits.add_intervention([](const std::string& n) { return n.ends_with("hook_resid_post"); },
+                           Intervention::add(steer));
+    fns.add_filter([](const std::string& n) { return n.ends_with("hook_resid_post"); },
+                   [&](const std::string&, Tensor& a) {
+                       for (int64_t r = 0; r < a.shape[0]; ++r)
+                           for (int64_t j = 0; j < d; ++j) a.data[r * d + j] += steer[static_cast<size_t>(j)];
+                   });
+    edits.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(H0 - 1, D0, head_rows, {1, -1}));
+    fns.add("blocks.0.attn.hook_z", [&](const std::string&, Tensor& z) {  // (T, H, D)
+        for (int64_t i = 0; i < 2; ++i)
+            std::copy_n(head_rows.data() + i * D0, D0, z.ptr() + ((i == 0 ? 1 : T - 1) * H0 + H0 - 1) * D0);
+    });
+    Intervention q_span;  // a span across the first two heads of hook_k, positions 0 and 4: x 0.5
+    q_span.op = Intervention::Op::multiply;
+    q_span.values = {0.5f};
+    q_span.rows = {4, 0};
+    q_span.offset = D0 / 2;
+    q_span.length = std::min(D0, Hk0 * D0 - D0 / 2);
+    edits.add_intervention("blocks.0.attn.hook_k", q_span);
+    fns.add("blocks.0.attn.hook_k", [&](const std::string&, Tensor& k) {  // (Hkv, T, D)
+        for (int64_t r : {4, 0})
+            for (int64_t j = 0; j < q_span.length; ++j) {
+                const int64_t p = q_span.offset + j;
+                k.data[((p / D0) * T + r) * D0 + p % D0] *= 0.5f;
+            }
+    });
+    if (m.cfg().has_mlp()) {
+        edits.add_intervention(last + "hook_mlp_out", Intervention::scale(1.5f));
+        fns.add(last + "hook_mlp_out", [](const std::string&, Tensor& a) {
+            for (float& v : a.data) v *= 1.5f;
+        });
+    }
+    // Captures on either side of an edit at one hook point.
+    ActivationCache before, after;
+    Hooks probes;
+    probes.add_store([](const std::string& n) { return n == "blocks.0.hook_resid_post"; }, before);
+    Intervention plus_one;  // every value + 1
+    plus_one.op = Intervention::Op::add;
+    plus_one.values = {1.f};
+    probes.add_intervention("blocks.0.hook_resid_post", plus_one);
+    probes.add_store([](const std::string& n) { return n == "blocks.0.hook_resid_post"; }, after);
+
+    const Device dev = device();
+    set_device(Device::Cpu);
+    const Tensor want = m.forward(t, &fns);
+    CHECK(max_abs_diff(m.forward(t, &edits), want) == 0.f);
+    CHECK(max_abs_diff(m.forward(t), want) > 0.f);
+    m.forward(t, &probes);
+    const Tensor b0 = before.at("blocks.0.hook_resid_post"), a0 = after.at("blocks.0.hook_resid_post");
+    CHECK(a0.shape == b0.shape);
+    for (size_t i = 0; i < a0.data.size() && a0.shape == b0.shape; ++i) CHECK(a0.data[i] == b0.data[i] + 1.f);
+    set_device(dev);
+
+    // Refused: a span past the position's end, values that fit no layout, a position twice or out of range,
+    // hook_pattern.
+    auto refused = [&](const std::string& name, Intervention e) {
+        Hooks h;
+        h.add_intervention(name, std::move(e));
+        CHECK_THROWS(m.forward(t, &h));
+    };
+    Intervention bad;
+    bad.values = {0.f};
+    bad.offset = d - 1;
+    bad.length = 2;
+    refused("blocks.0.hook_resid_pre", bad);
+    refused("blocks.0.hook_resid_pre", Intervention::add(std::vector<float>(static_cast<size_t>(d + 1), 0.f)));
+    bad = Intervention::set_head(0, D0, std::vector<float>(static_cast<size_t>(3 * D0), 0.f), {0, 1});
+    refused("blocks.0.attn.hook_z", bad);
+    refused("blocks.0.attn.hook_z", Intervention::set_head(0, D0, {}, {2, 2}));
+    refused("blocks.0.attn.hook_z", Intervention::set_head(0, D0, {}, {T}));
+    refused("blocks.0.attn.hook_z", Intervention::set_head(H0, D0));
+    refused("blocks.0.attn.hook_pattern", Intervention::scale(2.f));
+
+    // A KV cache: the same as one pass.
+    {
+        KVCache c1, c2;
+        Hooks steer_e, steer_f;
+        steer_e.add_intervention("blocks.0.hook_resid_post", Intervention::add(steer));
+        steer_f.add("blocks.0.hook_resid_post", [&](const std::string&, Tensor& a) {
+            for (int64_t r = 0; r < a.shape[0]; ++r)
+                for (int64_t j = 0; j < d; ++j) a.data[r * d + j] += steer[static_cast<size_t>(j)];
+        });
+        check_close(m.forward_cached(t, c1, &steer_e), m.forward_cached(t, c2, &steer_f));
+    }
+
+    // The GPU: one pass, and stacked passes (forward_rows), the same to rounding.
+    if (!m.gpu()) return;
+    detail::set_gpu_min_rows(1);
+    detail::set_gpu_min_work(1);
+    for (bool resident : {true, false}) {
+        detail::set_gpu_resident(resident);
+        check_close(m.forward(t, &edits), want);
+        before.clear();
+        after.clear();
+        m.forward(t, &probes);
+        check_close(before.at("blocks.0.hook_resid_post"), b0);
+        check_close(after.at("blocks.0.hook_resid_post"), a0);
+    }
+    detail::set_gpu_resident(true);
+    // A hook function sees every earlier capture already stored (they are handed over on another thread).
+    {
+        ActivationCache store;
+        Hooks h;
+        h.add_store([](const std::string& n) { return n.ends_with("hook_resid_post"); }, store);
+        int64_t seen = -1;
+        h.add(std::format("blocks.{}.attn.hook_z", L - 1),
+              [&](const std::string&, Tensor&) { seen = static_cast<int64_t>(store.size()); });
+        m.forward(t, &h);
+        CHECK(seen == L - 1);
+        CHECK(static_cast<int64_t>(store.size()) == L);
+    }
+    // Stacked: two copies of the prompt, an edit of rows of the second only = a pass of the prompt with that edit.
+    {
+        ActivationCache cache;
+        m.run_with_cache(t, cache);
+        detail::RowBatch rb;
+        rb.gpu = m.gpu();
+        rb.add(0, T);
+        rb.add(0, T);
+        Tensor x({2 * T, d});
+        for (int s = 0; s < 2; ++s) std::ranges::copy(cache.at("blocks.0.hook_resid_pre").data, x.ptr() + s * T * d);
+        Hooks stacked, single;
+        std::vector<float> vals(static_cast<size_t>(T * D0));
+        for (size_t j = 0; j < vals.size(); ++j) vals[j] = 0.05f * static_cast<float>(j % 11);
+        std::vector<int64_t> second(static_cast<size_t>(T));
+        for (int64_t r = 0; r < T; ++r) second[static_cast<size_t>(r)] = T + r;
+        stacked.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(0, D0, vals, second));
+        single.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(0, D0, vals));
+        const Tensor got = m.forward_rows(0, x, rb, &stacked);
+        set_device(Device::Cpu);
+        const Tensor plain = m.forward(t), edited = m.forward(t, &single);
+        set_device(dev);
+        check_close(rows(got, 0, 1), rows(plain, T - 1, T));
+        check_close(rows(got, 1, 2), rows(edited, T - 1, T));
+    }
+    detail::set_gpu_min_rows(0);
+    detail::set_gpu_min_work(0);
+}

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <future>
 #include <optional>
 #include <stdexcept>
 
@@ -15,6 +16,7 @@
 #include "model/ops.h"
 #include "model/placement.h"
 #include "support/half.h"
+#include "support/parallel.h"
 #include "support/vmath.h"
 #include "tfi/device.h"
 #include "tfi/model.h"
@@ -115,6 +117,9 @@ constexpr int kHand0 = kLayerSlots, kHandSlots = 32;
 // Activations that only capture hooks want (GpuBlocks::defer), copied on the GPU and handed over
 // after each run: next to the hooked ones.
 constexpr int kCapture0 = kHand0 + kHandSlots, kCaptureSlots = 64;
+// With captures handed over on another thread (GpuBlocks::async_captures), a second bank of capture slots, which the
+// next run's captures use while the first is handed over.
+static_assert(kCapture0 + 2 * kCaptureSlots <= detail::GpuKV::kSlot0 - 4);
 
 // Where one block's activations go.
 struct LayerSlots {
@@ -234,6 +239,22 @@ struct GpuBlocks {
     bool fp16 = false;             // ... and how its runs multiply
     int par_out = -1;              // a parallel-residual MLP's output (set by mlp())
     int next_hand = 0;
+    // Inference passes: a run's captures are handed over on another thread while the pass goes on (their slots
+    // alternate between two banks), and finish() waits for the last (also before a hook runs on the pass's
+    // thread, so it sees every earlier capture stored). Off: handed over by run() itself.
+    bool async_captures = false;
+    int bank = 0;                  // the bank new captures go to
+    std::future<void> handing;     // the previous run's handover
+    GpuBlocks(const Model& m_, detail::Gpu::Seq& s_, int64_t R_, int64_t d_) : m(m_), s(s_), R(R_), d(d_) {}
+    GpuBlocks(const GpuBlocks&) = delete;
+    GpuBlocks& operator=(const GpuBlocks&) = delete;
+    ~GpuBlocks() {
+        if (handing.valid()) handing.wait();  // (an error already being raised: this one is dropped)
+    }
+    // Waits for the captures handed over on another thread; a hook's exception comes out here.
+    void finish() {
+        if (handing.valid()) handing.get();
+    }
 
     // A hook point on the activation in `slot` (rows x width). If a hook wants it, everything
     // recorded so far runs, the hook gets the activation as Model::block passes it ((rows, width);
@@ -259,13 +280,37 @@ struct GpuBlocks {
     int at(const std::string& name, int slot, int64_t width, View view = View::Rows, int64_t D = 0, bool keep = false) {
         if (!hooks || !hooks->matches(name)) return slot;
         const int64_t n = R * width;
-        if (!hooks->changes(name)) {
-            const int dst = capture_slot(n);
-            s.copy(slot, dst, n);
-            defer(name, dst, Shape{}, view, width, D);
-            return slot;
+        // Only captures and interventions: all on the GPU, in order, without stopping the pass.
+        if (const std::optional<std::vector<Hooks::DeviceStep>> steps = hooks->device_steps(name)) {
+            int cur = slot;
+            for (size_t k = 0; k < steps->size();) {
+                const Hooks::DeviceStep& st = (*steps)[k];
+                if (!st.edit) {  // captures one after another: one copy for them all
+                    size_t next = k;
+                    while (next < steps->size() && !(*steps)[next].edit) ++next;
+                    const int dst = capture_slot(n);
+                    s.copy(cur, dst, n);
+                    defer(name, dst, Shape{}, view, width, D, st.entry, (*steps)[next - 1].entry + 1);
+                    k = next;
+                    continue;
+                }
+                // An edit goes to a copy of the activation (a run may be repeated, and `slot` may be read again),
+                // except in a gradient pass's own slot, as a hook's edit does.
+                if (cur == slot && !(in_place && !keep)) {
+                    cur = hand0 + next_hand++ % kHandSlots;
+                    s.reserve(cur, n);
+                    s.copy(slot, cur, n);
+                }
+                const Intervention& e = *st.edit;
+                const detail::ResolvedEdit r = detail::resolve_edit(e, name, R, width);
+                s.edit(cur, R, width, static_cast<int>(e.op), e.offset, r.length,
+                       std::vector<uint32_t>(r.rows.begin(), r.rows.end()), e.values, static_cast<int>(r.values));
+                ++k;
+            }
+            return cur;
         }
         run();
+        finish();  // earlier captures reach their stores before a hook function runs (and not beside it)
         const float* src = s.data(slot);
         Tensor t = view_of(src, R, width, view, D);
         hook(hooks, name, t);
@@ -287,30 +332,46 @@ struct GpuBlocks {
         Shape shape;
         View view;
         int64_t width, D;
-        int64_t rows;  // R when it was captured
+        int64_t rows;                            // R when it was captured
+        size_t first = 0, last = SIZE_MAX;       // the hooks' entries it is for (Hooks::run_owned)
     };
     std::vector<Capture> captures = {};
     // A free capture slot of n floats (running what is recorded first if they are all taken).
     int capture_slot(int64_t n) {
         if (captures.size() == static_cast<size_t>(kCaptureSlots)) run();
-        const int dst = capture0 + static_cast<int>(captures.size());
+        const int dst = capture0 + bank * kCaptureSlots + static_cast<int>(captures.size());
         s.reserve(dst, n);
         return dst;
     }
-    void defer(const std::string& name, int slot, Shape shape, View view, int64_t width, int64_t D) {
-        captures.push_back({name, slot, std::move(shape), view, width, D, R});
+    void defer(const std::string& name, int slot, Shape shape, View view, int64_t width, int64_t D, size_t first = 0,
+               size_t last = SIZE_MAX) {
+        captures.push_back({name, slot, std::move(shape), view, width, D, R, first, last});
     }
     // Runs what is recorded, then hands the captured activations to their hooks.
+    // The copies are made side by side; the hooks then run in turn, a store taking its copy as it is.
     void run() {
         s.run(fp16);
+        if (captures.empty()) return;
         std::vector<Capture> done;
         done.swap(captures);
-        for (const Capture& c : done) {
-            const float* src = s.data(c.slot);
-            Tensor t = c.view == View::Whole ? Tensor(c.shape, std::vector<float>(src, src + numel(c.shape)))
-                                             : view_of(src, c.rows, c.width, c.view, c.D);
-            hook(hooks, c.name, t);
-        }
+        std::vector<const float*> from(done.size());  // looked up here: the pass's thread owns the slots
+        for (size_t i = 0; i < done.size(); ++i) from[i] = s.data(done[i].slot);
+        auto hand_over = [hooks = hooks, done = std::move(done), from = std::move(from)] {
+            std::vector<Tensor> got(done.size());
+            detail::side_by_side(std::ssize(done), [&](int64_t i) {
+                const Capture& c = done[static_cast<size_t>(i)];
+                const float* src = from[static_cast<size_t>(i)];
+                got[static_cast<size_t>(i)] = c.view == View::Whole
+                                                  ? Tensor(c.shape, std::vector<float>(src, src + numel(c.shape)))
+                                                  : view_of(src, c.rows, c.width, c.view, c.D);
+            });
+            for (size_t i = 0; i < done.size(); ++i)
+                hooks->run_owned(done[i].name, std::move(got[i]), done[i].first, done[i].last);
+        };
+        if (!async_captures) return hand_over();
+        finish();  // the previous run's, from the other bank: new captures go there now
+        handing = std::async(std::launch::async, std::move(hand_over));
+        bank ^= 1;
     }
     static int64_t numel(const Shape& shape) {
         int64_t n = 1;
@@ -729,6 +790,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         if (!batch.kv) own.emplace(*batch.gpu);
         detail::Gpu::Seq& s = batch.kv ? *batch.kv->seq : *own;
         GpuBlocks gb{*this, s, R, d};
+        gb.async_captures = true;
         const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
         // A KV cache pass is one submission for every layer: each layer writes its own residual slot
         // (detail::GpuKV::resid), so no run overwrites a slot it read before writing, and fp16's repeat
@@ -845,6 +907,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                     s.reserve(kPattern, H * R * R);
                     s.attention_pattern(q, k, kLse, shape.has_slopes ? kSlopes : kLse, kPattern, shape);
                     gb.run();
+                    gb.finish();  // earlier captures first, as GpuBlocks::at
                     Tensor P({H, R, R}, std::vector<float>(s.data(kPattern), s.data(kPattern) + H * R * R));
                     hook(hooks, hook_name(l, kHookPattern), P);
                     if (P.numel() != H * R * R)
@@ -855,6 +918,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 z = gb.at(p + "hook_z", kZ, H * D, GpuBlocks::View::RowsHeads, D);
             } else {  // attention on the CPU, reading q, k, v and writing z in the GPU's slots
                 float* zp = s.reserve(kZ, R * H * D);
+                gb.finish();  // its hooks run here: earlier captures first, as GpuBlocks::at
                 attend_into(l, s.data(q0), s.data(k0), s.data(v0), R, hooks, &batch, zp);
             }
             if (l == L - 1 && !keep.empty()) {  // the last rows of z, the residual stream and a parallel MLP's output
@@ -910,6 +974,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             }
         }
         if (single_run) gb.run();
+        gb.finish();  // every capture handed over
         if (n_logits >= 0) {
             const float* lp = n_logits ? s.data(detail::GpuKV::kLogits) : nullptr;
             *logits = Tensor({n_logits, cfg_.vocab_size},

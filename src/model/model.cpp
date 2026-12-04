@@ -49,14 +49,144 @@ Hooks& Hooks::add_capture(NameFilter filter, HookFn fn) {
     return *this;
 }
 
+Intervention Intervention::add(std::vector<float> v) {
+    Intervention e;
+    e.op = Op::add;
+    e.length = std::ssize(v);
+    e.values = std::move(v);
+    return e;
+}
+
+Intervention Intervention::scale(float s) {
+    Intervention e;
+    e.op = Op::multiply;
+    e.values = {s};
+    return e;
+}
+
+Intervention Intervention::set_head(int64_t head, int64_t head_dim, std::vector<float> values,
+                                    std::vector<int64_t> rows) {
+    if (head < 0 || head_dim <= 0) throw std::invalid_argument("Intervention::set_head: a negative head or head size");
+    Intervention e;
+    e.op = Op::set;
+    e.offset = head * head_dim;
+    e.length = head_dim;
+    e.values = values.empty() ? std::vector<float>{0.f} : std::move(values);
+    e.rows = std::move(rows);
+    return e;
+}
+
+Hooks& Hooks::add_intervention(const std::string& name, Intervention edit) {
+    return add_intervention([name](const std::string& n) { return n == name; }, std::move(edit));
+}
+
+Hooks& Hooks::add_intervention(NameFilter filter, Intervention edit) {
+    entries_.push_back({std::move(filter), nullptr, false, nullptr, std::make_shared<Intervention>(std::move(edit))});
+    return *this;
+}
+
+Hooks& Hooks::add_store(NameFilter filter, ActivationCache& store) {
+    entries_.push_back({std::move(filter), nullptr, true, &store});
+    return *this;
+}
+
 Hooks& Hooks::extend(const Hooks& other) {
     entries_.insert(entries_.end(), other.entries_.begin(), other.entries_.end());
     return *this;
 }
 
+// A store's entry for `name`: `act`'s values, in the entry's memory when the size matches.
+static void store_copy(ActivationCache& store, const std::string& name, const Tensor& act) {
+    Tensor& dst = store[name];
+    dst.shape = act.shape;
+    dst.data.assign(act.data.begin(), act.data.end());
+}
+
+detail::ResolvedEdit detail::resolve_edit(const Intervention& e, const std::string& name, int64_t rows,
+                                          int64_t width) {
+    auto fail = [&](const std::string& why) {
+        return std::invalid_argument(std::format("intervention at {}: {}", name, why));
+    };
+    if (name.ends_with("hook_pattern")) throw fail("hook_pattern can't take interventions");
+    if (e.offset < 0 || e.length < 0 || e.offset + e.length > width || e.offset > width)
+        throw fail(std::format("values {} .. {} of a position's {}", e.offset, e.offset + e.length - 1, width));
+    ResolvedEdit r;
+    r.length = e.length ? e.length : width - e.offset;
+    std::vector<bool> seen(static_cast<size_t>(rows), false);
+    for (int64_t q : e.rows) {
+        const int64_t row = q < 0 ? q + rows : q;
+        if (row < 0 || row >= rows) throw fail(std::format("position {} of {}", q, rows));
+        if (seen[static_cast<size_t>(row)]) throw fail(std::format("position {} listed twice", q));
+        seen[static_cast<size_t>(row)] = true;
+        r.rows.push_back(row);
+    }
+    const int64_t n = std::ssize(e.values);
+    if (n == 1) r.values = ResolvedEdit::one;
+    else if (n == r.length) r.values = ResolvedEdit::span;
+    else if (n == (e.rows.empty() ? rows : std::ssize(e.rows)) * r.length) r.values = ResolvedEdit::per_row;
+    else
+        throw fail(std::format("{} values for spans of {} at {} positions", n, r.length,
+                               e.rows.empty() ? rows : std::ssize(e.rows)));
+    return r;
+}
+
+namespace {
+// An intervention made on the CPU, in place.
+void apply_edit(const Intervention& e, const std::string& name, Tensor& act) {
+    const bool heads = detail::heads_first_hook(name);
+    if (act.dim() < (heads ? 3 : 1)) throw std::invalid_argument("intervention at " + name + ": no positions");
+    const int64_t R = heads ? act.shape[1] : act.shape[0];
+    const int64_t W = R ? act.numel() / R : 0, D = heads ? act.shape[2] : 0;
+    const detail::ResolvedEdit r = detail::resolve_edit(e, name, R, W);
+    const int64_t n = r.rows.empty() ? R : std::ssize(r.rows);
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t row = r.rows.empty() ? i : r.rows[static_cast<size_t>(i)];
+        for (int64_t j = 0; j < r.length; ++j) {
+            const int64_t p = e.offset + j;  // the value's place in the position's values
+            float& x = act.data[heads ? ((p / D) * R + row) * D + p % D : row * W + p];
+            const float v = e.values[r.values == detail::ResolvedEdit::one    ? 0
+                                     : r.values == detail::ResolvedEdit::span ? j
+                                                                             : i * r.length + j];
+            x = e.op == Intervention::Op::add ? x + v : e.op == Intervention::Op::multiply ? x * v : v;
+        }
+    }
+}
+}  // namespace
+
 void Hooks::run(const std::string& name, Tensor& act) const {
-    for (const auto& e : entries_)
-        if (!e.filter || e.filter(name)) e.fn(name, act);
+    for (const auto& e : entries_) {
+        if (e.filter && !e.filter(name)) continue;
+        if (e.store) store_copy(*e.store, name, act);
+        else if (e.edit) apply_edit(*e.edit, name, act);
+        else e.fn(name, act);
+    }
+}
+
+void Hooks::run_owned(const std::string& name, Tensor&& act, size_t first, size_t last) const {
+    last = std::min(last, entries_.size());
+    size_t final_entry = last;  // the last entry that wants it: if a store, it takes it
+    for (size_t i = first; i < last; ++i)
+        if (!entries_[i].filter || entries_[i].filter(name)) final_entry = i;
+    const size_t taker = final_entry < last && entries_[final_entry].store ? final_entry : last;
+    for (size_t i = first; i < last; ++i) {
+        const Entry& e = entries_[i];
+        if (e.filter && !e.filter(name)) continue;
+        if (i == taker) (*e.store)[name] = std::move(act);
+        else if (e.store) store_copy(*e.store, name, act);
+        else if (e.edit) apply_edit(*e.edit, name, act);
+        else e.fn(name, act);
+    }
+}
+
+std::optional<std::vector<Hooks::DeviceStep>> Hooks::device_steps(const std::string& name) const {
+    std::vector<DeviceStep> steps;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const Entry& e = entries_[i];
+        if (e.filter && !e.filter(name)) continue;
+        if (!e.capture && !e.edit) return std::nullopt;
+        steps.push_back({i, e.edit.get()});
+    }
+    return steps;
 }
 
 bool Hooks::matches(const std::string& name) const {
@@ -2016,7 +2146,7 @@ Tensor Model::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameF
                              const Hooks* hooks) const {
     Hooks all;
     if (hooks) all.extend(*hooks);
-    all.add_capture(std::move(filter), [&cache](const std::string& name, Tensor& act) { cache[name] = act; });
+    all.add_store(std::move(filter), cache);
     return forward(tokens, &all);
 }
 
