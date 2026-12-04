@@ -1,4 +1,5 @@
-// The float32 matrix multiply the CPU's passes are built on (Accelerate's BLAS on macOS). Internal.
+// The float32 linear algebra the CPU's passes are built on (Accelerate's BLAS and LAPACK on macOS,
+// portable loops elsewhere). Internal.
 #pragma once
 
 #include <cstdint>
@@ -9,5 +10,14 @@ namespace tfi::detail {
 // With accumulate, C += A @ op(B).
 void gemm(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, int64_t lda, const float* B, int64_t ldb,
           float* C, int64_t ldc, bool accumulate = false);
+
+// Whether gemm runs faster per row on more rows (a BLAS does; the portable loops don't), so passes are
+// worth stacking into batches of rows.
+bool gemm_prefers_batches();
+
+// The eigen-decomposition of a symmetric (n, n) matrix `a` (column-major; only its upper triangle is
+// read): the eigenvalues into w (n of them, ascending), the eigenvectors over `a` as its columns.
+// False if it failed to converge.
+bool symmetric_eigen(int64_t n, float* a, float* w);
 
 }  // namespace tfi::detail

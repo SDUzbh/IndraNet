@@ -7,6 +7,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 #include "core/gemm.h"
 #include "support/vmath.h"
@@ -107,6 +108,83 @@ void gemm(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, int64_t
             }
         }
     }
+#endif
+}
+
+bool gemm_prefers_batches() {
+#ifdef TFI_USE_ACCELERATE
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool symmetric_eigen(int64_t n, float* a, float* w) {
+    if (n <= 0) return true;
+#ifdef TFI_USE_ACCELERATE
+    __LAPACK_int N = static_cast<__LAPACK_int>(n), lda = N, info = 0, lwork = -1, liwork = -1, iwork_size = 0;
+    float work_size = 0;
+    const char jobz = 'V', uplo = 'U';
+    ssyevd_(&jobz, &uplo, &N, a, &lda, w, &work_size, &lwork, &iwork_size, &liwork, &info);
+    lwork = static_cast<__LAPACK_int>(work_size);
+    liwork = iwork_size;
+    std::vector<float> work(static_cast<size_t>(std::max<__LAPACK_int>(lwork, 1)));
+    std::vector<__LAPACK_int> iwork(static_cast<size_t>(std::max<__LAPACK_int>(liwork, 1)));
+    ssyevd_(&jobz, &uplo, &N, a, &lda, w, work.data(), &lwork, iwork.data(), &liwork, &info);
+    return info == 0;
+#else
+    // Cyclic Jacobi rotations in double precision: A = V diag(w) V^T.
+    const auto idx = [n](int64_t i, int64_t j) { return static_cast<size_t>(j * n + i); };  // column-major
+    std::vector<double> A(static_cast<size_t>(n * n)), V(static_cast<size_t>(n * n), 0.0);
+    for (int64_t j = 0; j < n; ++j) {
+        for (int64_t i = 0; i <= j; ++i) A[idx(i, j)] = A[idx(j, i)] = a[idx(i, j)];
+        V[idx(j, j)] = 1.0;
+    }
+    bool converged = false;
+    for (int sweep = 0; sweep < 100 && !converged; ++sweep) {
+        double off = 0, diag = 0;
+        for (int64_t j = 0; j < n; ++j) {
+            diag += A[idx(j, j)] * A[idx(j, j)];
+            for (int64_t i = 0; i < j; ++i) off += A[idx(i, j)] * A[idx(i, j)];
+        }
+        if (off <= 1e-30 * diag || off == 0) {
+            converged = true;
+            break;
+        }
+        for (int64_t p = 0; p < n - 1; ++p)
+            for (int64_t q = p + 1; q < n; ++q) {
+                const double apq = A[idx(p, q)];
+                if (apq == 0) continue;
+                const double theta = (A[idx(q, q)] - A[idx(p, p)]) / (2 * apq);
+                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::abs(theta) + std::sqrt(theta * theta + 1));
+                const double c = 1 / std::sqrt(t * t + 1), s = t * c;
+                for (int64_t k = 0; k < n; ++k) {  // A <- A J: columns p and q
+                    const double akp = A[idx(k, p)], akq = A[idx(k, q)];
+                    A[idx(k, p)] = c * akp - s * akq;
+                    A[idx(k, q)] = s * akp + c * akq;
+                }
+                for (int64_t k = 0; k < n; ++k) {  // ... then A <- J^T A
+                    const double apk = A[idx(p, k)], aqk = A[idx(q, k)];
+                    A[idx(p, k)] = c * apk - s * aqk;
+                    A[idx(q, k)] = s * apk + c * aqk;
+                }
+                for (int64_t k = 0; k < n; ++k) {  // V <- V J
+                    const double vkp = V[idx(k, p)], vkq = V[idx(k, q)];
+                    V[idx(k, p)] = c * vkp - s * vkq;
+                    V[idx(k, q)] = s * vkp + c * vkq;
+                }
+            }
+    }
+    if (!converged) return false;
+    std::vector<int64_t> order(static_cast<size_t>(n));
+    std::iota(order.begin(), order.end(), int64_t{0});
+    std::ranges::stable_sort(order, {}, [&](int64_t j) { return A[idx(j, j)]; });
+    for (int64_t j = 0; j < n; ++j) {
+        const int64_t src = order[static_cast<size_t>(j)];
+        w[j] = static_cast<float>(A[idx(src, src)]);
+        for (int64_t i = 0; i < n; ++i) a[idx(i, j)] = static_cast<float>(V[idx(i, src)]);
+    }
+    return true;
 #endif
 }
 

@@ -90,11 +90,11 @@ Token input
 
 Performance
   --threads N                  threads for patch / ablate (default: TFI_THREADS, else all cores)
-  --device cpu|both|gpu        where computations run (default both). both: the GPU (macOS) for
+  --device cpu|both|gpu        where computations run (default both). both: the GPU (if any) for
                                work large enough to repay starting it, the CPU for the rest.
                                cpu: everything on the CPU (also --no-gpu, or TFI_NO_GPU=1).
                                gpu: the GPU for everything it can run, whatever the size, and an
-                               error rather than the CPU if there is no Metal GPU
+                               error rather than the CPU if there is no GPU
 
 Precision
   --fp32                       weights in float32 (the default)

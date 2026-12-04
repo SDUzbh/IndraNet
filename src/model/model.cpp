@@ -726,11 +726,7 @@ Tensor project(const Model& m, const Tensor& x, const std::string& weight_name, 
                const detail::RowBatch* batch) {
     const Weight& W = m.weight(weight_name);
     const Weight* b = m.weight_or_null(bias_name);
-#ifdef TFI_USE_ACCELERATE
     if (detail::linear_on_gpu(batch, x)) return batch->gpu->linear(x, W, b, batch->fp16);
-#else
-    (void)batch;
-#endif
     return linear(x, W, b);
 }
 
@@ -744,11 +740,7 @@ std::vector<Tensor> project_many(const Model& m, const Tensor& x,
         Ws.push_back(&m.weight(*w));
         bs.push_back(m.weight_or_null(*b));
     }
-#ifdef TFI_USE_ACCELERATE
     if (detail::linear_on_gpu(batch, x)) return batch->gpu->linear_many(x, Ws, bs, batch->fp16);
-#else
-    (void)batch;
-#endif
     return linear_many(x, Ws, bs);  // few rows: one threaded pass over all the weights
 }
 
@@ -1205,13 +1197,9 @@ Tensor Model::logits_from_final(const Tensor& normed) const { return logits_from
 
 Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* batch) const {
     Tensor logits;
-#ifdef TFI_USE_ACCELERATE
     if (detail::unembed_on_gpu(batch, normed))
         logits = batch->gpu->linear(normed, unembed(), nullptr, batch->fp16);
     else
-#else
-    (void)batch;
-#endif
         logits = linear(normed, unembed());
     if (cfg_.final_logit_softcap) {
         const float cap = static_cast<float>(*cfg_.final_logit_softcap);
@@ -1267,7 +1255,6 @@ Tensor Model::run_from(int64_t layer, Tensor x, const Hooks* hooks, bool last_on
     if (x.dim() != 2 || x.shape[1] != cfg_.d_model)
         throw std::invalid_argument("forward_from: residual must be (T, d_model), got " + shape_str(x.shape));
     detail::RowBatch rb;  // the GPU's, if this pass goes to it: one whole sequence
-#ifdef TFI_USE_ACCELERATE
     rb.gpu = layer < cfg_.n_layers ? detail::single_pass_gpu(*this, layer, x.shape[0]) : nullptr;
     if (rb.gpu) {
         rb.whole = true;
@@ -1275,7 +1262,6 @@ Tensor Model::run_from(int64_t layer, Tensor x, const Hooks* hooks, bool last_on
         rb.add(0, x.shape[0]);
         x = run_rows(layer, std::move(x), rb, hooks);
     }
-#endif
     if (!rb.gpu)
         for (int64_t i = layer; i < cfg_.n_layers; ++i) x = block(i, std::move(x), hooks);
     Tensor f = final_norm(x);
@@ -1319,7 +1305,6 @@ void add_kv_rounding(Hooks& h, int64_t layers) {
         },
         [](const std::string&, Tensor& a) { round_to_half_(a); });
 }
-#ifdef TFI_USE_ACCELERATE
 // Floats a KV slot needs for n values: n, or for fp16 values half that.
 int64_t kv_floats(bool half, int64_t n) { return half ? (n + 1) / 2 : n; }
 // Positions [from, to) of a CPU cache layer (H, c, D: float32 f, or for an fp16 cache fp16 bits h) into GPU slot
@@ -1333,7 +1318,6 @@ void upload_rows(detail::GpuKV& kv, int slot, const float* f, const uint16_t* bi
         else std::copy_n(f + src, n, kv.seq->data(slot) + at);
     }
 }
-#endif
 }  // namespace
 
 KVCache::KVCache(const KVCache& o) {
@@ -1432,7 +1416,6 @@ int64_t KVCache::clamped() const {
 
 void KVCache::sync_cpu() const {
     if (cpu_len_ >= len_) return;
-#ifdef TFI_USE_ACCELERATE
     if (!gpu_ || gpu_len_ < len_) throw std::logic_error("KVCache: positions held on neither side");
     reserve_cpu(len_);
     const int64_t Tp = gpu_->cap * gpu_->regions, base = region_ * gpu_->cap;
@@ -1457,9 +1440,6 @@ void KVCache::sync_cpu() const {
         }
     }
     cpu_len_ = len_;
-#else
-    throw std::logic_error("KVCache: positions held on neither side");
-#endif
 }
 
 namespace {
@@ -1478,7 +1458,6 @@ void KVCache::check() const {
     if (cpu_len_ > len_ || gpu_len_ > len_ || std::max(cpu_len_, gpu_len_) != len_)
         throw std::logic_error(
             std::format("KVCache: up-to-date prefixes {} (CPU), {} (GPU) for {} positions", cpu_len_, gpu_len_, len_));
-#ifdef TFI_USE_ACCELERATE
     const int64_t both = std::min(cpu_len_, gpu_len_);
     if (!gpu_ || both == 0) return;
     const int64_t Tp = gpu_->cap * gpu_->regions, base = region_ * gpu_->cap;
@@ -1500,7 +1479,6 @@ void KVCache::check() const {
             if (!same) throw std::logic_error(std::format("KVCache: the CPU and GPU copies differ in layer {}", l));
         }
     }
-#endif
 }
 
 Tensor KVCache::keys(int64_t layer) const {
@@ -1564,8 +1542,6 @@ void Model::check_cache(const KVCache& cache) const {
 
 void Model::use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64_t need, int64_t upload_to,
                           const Hooks* hooks) const {
-    (void)cache, (void)rb, (void)T, (void)need, (void)upload_to, (void)hooks;
-#ifdef TFI_USE_ACCELERATE
     const int64_t L = cfg_.n_layers;
     const bool half = format_ == WeightFormat::fp16;
     // The GPU, with the cache kept there (detail::GpuKV), for: the prompt when a single pass of it would
@@ -1613,7 +1589,6 @@ void Model::use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64
     rb.gpu = g;
     rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
     rb.kv = &kv;
-#endif
 }
 
 Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks, bool last_only) const {
@@ -1692,13 +1667,11 @@ Tensor Model::rerun_final(int64_t pos, const Tensor& final_out, const KVCache& c
         throw std::invalid_argument("rerun_final: final_out must be (1, d_model)");
     check_cache(cache);
     detail::RowBatch rb;
-#ifdef TFI_USE_ACCELERATE
     if (cache.gpu_ && cache.gpu_len_ > pos) {
         rb.gpu = cache.gpu_->gpu.get();
         rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
         rb.whole = true;                          // on the GPU whatever the rows, as the pass was
     }
-#endif
     return logits_from_final(final_out, rb.gpu ? &rb : nullptr);
 }
 
@@ -1805,7 +1778,6 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         c.half_ = half;
     }
 
-#ifdef TFI_USE_ACCELERATE
     // The GPU under forward_cached's rules (rows big enough, models large enough, GPU-only mode), with every
     // sequence's keys and values kept there, a region each (each cache's GPU copy is its region).
     detail::Gpu* g = detail::cached_pass_gpu(*this, R, false);
@@ -1860,7 +1832,6 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
         rb.kv = &kv;
     }
-#endif
     const bool on_gpu = rb.kv != nullptr;  // the new positions go to the GPU's copy only
     if (!on_gpu)
         for (int64_t sg = 0; sg < S; ++sg) {  // each sequence's CPU side, up to date, as its prefix
@@ -1953,16 +1924,12 @@ std::mutex g_gpu_mutex;  // guards each model's one-time GPU context creation; G
 }  // namespace
 
 detail::Gpu* Model::gpu() const {
-#ifdef TFI_USE_ACCELERATE
     std::scoped_lock lock(g_gpu_mutex);
     if (!gpu_.checked) {
         gpu_.gpu = detail::Gpu::create();
         gpu_.checked = true;
     }
     return gpu_.gpu.get();
-#else
-    return nullptr;
-#endif
 }
 
 bool Model::has_gpu() const {
@@ -1971,10 +1938,8 @@ bool Model::has_gpu() const {
 }
 
 HalfCounts Model::half_counts() const {
-#ifdef TFI_USE_ACCELERATE
     std::scoped_lock lock(g_gpu_mutex);
     if (gpu_.gpu) return gpu_.gpu->half_counts();
-#endif
     return {};
 }
 

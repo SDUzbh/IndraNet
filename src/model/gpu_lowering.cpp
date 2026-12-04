@@ -26,7 +26,6 @@ using detail::hook;
 using detail::layer_prefix;
 using namespace detail::names;
 
-#ifdef TFI_USE_ACCELERATE
 namespace {
 
 using detail::GpuAct;
@@ -690,7 +689,6 @@ struct GpuBlocks {
     }
 };
 }  // namespace
-#endif
 
 // On the GPU, the residual stream stays on the GPU from `layer` to the end: one submission per block
 // (Gpu::Seq), the CPU doing only attention in between (or nothing, with attention on the GPU), and
@@ -699,8 +697,6 @@ struct GpuBlocks {
 Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows,
                        Tensor* logits, bool logits_last_only) const {
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, S = std::ssize(batch.start);
-    (void)logits;  // only with a KV cache on the GPU (macOS)
-    (void)logits_last_only;
     // Each segment's last row of a (rows, d) residual stream at `src`.
     auto lasts = [&](const float* src) {
         Tensor out({S, d});
@@ -710,7 +706,6 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         }
         return out;
     };
-#ifdef TFI_USE_ACCELERATE
     const int64_t R = batch.rows();
     if (detail::blocks_on_gpu(batch, R)) {
         // A KV cache on the GPU brings its own Gpu::Seq, whose slots hold it; otherwise one for this pass.
@@ -880,7 +875,6 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         std::copy_n(s.data(cur), R * d, x.ptr());
         return last_rows ? lasts(x.ptr()) : x;
     }
-#endif
     for (int64_t i = layer; i < L; ++i) x = block(i, std::move(x), hooks, &batch);
     return last_rows ? lasts(x.ptr()) : x;
 }
@@ -900,7 +894,6 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
 std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                    const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                    const NameFilter& filter, const detail::GradientOptions& opt) const {
-#ifdef TFI_USE_ACCELERATE
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, R = batch.rows(), S = std::ssize(batch.start);
     const int64_t V = cfg_.vocab_size;
     if (!batch.gpu) throw std::logic_error("gradients_rows needs a GPU");
@@ -1196,14 +1189,6 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
         }
     }
     return out;
-#else
-    (void)x0;
-    (void)batch;
-    (void)dmetric;
-    (void)filter;
-    (void)opt;
-    throw std::logic_error("gradients_rows needs a GPU (macOS)");
-#endif
 }
 
 // run_with_gradients on the GPU (grad.cpp asks first), where a single pass of the tokens would run there: one
@@ -1211,7 +1196,6 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
 bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,
                               ActivationCache& grads, const NameFilter& filter, ActivationCache* acts,
                               const Hooks* hooks, Tensor& logits) {
-#ifdef TFI_USE_ACCELERATE
     const int64_t T = std::ssize(tokens);
     detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T) : nullptr;
     if (!g) return false;
@@ -1235,10 +1219,6 @@ bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::f
     if (acts) *acts = std::move(cache);
     logits = std::move(lg.at(0));
     return true;
-#else
-    (void)m, (void)tokens, (void)dlogits, (void)grads, (void)filter, (void)acts, (void)hooks, (void)logits;
-    return false;
-#endif
 }
 
 // One forward pass of copies of the sequence (kPullBackRows rows), every activation the backward pass reads kept on
@@ -1248,7 +1228,6 @@ bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::f
 bool detail::pull_back_on_gpu(const Model& m, const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
                               const std::vector<int64_t>& layers, float scale, std::vector<Tensor>& into,
                               const PullBackOptions& opt) {
-#ifdef TFI_USE_ACCELERATE
     const int64_t T = std::ssize(tokens), N = U.shape[0], d = m.cfg().d_model, L = m.cfg().n_layers;
     Gpu* gpu = pull_back_gpu(m, N * T);
     if (!gpu) return false;
@@ -1316,10 +1295,6 @@ bool detail::pull_back_on_gpu(const Model& m, const Tokens& tokens, const Tensor
         }
     }
     return true;
-#else
-    (void)m, (void)tokens, (void)U, (void)first, (void)last, (void)layers, (void)scale, (void)into, (void)opt;
-    return false;
-#endif
 }
 
 }  // namespace tfi

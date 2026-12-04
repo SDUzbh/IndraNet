@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     run("core", "messages about limited precision", test_numeric_messages);
     run("core", "reshape + linear", test_reshape_and_linear);
     run("core", "matmul", test_matmul);
+    run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
     for (const auto& [name, cfg] : configs()) {
         const Model m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });

@@ -101,6 +101,34 @@ void test_matmul() {
     CHECK_THROWS(matmul(A, A));
 }
 
+// detail::symmetric_eigen (LAPACK on macOS, Jacobi rotations elsewhere): A V = V diag(w), V orthonormal,
+// w ascending; including repeated eigenvalues (a Gram matrix of rank 3) and n = 1.
+void test_symmetric_eigen() {
+    std::mt19937_64 rng(2);
+    std::normal_distribution<float> nd(0, 1);
+    for (const auto& [n, rank] : std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {6, 6}, {9, 3}, {40, 40}}) {
+        Tensor X({n, rank});
+        for (float& v : X.data) v = nd(rng);
+        const Tensor A = matmul(X, X, true);  // X X^T: symmetric, positive semi-definite
+        std::vector<float> a(A.data), w(static_cast<size_t>(n));
+        CHECK(detail::symmetric_eigen(n, a.data(), w.data()));
+        for (int64_t j = 0; j + 1 < n; ++j) CHECK(w[j] <= w[j + 1]);
+        const float scale = *std::ranges::max_element(A.data);
+        for (int64_t j = 0; j < n; ++j) {  // column j of a (column-major) is eigenvector j
+            for (int64_t i = 0; i < n; ++i) {
+                float av = 0;
+                for (int64_t k = 0; k < n; ++k) av += A.data[i * n + k] * a[j * n + k];
+                CHECK_NEAR(av, w[j] * a[j * n + i], 1e-4 * scale);
+            }
+            for (int64_t k = 0; k < n; ++k) {
+                float dot = 0;
+                for (int64_t i = 0; i < n; ++i) dot += a[j * n + i] * a[k * n + i];
+                CHECK_NEAR(dot, j == k ? 1 : 0, 1e-4);
+            }
+        }
+    }
+}
+
 // Every weight must have the shape the config implies: a model with any one weight a row (or an
 // element) short, or missing, is refused when it is built, not read out of bounds later.
 // bias as parts: parsed from true / false / a list; a model has exactly the biases its config names

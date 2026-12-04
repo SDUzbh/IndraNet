@@ -247,8 +247,8 @@ class Model {
     std::vector<ActivationCache> gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                 const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                 const NameFilter& filter, const detail::GradientOptions& opt) const;
-    // Internal (macOS): this model's GPU context for batched patching, created on first use and
-    // kept with its copies of the weights; nullptr without a Metal device or on other systems.
+    // Internal: this model's GPU context for batched patching, created on first use and
+    // kept with its copies of the weights; nullptr when no GPU backend finds a device.
     detail::Gpu* gpu() const;
     bool has_gpu() const;  // Internal: whether gpu() has created the context (its start-up is paid)
     // The fp16 work done on this model's GPU so far, all threads' together (zeros without a GPU): see HalfWatch.

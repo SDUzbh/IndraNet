@@ -6,9 +6,7 @@
 #include <string>
 
 #include "tfi/device.h"
-#ifdef TFI_USE_ACCELERATE
 #include "backend/backend.h"
-#endif
 
 namespace tfi {
 
@@ -22,11 +20,9 @@ void detail::set_gpu_only(bool on) { g_gpu_only = on; }
 
 void set_device(Device d) {
     if (d == Device::Gpu) {
-#ifdef TFI_USE_ACCELERATE
-        if (!detail::Gpu::create()) throw std::runtime_error("GPU-only: this Mac has no Metal GPU");
-#else
-        throw std::runtime_error("GPU-only needs macOS with a Metal GPU");
-#endif
+        if (!detail::Gpu::create())
+            throw std::runtime_error(detail::Gpu::any_built() ? "GPU-only: no GPU backend found a device"
+                                                              : "GPU-only: this build has no GPU backend");
     }
     g_device = static_cast<int>(d);
     detail::set_gpu_only(d == Device::Gpu);
