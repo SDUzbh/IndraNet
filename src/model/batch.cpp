@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/buffers.h"
 #include "model/planner.h"
 
 namespace tfi {
@@ -26,13 +27,13 @@ Tensor take_rows(const Tensor& a, const std::vector<int64_t>& rows, bool heads) 
         const int64_t w = a.shape[0] ? a.numel() / a.shape[0] : 0;
         Shape s = a.shape;
         s[0] = n;
-        Tensor out(s);
+        Tensor out = detail::tensor_to_fill(std::move(s));
         for (int64_t i = 0; i < n; ++i) std::copy_n(a.ptr() + rows[static_cast<size_t>(i)] * w, w, out.ptr() + i * w);
         return out;
     }
     if (a.dim() != 3) throw std::runtime_error("run_batch: expected (heads, rows, dim) queries, keys or values");
     const int64_t H = a.shape[0], R = a.shape[1], D = a.shape[2];
-    Tensor out({H, n, D});
+    Tensor out = detail::tensor_to_fill({H, n, D});
     for (int64_t h = 0; h < H; ++h)
         for (int64_t i = 0; i < n; ++i)
             std::copy_n(a.ptr() + (h * R + rows[static_cast<size_t>(i)]) * D, D, out.ptr() + (h * n + i) * D);

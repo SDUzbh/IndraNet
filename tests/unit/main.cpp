@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     run("core", "matmul", test_matmul);
     run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
     run("core", "settings: files, precedence, bad keys and values", test_settings);
+    run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
     for (const auto& [name, cfg] : configs()) {
         const Model m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });

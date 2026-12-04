@@ -20,6 +20,9 @@
     "max_rows": 1024,
     "logits_bytes": 335544320
   },
+  "memory": {
+    "capture_pool_bytes": 4294967296
+  },
   "gpu": {
     "chunk_flops": 1.5e+12,
     "commit_linears": 8,

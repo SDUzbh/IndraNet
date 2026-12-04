@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "backend/backend.h"
+#include "core/buffers.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
 #include "model/placement.h"
@@ -334,6 +335,26 @@ struct GpuBlocks {
         int64_t width, D;
         int64_t rows;                            // R when it was captured
         size_t first = 0, last = SIZE_MAX;       // the hooks' entries it is for (Hooks::run_owned)
+        int64_t values() const { return view == View::Whole ? shape_numel(shape) : rows * width; }
+        // What it is handed over as (view_of's shapes), and its values copied out of the slot in that layout.
+        Shape view_shape() const {
+            switch (view) {
+            case View::Whole: return shape;
+            case View::Rows: return {rows, width};
+            case View::RowsHeads: return {rows, width / D, D};
+            case View::Heads: return {width / D, rows, D};
+            }
+            return {};
+        }
+        void copy(const float* src, float* out) const {
+            if (view != View::Heads) {
+                std::copy_n(src, values(), out);
+                return;
+            }
+            const int64_t H = width / D;
+            for (int64_t t = 0; t < rows; ++t)
+                for (int64_t h = 0; h < H; ++h) std::copy_n(src + (t * H + h) * D, D, out + (h * rows + t) * D);
+        }
     };
     std::vector<Capture> captures = {};
     // A free capture slot of n floats (running what is recorded first if they are all taken).
@@ -357,16 +378,34 @@ struct GpuBlocks {
         std::vector<const float*> from(done.size());  // looked up here: the pass's thread owns the slots
         for (size_t i = 0; i < done.size(); ++i) from[i] = s.data(done[i].slot);
         auto hand_over = [hooks = hooks, done = std::move(done), from = std::move(from)] {
+            // The memory: a store's entry refilled in place (a cache passed again), else memory given back
+            // (tfi::recycle), its pages mapped already, else new memory. Neither of the first two is faulted in or
+            // freed.
+            std::vector<Tensor*> into(done.size());
+            for (size_t i = 0; i < done.size(); ++i)
+                into[i] = hooks->store_entry(done[i].name, static_cast<size_t>(done[i].values()), done[i].first,
+                                             done[i].last);
             std::vector<Tensor> got(done.size());
             detail::side_by_side(std::ssize(done), [&](int64_t i) {
                 const Capture& c = done[static_cast<size_t>(i)];
                 const float* src = from[static_cast<size_t>(i)];
-                got[static_cast<size_t>(i)] = c.view == View::Whole
-                                                  ? Tensor(c.shape, std::vector<float>(src, src + numel(c.shape)))
-                                                  : view_of(src, c.rows, c.width, c.view, c.D);
+                if (Tensor* dst = into[static_cast<size_t>(i)]) {
+                    dst->shape = c.view_shape();
+                    c.copy(src, dst->ptr());
+                    return;
+                }
+                const auto n = static_cast<size_t>(c.values());
+                std::vector<float> buf = detail::take_buffer(n);
+                if (buf.empty() && c.view != View::Heads) {
+                    buf.assign(src, src + n);  // one pass over new memory
+                } else {
+                    buf.resize(n);
+                    c.copy(src, buf.data());
+                }
+                got[static_cast<size_t>(i)] = Tensor(c.view_shape(), std::move(buf));
             });
             for (size_t i = 0; i < done.size(); ++i)
-                hooks->run_owned(done[i].name, std::move(got[i]), done[i].first, done[i].last);
+                if (!into[i]) hooks->run_owned(done[i].name, std::move(got[i]), done[i].first, done[i].last);
         };
         if (!async_captures) return hand_over();
         finish();  // the previous run's, from the other bank: new captures go there now

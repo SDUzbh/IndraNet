@@ -700,6 +700,45 @@ void test_numeric_messages() {
     CHECK(c.runs == 7 && c.fell_back == 3 && (c - HalfCounts{5, 1}).runs == 2);
 }
 
+// The capture store's kept memory (core/buffers.h): recycle keeps a tensor's buffer, take_buffer hands it back for
+// exactly its size only, at most memory.capture_pool_bytes are kept (the least recently given back freed first), and
+// 0 keeps nothing.
+void test_buffer_pool() {
+    auto drain = [] {  // other tests' buffers out of the way
+        set_setting("memory.capture_pool_bytes", 0);
+        detail::keep_buffer(std::vector<float>(1));  // trims to the new limit
+    };
+    drain();
+    reset_setting("memory.capture_pool_bytes");
+    CHECK(detail::kept_buffer_bytes() == 0);
+    Tensor a({3, 5}, 2.f);
+    const float* p = a.ptr();
+    recycle(std::move(a));
+    CHECK(a.empty() && a.shape.empty() && detail::kept_buffer_bytes() == 15 * sizeof(float));
+    CHECK(detail::take_buffer(14).empty() && detail::take_buffer(16).empty());
+    std::vector<float> b = detail::take_buffer(15);
+    CHECK(b.data() == p && b.size() == 15 && detail::kept_buffer_bytes() == 0);
+    const Tensor filled = detail::tensor_to_fill({5, 3});
+    CHECK(filled.shape == (Shape{5, 3}) && filled.numel() == 15);
+    // The limit: room for two buffers of 100 values; the third given back pushes out the first.
+    set_setting("memory.capture_pool_bytes", 200 * sizeof(float));
+    std::vector<const float*> given;
+    for (int i = 0; i < 3; ++i) {
+        std::vector<float> v(100, static_cast<float>(i));
+        given.push_back(v.data());
+        detail::keep_buffer(std::move(v));
+    }
+    CHECK(detail::kept_buffer_bytes() == 200 * sizeof(float));
+    const std::vector<float> x = detail::take_buffer(100), y = detail::take_buffer(100);
+    CHECK(x.data() == given[2] && y.data() == given[1] && detail::take_buffer(100).empty());
+    detail::keep_buffer(std::vector<float>(201));  // larger than the limit: freed
+    CHECK(detail::kept_buffer_bytes() == 0);
+    set_setting("memory.capture_pool_bytes", 0);
+    detail::keep_buffer(std::vector<float>(10));
+    CHECK(detail::kept_buffer_bytes() == 0);
+    reset_setting("memory.capture_pool_bytes");
+}
+
 // The settings (tfi/settings.h): the defaults equal config/tfi.json; the user's file, then TFI_CONFIG, then
 // TFI_THREADS, then set_setting, each overriding only the keys it sets, with sources to match; a bad file (unknown
 // section or key, not a number, a fraction for a whole number, out of range, another schema, not JSON) is an error

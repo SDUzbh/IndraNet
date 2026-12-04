@@ -49,6 +49,12 @@ struct Tensor {
     Tensor reshape(Shape s) &&;
 };
 
+// Gives t's memory back to the engine instead of freeing it (t is left empty): later captures of the same size
+// (run_with_cache, a store, run_batch) take it, its pages already mapped, so a loop that caches activations again and
+// again skips the page faults of fresh memory and the cost of freeing it. The engine keeps up to the setting
+// memory.capture_pool_bytes of such memory (tfi/settings.h), freeing the least recently given back beyond it.
+void recycle(Tensor&& t);
+
 // C(m,n) = A(m,k) @ B(k,n), or A(m,k) @ B(n,k)^T when transpose_b is set. 2-D only.
 Tensor matmul(const Tensor& A, const Tensor& B, bool transpose_b = false);
 // y = x @ W^T + b with PyTorch Linear layout W(out, in); x is (..., in).

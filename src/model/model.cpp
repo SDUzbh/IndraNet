@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "backend/backend.h"
+#include "core/buffers.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
 #include "model/placement.h"
@@ -98,6 +99,10 @@ Hooks& Hooks::extend(const Hooks& other) {
 // A store's entry for `name`: `act`'s values, in the entry's memory when the size matches.
 static void store_copy(ActivationCache& store, const std::string& name, const Tensor& act) {
     Tensor& dst = store[name];
+    if (dst.data.size() != act.data.size()) {  // memory of the size from the kept buffers (tfi::recycle), if any
+        detail::keep_buffer(std::move(dst.data));
+        dst.data = detail::take_buffer(act.data.size());
+    }
     dst.shape = act.shape;
     dst.data.assign(act.data.begin(), act.data.end());
 }
@@ -171,11 +176,33 @@ void Hooks::run_owned(const std::string& name, Tensor&& act, size_t first, size_
     for (size_t i = first; i < last; ++i) {
         const Entry& e = entries_[i];
         if (e.filter && !e.filter(name)) continue;
-        if (i == taker) (*e.store)[name] = std::move(act);
+        if (i == taker) {
+            Tensor& dst = (*e.store)[name];
+            detail::keep_buffer(std::move(dst.data));  // the entry it replaces, for later captures
+            dst = std::move(act);
+        }
         else if (e.store) store_copy(*e.store, name, act);
         else if (e.edit) apply_edit(*e.edit, name, act);
         else e.fn(name, act);
     }
+}
+
+void recycle(ActivationCache&& cache) {
+    for (auto& [name, t] : cache) recycle(std::move(t));
+    cache.clear();
+}
+
+Tensor* Hooks::store_entry(const std::string& name, size_t n, size_t first, size_t last) const {
+    last = std::min(last, entries_.size());
+    const Entry* only = nullptr;
+    for (size_t i = first; i < last; ++i) {
+        if (entries_[i].filter && !entries_[i].filter(name)) continue;
+        if (only) return nullptr;
+        only = &entries_[i];
+    }
+    if (!only || !only->store) return nullptr;
+    const auto it = only->store->find(name);
+    return it != only->store->end() && it->second.data.size() == n ? &it->second : nullptr;
 }
 
 std::optional<std::vector<Hooks::DeviceStep>> Hooks::device_steps(const std::string& name) const {

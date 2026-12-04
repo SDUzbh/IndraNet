@@ -46,6 +46,8 @@ struct GpuSlot {
 
 using Tokens = std::vector<int64_t>;
 using ActivationCache = std::map<std::string, Tensor>;
+// Gives every activation's memory back for later captures (recycle, tfi/tensor.h); the cache is left empty.
+void recycle(ActivationCache&& cache);
 // Called with the hook name and the activation; may modify the activation in place.
 using HookFn = std::function<void(const std::string& name, Tensor& act)>;
 using NameFilter = std::function<bool(const std::string& name)>;
@@ -94,6 +96,10 @@ class Hooks {
     // store that wants it takes it without copying. Internal: with first / last, only the entries first .. last - 1
     // (DeviceStep::entry numbers; all captures).
     void run_owned(const std::string& name, Tensor&& act, size_t first = 0, size_t last = SIZE_MAX) const;
+    // Internal (a GPU pass's captures, before run_owned): the store entry that a copy of `name` of n values can be
+    // written into in place, or null: when the one entry of first .. last - 1 that wants it is a store that already
+    // holds n values for it (a cache filled again). Only looks the entry up.
+    Tensor* store_entry(const std::string& name, size_t n, size_t first = 0, size_t last = SIZE_MAX) const;
     // Internal (a GPU pass): what wants `name`, in order, when it can all happen on the device: each entry's number
     // and its intervention, or null for a capture. Empty when nothing wants it; nullopt when a hook function that
     // may change the activation wants it (the pass must stop and hand it over).

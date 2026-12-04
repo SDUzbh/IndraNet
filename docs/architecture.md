@@ -13,7 +13,7 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 |---|---|---|---|
 | support | `src/support/` | JSON, fp16 conversion, vector math, what limited precision did and its messages (`numerics.h`), threads (`parallel.h`: `parallel_for`, `side_by_side`; `set_num_threads`), the engine's settings and their config files (`settings.h`) | nothing |
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
-| core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
+| core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
 | model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); many prompts per pass (`batch.cpp`); the planner, which cuts a job of many passes (prompt lists, patching, ablation, attribution's steps) into row batches (`planner.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
@@ -105,6 +105,8 @@ backward pass. The unit tests hold the two to each other (see [testing.md](testi
 Hooks reach a GPU pass in two ways. Captures with no hook function (`Hooks::add_store`, `run_with_cache`) and
 declarative interventions (`Hooks::add_intervention`) become ops of the pass (`Hooks::device_steps`): a capture is
 a copy into a capture slot, handed to the store after the run on another thread while the next layer runs; an
-intervention is the backend's `edit` op. A hook function instead ends the run at its hook point, reads the
+intervention is the backend's `edit` op. The store's memory is reused (core/buffers.h): a cache passed again is
+refilled in its entries' memory, and memory given back (`tfi::recycle`; the Python bindings give back the arrays of
+activations once dropped) is kept mapped, up to `memory.capture_pool_bytes`, for the next captures of its size. A hook function instead ends the run at its hook point, reads the
 activation to the host and uploads what the function leaves, which costs a round trip per hook point (and on a
 device with memory of its own, a copy each way).

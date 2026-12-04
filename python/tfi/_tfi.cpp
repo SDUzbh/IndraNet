@@ -70,9 +70,24 @@ Tensor from_numpy(const FloatIn& a) {
     return Tensor(shape, std::vector<float>(a.data(), a.data() + a.size()));
 }
 
+// An activation as a numpy array whose buffer, once the array is gone, goes back to the engine (tfi::recycle) for the
+// next captures of its size instead of being freed.
+nb::object activation_to_numpy(Tensor&& t) {
+    auto* data = new std::vector<float>(std::move(t.data));
+    nb::capsule owner(data, [](void* p) noexcept {
+        auto* v = static_cast<std::vector<float>*>(p);
+        Tensor back;
+        back.data = std::move(*v);
+        tfi::recycle(std::move(back));
+        delete v;
+    });
+    std::vector<size_t> shape(t.shape.begin(), t.shape.end());
+    return nb::cast(FloatArray(data->data(), shape.size(), shape.data(), owner));
+}
+
 nb::dict cache_to_dict(ActivationCache&& cache) {
     nb::dict d;
-    for (auto& [name, t] : cache) d[nb::str(name.c_str())] = to_numpy(std::move(t));
+    for (auto& [name, t] : cache) d[nb::str(name.c_str())] = activation_to_numpy(std::move(t));
     return d;
 }
 

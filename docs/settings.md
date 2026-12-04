@@ -87,6 +87,12 @@ In C++, `tfi/settings.h`: `settings()`, `setting(key)`, `set_setting(key, value)
 | `batching.max_rows` | 1024 | 1 to 1e+09 | run_batch (tfi/batch.h) stacks prompts into passes of up to this many rows; a longer prompt runs alone. |
 | `batching.logits_bytes` | 335544320 | 1 to 1e+15 | ... and, keeping every row's logits, of at most this many bytes of them (rows x vocabulary x 4). |
 
+### memory
+
+| Key | Default | Range | What it does |
+|---|---|---|---|
+| `memory.capture_pool_bytes` | 4294967296 | 0 to 1e+15 | Memory given back by recycle (tfi/tensor.h; the Python bindings give back the arrays of activations they returned) kept mapped for later captures of the same size, at most this many bytes. 0: freed at once. |
+
 ### gpu
 
 | Key | Default | Range | What it does |

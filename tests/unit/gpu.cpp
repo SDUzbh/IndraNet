@@ -730,6 +730,36 @@ void test_gpu_captures(const Model& m, int64_t T) {
         }
         CHECK(max_abs_diff(got, want) > 0.f);  // the GPU really ran
     }
+
+    // The capture store's memory, on the GPU and the CPU: a cache passed again is refilled in place, and memory
+    // given back (tfi::recycle, here full of NaNs) is taken by the next captures of its size and overwritten whole.
+    for (Device dev : {Device::Gpu, Device::Cpu}) {
+        set_device(dev);
+        ActivationCache want;
+        m.run_with_cache(t, want);
+        ActivationCache again = want;
+        std::map<std::string, const float*> at;
+        for (const auto& [name, a] : again) at[name] = a.ptr();
+        m.run_with_cache(t, again);
+        for (const auto& [name, a] : again) {
+            CHECK(a.ptr() == at[name] && a.shape == want.at(name).shape);
+            CHECK(same_values(a, want.at(name)));
+        }
+        const size_t kept_before = detail::kept_buffer_bytes();
+        for (auto& [name, a] : again) {
+            std::ranges::fill(a.data, std::numeric_limits<float>::quiet_NaN());
+            recycle(std::move(a));
+            CHECK(a.empty());
+        }
+        CHECK(detail::kept_buffer_bytes() > kept_before);
+        ActivationCache fresh;
+        m.run_with_cache(t, fresh);
+        CHECK(detail::kept_buffer_bytes() == kept_before);  // all taken again
+        CHECK(fresh.size() == want.size());
+        for (const auto& [name, w] : want)
+            CHECK(fresh.contains(name) && fresh.at(name).shape == w.shape && same_values(fresh.at(name), w));
+        set_device(Device::Both);
+    }
 }
 
 // Both mode with the default thresholds, once the GPU has started: a model with 3M weights per

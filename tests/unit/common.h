@@ -30,6 +30,7 @@
 #include "generation/sampling.h"  // internal: the sampler's weights
 #include "backend/backend.h"      // internal: the GPU backend interface
 #include "backend/chunks.h"       // internal: chunked GPU work (portable half)
+#include "core/buffers.h"         // internal: the capture store's kept memory
 #include "core/gemm.h"            // internal: the CPU's linear algebra
 #include "model/ops.h"            // internal: the passes' building blocks
 #include "model/placement.h"      // internal: CPU or GPU, and the tests' switches

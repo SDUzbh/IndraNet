@@ -42,6 +42,8 @@ steer.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(3, d_head)
 Tensor steered = m.forward(t, &steer);                       // on the GPU these run as ops: no copy to the host
 ActivationCache store;                                       // captures with no hook function: also kept on the
 steer.add_store([](const std::string& n) { return n.ends_with("hook_z"); }, store);  // GPU until handed over
+m.run_with_cache(t, cache);                                  // a cache passed again is refilled in its memory;
+recycle(std::move(cache));                                   // or give it back: later captures take its memory
 
 DLAResult dla = direct_logit_attribution(m, t, /*pos=*/4, /*target=*/3, /*other=*/9);
 Composition comp = composition_scores(m);                    // weights only
@@ -117,6 +119,8 @@ import tfi
 m = tfi.Model.load("model.safetensors", fp16=True)
 t = m.tokenize("When Mary and John went to the store, John gave a drink to")
 logits, cache = m.run_with_cache(t, names=["blocks.9.attn.hook_pattern"])   # numpy float32, (H, T, T)
+# Arrays of activations are the engine's buffers (no copy); once dropped, their memory serves the next captures of
+# their size (memory.capture_pool_bytes), so a loop over run_with_cache faults in no new pages.
 
 def knock_out(z, name):                    # a hook gets a copy of the activation; editing it in place,
     z[:, 7, :] = 0                         # or returning a new array, replaces the activation

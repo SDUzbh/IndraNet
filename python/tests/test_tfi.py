@@ -66,6 +66,14 @@ def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
     for name, act in ref.items():  # PyTorch's have a batch dimension (but hook_pos_embed's)
         a = act.numpy()
         np.testing.assert_allclose(cache[name], a[0] if a.ndim == cache[name].ndim + 1 else a, atol=1e-4, err_msg=name)
+    # Dropped arrays give their memory back to the engine; the next captures take it and overwrite it whole.
+    want = {name: a.copy() for name, a in cache.items()}
+    for a in cache.values():
+        a.fill(np.nan)
+    del cache
+    _, again = m.run_with_cache(TOKENS)
+    for name, a in want.items():
+        np.testing.assert_array_equal(again[name], a, err_msg=name)
     some = ["blocks.1.attn.hook_pattern", "hook_final"]
     _, part = m.run_with_cache(TOKENS, names=some)
     assert sorted(part) == sorted(some)
