@@ -89,6 +89,13 @@ SafeTensors load_safetensors(const std::string& path, const TensorSink& take, co
         if (n == 0) return;
         if (data) {
             std::memcpy(dst, data + at, static_cast<size_t>(n));
+            // The copy is what is kept: the file's pages leave the page cache (where the kernel can), or a model
+            // converted as it loads (an fp16 file as float32) holds its weights twice, and near the memory's end
+            // the kernel compresses the new copy instead (8B in float32: the first passes took 4.8 s, not 0.6).
+            const auto page = static_cast<uintptr_t>(::getpagesize());
+            const uintptr_t lo = (reinterpret_cast<uintptr_t>(data + at) + page - 1) / page * page;
+            const uintptr_t hi = reinterpret_cast<uintptr_t>(data + at + n) / page * page;
+            if (hi > lo) ::msync(reinterpret_cast<void*>(lo), hi - lo, MS_INVALIDATE);
             return;
         }
         f.clear();
