@@ -15,7 +15,7 @@
 #include <string_view>
 #include <unistd.h>
 
-#include "gpu/gpu.h"
+#include "backend/backend.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
 #include "model/placement.h"

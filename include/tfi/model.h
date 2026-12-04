@@ -24,8 +24,8 @@ struct GradientOptions;  // internal (src/model/ops.h)
 struct PullBackOptions;  // internal (src/model/ops.h)
 struct KVRef;          // internal (src/model/ops.h): earlier keys or values for attention
 struct TokenizerSlot;  // a stored tokenizer.json and, once parsed, the Tokenizer (src/model/model.cpp)
-class Gpu;             // internal (src/gpu/gpu.h, macOS)
-struct GpuKV;          // internal (src/gpu/gpu.h, macOS): a KVCache's copy on the GPU
+class Gpu;             // internal (src/backend/backend.h)
+struct GpuKV;          // internal (src/backend/backend.h): a KVCache's copy on the GPU
 
 // A model's GPU context, created on first use. Copies start empty: each model has its own context
 // (a copy shares the weights' memory, which each context uses in place).

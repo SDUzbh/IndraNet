@@ -3,12 +3,12 @@
 #include <algorithm>
 #include <atomic>
 
-#include "gpu/device.h"
+#include "backend/device.h"
 #include "model/ops.h"
 #include "tfi/device.h"
 #include "tfi/model.h"
 #ifdef TFI_USE_ACCELERATE
-#include "gpu/gpu.h"
+#include "backend/backend.h"
 #endif
 
 namespace tfi::detail {

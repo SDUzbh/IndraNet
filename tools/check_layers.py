@@ -4,7 +4,9 @@
 The layers and what each may use come from CMakeLists.txt (TFI_LAYERS, tfi_deps_<layer>). A file in src/<layer>/
 may include headers of its own layer and of the layers it depends on: internal ones ("model/ops.h", or a header
 next to it) and public ones (include/tfi/*.h, each owned by the layer that implements it, PUBLIC_OWNER below).
-Public headers are held to the same rule. Prints each include that breaks it; exits 1 if any does.
+Public headers are held to the same rule. A GPU API's headers (Metal, CUDA, ...) may be included only by a
+backend's own folder, src/backend/<name>/, so that nothing else depends on one GPU API. Prints each include that
+breaks a rule; exits 1 if any does.
 Run from the repository root (ctest does): python3 tools/check_layers.py
 """
 import pathlib
@@ -15,7 +17,7 @@ import sys
 PUBLIC_OWNER = {
     "json.h": "support",
     "numerics.h": "support",
-    "device.h": "support",  # set_num_threads in support; set_device in gpu, which may read it
+    "device.h": "support",  # set_num_threads in support; set_device in backend, which may read it
     "tokenizer.h": "text",
     "tensor.h": "core",
     "weight.h": "core",
@@ -27,6 +29,11 @@ PUBLIC_OWNER = {
     "generate.h": "generation",
     "runtime.h": "generation",
 }
+
+
+# Headers of GPU APIs, which only src/backend/<name>/ may include.
+GPU_API = re.compile(r"\s*#\s*(?:include|import)\s+<(Metal|MetalKit|MetalPerformanceShaders|MetalPerformancePrimitives|"
+                     r"Foundation|QuartzCore|cuda|cublas|cudnn|hip|rocblas)[/_.]")
 
 
 def read_layers(cmake: str):
@@ -56,7 +63,7 @@ def main() -> int:
     layers, deps = read_layers((root / "CMakeLists.txt").read_text())
     files = []
     for layer in layers:
-        files += [(layer, p) for p in sorted((root / "src" / layer).glob("*")) if p.suffix in (".h", ".cpp", ".mm")]
+        files += [(layer, p) for p in sorted((root / "src" / layer).rglob("*")) if p.suffix in (".h", ".cpp", ".mm")]
     for p in sorted((root / "include" / "tfi").glob("*.h")):
         files.append((PUBLIC_OWNER.get(p.name, "?"), p))
 
@@ -67,7 +74,12 @@ def main() -> int:
             print(f"{rel}: not assigned to a layer (tools/check_layers.py PUBLIC_OWNER)")
             bad += 1
             continue
+        in_backend = rel.parts[:2] == ("src", "backend") and len(rel.parts) > 3  # src/backend/<name>/...
         for n, line in enumerate(path.read_text().splitlines(), 1):
+            if GPU_API.match(line) and not in_backend:
+                print(f"{rel}:{n}: a GPU API's header outside src/backend/<name>/")
+                bad += 1
+                continue
             m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
             if not m:
                 continue

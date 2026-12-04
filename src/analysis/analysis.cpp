@@ -19,8 +19,8 @@
 
 #include "analysis/lens.h"
 #include "analysis/testing.h"
-#include "gpu/gpu.h"
-#include "gpu/gpu_chunks.h"
+#include "backend/backend.h"
+#include "backend/chunks.h"
 #include "model/ops.h"
 #include "model/placement.h"
 #include "support/half.h"

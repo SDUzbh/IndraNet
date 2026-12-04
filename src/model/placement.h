@@ -1,6 +1,6 @@
 // Where the model's passes run: every rule that chooses between the CPU and the GPU for a forward pass, a
 // gradient pass or a batch of patched passes, in one place. The rules weigh a pass's work against the GPU's fixed
-// costs (gpu_min_rows, gpu_min_work in gpu/gpu.h), as measured on an M5 Pro, and follow the device setting
+// costs (gpu_min_rows, gpu_min_work in backend/backend.h), as measured on an M5 Pro, and follow the device setting
 // (tfi/device.h). Callers ask here instead of comparing sizes themselves, so that passes meant to agree (e.g.
 // attribution patching's clean and corrupted runs) are always placed alike. Internal.
 #pragma once

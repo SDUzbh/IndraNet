@@ -10,7 +10,7 @@
 #include <optional>
 #include <stdexcept>
 
-#include "gpu/gpu.h"
+#include "backend/backend.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
 #include "model/placement.h"

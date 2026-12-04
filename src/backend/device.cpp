@@ -1,4 +1,4 @@
-#include "gpu/device.h"
+#include "backend/device.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -7,7 +7,7 @@
 
 #include "tfi/device.h"
 #ifdef TFI_USE_ACCELERATE
-#include "gpu/gpu.h"
+#include "backend/backend.h"
 #endif
 
 namespace tfi {

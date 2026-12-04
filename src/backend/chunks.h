@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "gpu/device.h"  // gpu_only
+#include "backend/device.h"  // gpu_only
 
 namespace tfi {
 namespace detail {
