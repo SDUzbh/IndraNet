@@ -489,55 +489,58 @@ static float attn_score(float raw, constant AttnArgs& a, float slope, uint pos_i
 
 // One whole sequence (rows at positions 0..T-1): the attention pattern P (H, T, T) from q, k and the
 // forward pass's lse, as Model::attend's hook_pattern (entries a row may not attend to are 0); and
-// z (T, H D) = P v, one thread per value. The pattern runs in 32 x 32 tiles of one head, 16 x 16 threads
-// with 2 x 2 entries each, q and k staged through threadgroup memory 32 dimensions at a time (the sum over
-// dimensions keeps the same order as one thread per entry); tiles no row may attend to are only zeroed.
+// z (T, H D) = P v, one thread per value. The pattern runs in 32 x 32 tiles of one head: q and k staged
+// through threadgroup memory 32 dimensions at a time, the scores multiplied as 8 x 8 matrices by 4 simdgroups
+// (16 x 16 each), then scaled, masked and exponentiated a thread per entry; tiles no row may attend to are
+// only zeroed.
 kernel void attn_pattern_k(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* lse [[buffer(2)]],
                            device const float* slopes [[buffer(3)]], constant AttnArgs& a [[buffer(4)]], device float* P [[buffer(5)]],
                            constant uint& T [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
-                           uint3 tp [[thread_position_in_threadgroup]]) {
-    constexpr uint B = 32, C = 32, N = 16;
-    threadgroup float qs[B][C + 1], ks[B][C + 1];
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint B = 32, C = 32, N = 128;
+    threadgroup float qs[B * C], ks[B * C], ps[B * B];
     const uint h = tg.z, i0 = tg.y * B, j0 = tg.x * B, g = h / (a.H / a.Hkv);
-    const uint tx = tp.x, ty = tp.y, tid = ty * N + tx;
     const uint i_last = min(i0 + B, T) - 1;
     const bool live = j0 <= i_last && (a.window == 0 || j0 + B - 1 + a.window >= i0 + 1);
-    float acc[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
     if (live) {
+        const uint si = (sg / 2) * 16, sj = (sg % 2) * 16;
+        simdgroup_float8x8 acc[2][2] = {{simdgroup_float8x8(0.f), simdgroup_float8x8(0.f)},
+                                        {simdgroup_float8x8(0.f), simdgroup_float8x8(0.f)}};
         for (uint d0 = 0; d0 < a.D; d0 += C) {
-            for (uint e = tid; e < B * C; e += N * N) {
+            for (uint e = tid; e < B * C; e += N) {
                 const uint r = e / C, c = e % C, d = d0 + c;
-                qs[r][c] = (i0 + r < T && d < a.D) ? q[(ulong(i0 + r) * a.H + h) * a.D + d] : 0.f;
-                ks[r][c] = (j0 + r < T && d < a.D) ? k[(ulong(j0 + r) * a.Hkv + g) * a.D + d] : 0.f;
+                qs[e] = (i0 + r < T && d < a.D) ? q[(ulong(i0 + r) * a.H + h) * a.D + d] : 0.f;
+                ks[e] = (j0 + r < T && d < a.D) ? k[(ulong(j0 + r) * a.Hkv + g) * a.D + d] : 0.f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint n = min(C, a.D - d0);
-            for (uint c = 0; c < n; ++c) {
-                const float q0 = qs[ty][c], q1 = qs[ty + N][c], k0 = ks[tx][c], k1 = ks[tx + N][c];
-                acc[0][0] += q0 * k0;
-                acc[0][1] += q0 * k1;
-                acc[1][0] += q1 * k0;
-                acc[1][1] += q1 * k1;
+            for (uint c = 0; c < C; c += 8) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, qs + si * C + c, C);
+                simdgroup_load(a1, qs + (si + 8) * C + c, C);
+                simdgroup_load(b0, ks + sj * C + c, C, ulong2(0, 0), true);  // keys as columns
+                simdgroup_load(b1, ks + (sj + 8) * C + c, C, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+                simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+                simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        for (uint u = 0; u < 2; ++u)
+            for (uint v = 0; v < 2; ++v) simdgroup_store(acc[u][v], ps + (si + 8 * u) * B + sj + 8 * v, B);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float slope = a.has_slopes != 0 ? slopes[h] : 0.f;
-    for (uint u = 0; u < 2; ++u) {
-        const uint i = i0 + ty + u * N;
-        if (i >= T) continue;
+    for (uint e = tid; e < B * B; e += N) {
+        const uint i = i0 + e / B, j = j0 + e % B;
+        if (i >= T || j >= T) continue;
         const uint lo = (a.window != 0 && i + 1 > a.window) ? i + 1 - a.window : 0;
-        const float l = live ? lse[ulong(i) * a.H + h] : 0.f;
-        for (uint v = 0; v < 2; ++v) {
-            const uint j = j0 + tx + v * N;
-            if (j >= T) continue;
-            float p = 0.f;
-            if (live && j <= i && j >= lo) {
-                float dcap;
-                p = vexp(attn_score(acc[u][v], a, slope, i, j, dcap) - l);
-            }
-            P[(ulong(h) * T + i) * T + j] = p;
+        float p = 0.f;
+        if (live && j <= i && j >= lo) {
+            float dcap;
+            p = vexp(attn_score(ps[e], a, slope, i, j, dcap) - lse[ulong(i) * a.H + h]);
         }
+        P[(ulong(h) * T + i) * T + j] = p;
     }
 }
 kernel void attn_apply_k(device const float* P [[buffer(0)]], device const float* v [[buffer(1)]], device float* z [[buffer(2)]],
@@ -2326,7 +2329,7 @@ struct MetalSeq final : Gpu::SeqBackend {
                     [e setBytes:&t32 length:sizeof t32 atIndex:6];
                     const NSUInteger tiles = NSUInteger((T + 31) / 32);
                     [e dispatchThreadgroups:MTLSizeMake(tiles, tiles, NSUInteger(A.H))
-                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {  // P a, v d, z c
                     need(op.a, A.H * T * T);
                     need(op.d, T * A.Hkv * A.D);
