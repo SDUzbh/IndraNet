@@ -27,9 +27,9 @@ dicts of arrays and lists. Engine calls release the GIL. The functions mirror in
 try:
     from ._tfi import (  # noqa: F401
         JacobianLens, KVCache, Model, PromptCache, Tokenizer, composition_random_baseline, composition_scores, device,
-        direct_logit_attribution, fit_jacobian_lens, generate, generate_batch, head_ablation, head_scores,
-        head_weights, jacobian_lens, jacobian_token_vectors, lens_grid,
-        logit_lens, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch,
+        direct_logit_attribution, direct_logit_attribution_batch, fit_jacobian_lens, generate, generate_batch,
+        head_ablation, head_scores, head_weights, jacobian_lens, jacobian_token_vectors, lens_grid, logit_lens,
+        logit_lens_batch, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch,
         read_metadata, reload_settings, reset_setting, set_device, set_num_threads, set_settings, setting, settings,
         settings_json,
     )
@@ -39,9 +39,9 @@ except ImportError as e:  # pragma: no cover - depends on the build
 
 __all__ = [
     "JacobianLens", "KVCache", "Model", "PromptCache", "Tokenizer", "composition_random_baseline",
-    "composition_scores", "device", "direct_logit_attribution", "fit_jacobian_lens", "generate", "generate_batch",
-    "head_ablation", "head_scores", "head_weights", "jacobian_lens", "jacobian_token_vectors", "lens_grid",
-    "logit_lens", "logit_metric", "metric_gradients", "next_token_loss", "num_threads", "ov_copying_scores",
-    "patch", "read_metadata", "reload_settings", "reset_setting", "set_device", "set_num_threads", "set_settings",
-    "setting", "settings", "settings_json",
+    "composition_scores", "device", "direct_logit_attribution", "direct_logit_attribution_batch", "fit_jacobian_lens",
+    "generate", "generate_batch", "head_ablation", "head_scores", "head_weights", "jacobian_lens",
+    "jacobian_token_vectors", "lens_grid", "logit_lens", "logit_lens_batch", "logit_metric", "metric_gradients",
+    "next_token_loss", "num_threads", "ov_copying_scores", "patch", "read_metadata", "reload_settings",
+    "reset_setting", "set_device", "set_num_threads", "set_settings", "setting", "settings", "settings_json",
 ]

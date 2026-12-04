@@ -1632,7 +1632,8 @@ Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* 
         logits = run_from(0, embed(tokens, &h), &h, last_only);  // the CPU, or a whole pass on the GPU
     } else if (on_gpu) {
         // Layers, final norm and unembedding in one GPU submission; the keys and values appended there.
-        run_rows(0, embed(tokens, &h, start), rb, &h, false, &logits, last_only);
+        const std::vector<int64_t> last = {T - 1};
+        run_rows(0, embed(tokens, &h, start), rb, &h, false, &logits, last_only ? &last : nullptr);
         if (cfg_.final_logit_softcap) {
             const float cap = static_cast<float>(*cfg_.final_logit_softcap);
             for (float& v : logits.data) v = cap * vm::tanh(v / cap);
@@ -1715,7 +1716,8 @@ Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& ca
                       [&slot](const std::string& n, Tensor& act) { *slot(n) = act; });
     Tensor logits;
     if (on_gpu) {
-        run_rows(layer, std::move(resid), rb, &h, false, &logits, true);
+        const std::vector<int64_t> row = {0};  // the one position
+        run_rows(layer, std::move(resid), rb, &h, false, &logits, &row);
         if (cfg_.final_logit_softcap) {
             const float cap = static_cast<float>(*cfg_.final_logit_softcap);
             for (float& v : logits.data) v = cap * vm::tanh(v / cap);
@@ -1742,7 +1744,14 @@ Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& ca
 
 std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* hooks,
                                           bool last_only) const {
+    return forward_cached(tokens, kb, hooks, last_only, nullptr);
+}
+
+std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* hooks,
+                                          bool last_only, const std::vector<std::vector<int64_t>>* pick) const {
     const int64_t L = cfg_.n_layers, n_seq = kb.size();
+    if (pick && std::ssize(*pick) != n_seq)
+        throw std::invalid_argument(std::format("forward_cached: {} row lists for a batch of {}", pick->size(), n_seq));
     if (std::ssize(tokens) != n_seq)
         throw std::invalid_argument(
             std::format("forward_cached: {} token lists for a batch of {}", tokens.size(), n_seq));
@@ -1773,6 +1782,23 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     std::vector<Tensor> out(static_cast<size_t>(n_seq));
     if (seq_of.empty()) return out;
     const int64_t S = std::ssize(seq_of), R = rb.rows();
+    // The rows unembedded, in order: each segment's picked rows, its last, or (none listed) every row.
+    std::vector<int64_t> logit_rows, logit_start, logit_n;  // per segment: where its logits start, and how many
+    for (int64_t sg = 0; sg < S; ++sg) {
+        logit_start.push_back(pick || last_only ? std::ssize(logit_rows) : rb.offset[sg]);
+        if (pick) {
+            for (int64_t p : (*pick)[static_cast<size_t>(seq_of[sg])]) {
+                if (p < 0 || p >= rb.len[sg])
+                    throw std::invalid_argument(std::format("forward_cached: row {} of a sequence given {} tokens", p,
+                                                            rb.len[sg]));
+                logit_rows.push_back(rb.offset[sg] + p);
+            }
+        } else if (last_only) {
+            logit_rows.push_back(rb.offset[sg] + rb.len[sg] - 1);
+        }
+        logit_n.push_back(pick || last_only ? std::ssize(logit_rows) - logit_start.back() : rb.len[sg]);
+    }
+    const bool some_rows = pick || last_only;
     const bool half = format_ == WeightFormat::fp16;  // as for one cache
     for (int64_t i : seq_of) {
         KVCache& c = kb.caches_[i];
@@ -1864,23 +1890,29 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         h.add_capture([&slot](const std::string& n) { return slot(n) != nullptr; },
                       [&slot](const std::string& n, Tensor& act) { *slot(n) = act; });
 
-    // Each sequence's rows of a (rows, width) tensor, (len, width).
-    auto seg_rows = [&](const Tensor& t, int64_t sg, bool last) {
-        const int64_t w = t.shape[1], r0 = rb.offset[sg] + (last ? rb.len[sg] - 1 : 0), n = last ? 1 : rb.len[sg];
+    // Segment sg's rows of the logits, or of the final-normed (rows, d_model) residual for them.
+    auto seg_logits = [&](const Tensor& t, int64_t sg) {
+        const int64_t w = t.shape[1], r0 = logit_start[sg], n = logit_n[sg];
         return Tensor({n, w}, std::vector<float>(t.ptr() + r0 * w, t.ptr() + (r0 + n) * w));
+    };
+    auto seg_final = [&](const Tensor& f, int64_t sg) {
+        const int64_t w = f.shape[1], n = logit_n[sg];
+        Tensor o({n, w});
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t r = some_rows ? logit_rows[static_cast<size_t>(logit_start[sg] + i)] : rb.offset[sg] + i;
+            std::copy_n(f.ptr() + r * w, w, o.ptr() + i * w);
+        }
+        return o;
     };
     Tensor x = embed_at(all, positions, &h);
     if (on_gpu) {
-        Tensor logits;  // each sequence's last row, or every row
-        run_rows(0, std::move(x), rb, &h, false, &logits, last_only);
+        Tensor logits;  // the rows asked for, or every row
+        run_rows(0, std::move(x), rb, &h, false, &logits, some_rows ? &logit_rows : nullptr);
         if (cfg_.final_logit_softcap) {
             const float cap = static_cast<float>(*cfg_.final_logit_softcap);
             for (float& v : logits.data) v = cap * vm::tanh(v / cap);
         }
-        for (int64_t sg = 0; sg < S; ++sg) {
-            const int64_t V = logits.shape[1], r0 = last_only ? sg : rb.offset[sg], n = last_only ? 1 : rb.len[sg];
-            out[seq_of[sg]] = Tensor({n, V}, std::vector<float>(logits.ptr() + r0 * V, logits.ptr() + (r0 + n) * V));
-        }
+        for (int64_t sg = 0; sg < S; ++sg) out[seq_of[sg]] = seg_logits(logits, sg);
         std::vector<int64_t> heads, dims;
         for (int64_t l = 0; l < L; ++l) {
             heads.push_back(layer_cfgs_[l].kv_heads());
@@ -1896,7 +1928,8 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         x = run_rows(0, std::move(x), rb, &h);
         Tensor f = final_norm(x);
         hook(&h, "hook_final", f);
-        for (int64_t sg = 0; sg < S; ++sg) out[seq_of[sg]] = logits_from_final(seg_rows(f, sg, last_only));
+        for (int64_t sg = 0; sg < S; ++sg)
+            out[seq_of[sg]] = logit_n[sg] ? logits_from_final(seg_final(f, sg)) : Tensor({0, cfg_.vocab_size});
         for (int64_t l = 0; l < L; ++l) {
             const Shape want{layer_cfgs_[l].kv_heads(), R, layer_cfgs_[l].head_dim()};
             if (new_k[l].shape != want || new_v[l].shape != want)

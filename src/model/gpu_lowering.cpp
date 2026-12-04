@@ -695,7 +695,7 @@ struct GpuBlocks {
 // hooks getting their activations through GpuBlocks::at. Otherwise (the CPU, or set_gpu_resident
 // false) Model::block, its linear layers still on the GPU if batch.gpu is set.
 Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows,
-                       Tensor* logits, bool logits_last_only) const {
+                       Tensor* logits, const std::vector<int64_t>* logit_rows) const {
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, S = std::ssize(batch.start);
     // Each segment's last row of a (rows, d) residual stream at `src`.
     auto lasts = [&](const float* src) {
@@ -849,26 +849,35 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             }
             if (!single_run) gb.run();
         }
-        int64_t logit_rows = 0;
+        int64_t n_logits = -1;  // rows unembedded, when this pass does it
         if (batch.kv && logits) {  // the final norm (every row, for hook_final) and the unembedding, in the same run
             const int fin =
                 gb.at("hook_final",
                       cfg_.norm_position == "post" ? cur : gb.norm("ln_final", cfg_, cur, detail::GpuKV::kFinal), d);
             int src = fin;
-            logit_rows = logits_last_only ? S : R;  // each segment's last row, or every row
-            if (logits_last_only && R > S) {
-                s.reserve(detail::GpuKV::kFinalLast, S * d);
-                for (int64_t sg = 0; sg < S; ++sg)
-                    s.copy(fin, detail::GpuKV::kFinalLast, d, (batch.offset[sg] + batch.len[sg] - 1) * d, sg * d);
+            n_logits = logit_rows ? std::ssize(*logit_rows) : R;  // the rows asked for, or every row
+            bool every = n_logits == R;  // the rows in order (e.g. one row each): unembed `fin` itself
+            for (int64_t i = 0; logit_rows && every && i < n_logits; ++i)
+                every = (*logit_rows)[static_cast<size_t>(i)] == i;
+            if (logit_rows && !every) {
+                s.reserve(detail::GpuKV::kFinalLast, std::max<int64_t>(1, n_logits) * d);
+                for (int64_t i = 0; i < n_logits; ++i) {
+                    const int64_t r = (*logit_rows)[static_cast<size_t>(i)];
+                    if (r < 0 || r >= R) throw std::logic_error("run_rows: a logit row outside the batch");
+                    s.copy(fin, detail::GpuKV::kFinalLast, d, r * d, i * d);
+                }
                 src = detail::GpuKV::kFinalLast;
             }
-            s.reserve(detail::GpuKV::kLogits, logit_rows * cfg_.vocab_size);
-            s.linear(src, detail::GpuKV::kLogits, logit_rows, unembed(), nullptr);
+            if (n_logits > 0) {
+                s.reserve(detail::GpuKV::kLogits, n_logits * cfg_.vocab_size);
+                s.linear(src, detail::GpuKV::kLogits, n_logits, unembed(), nullptr);
+            }
         }
         if (single_run) gb.run();
-        if (logit_rows) {
-            const float* lp = s.data(detail::GpuKV::kLogits);
-            *logits = Tensor({logit_rows, cfg_.vocab_size}, std::vector<float>(lp, lp + logit_rows * cfg_.vocab_size));
+        if (n_logits >= 0) {
+            const float* lp = n_logits ? s.data(detail::GpuKV::kLogits) : nullptr;
+            *logits = Tensor({n_logits, cfg_.vocab_size},
+                             n_logits ? std::vector<float>(lp, lp + n_logits * cfg_.vocab_size) : std::vector<float>{});
         }
         if (last_rows) return lasts(s.data(cur));  // only what the caller reads comes back
         x = Tensor({R, d});

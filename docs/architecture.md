@@ -15,7 +15,7 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
-| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
+| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); many prompts per pass (`batch.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 

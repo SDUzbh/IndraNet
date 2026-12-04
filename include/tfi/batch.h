@@ -1,0 +1,50 @@
+// Many prompts at once: run_batch stacks prompts of any lengths, without padding, into passes of up to
+// batching.max_rows rows (tfi/settings.h), so the weights are read once per pass instead of once per prompt, and
+// returns only what is asked for: the logits of every row, of the last, of chosen positions or none, and the
+// activations of chosen hook points at those rows. Each prompt's results are what a pass over it alone gives (forward,
+// run_with_cache), up to the rounding of the larger multiplies, and of the GPU's where the stacked pass goes there
+// and the single one would not (about 1e-3 relative with fp16 weights).
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "tfi/model.h"
+
+namespace tfi {
+
+// Which rows of each prompt a result keeps.
+enum class BatchRows {
+    all,        // every position, (T, ...)
+    last,       // the last position, (1, ...)
+    positions,  // BatchOptions::positions, in the order given, (n, ...)
+    none,       // nothing, (0, ...) (logits: no unembedding at all)
+};
+
+struct BatchOptions {
+    BatchRows logits = BatchRows::last;
+    // The hook points whose activations are kept for each prompt (null: none), at `capture_rows`. Not
+    // attn.hook_pattern (each prompt has its own; run_with_cache gives it), which the filter never sees.
+    NameFilter capture;
+    BatchRows capture_rows = BatchRows::all;
+    // Per prompt, the positions BatchRows::positions keeps: indices into the prompt, negative ones counting from its
+    // end (-1: the last token). Needed (one list per prompt) only if logits or capture_rows asks for positions.
+    std::vector<std::vector<int64_t>> positions;
+    // Run on each stacked pass, as Model::forward_cached's batched form runs them: activations hold every prompt of
+    // the pass, rows stacked in order (hook_q / hook_k / hook_v: (H, rows, D)); no hook_pattern.
+    const Hooks* hooks = nullptr;
+    // Rows per pass; 0: the setting batching.max_rows (with every row's logits, fewer: batching.logits_bytes). A
+    // longer prompt runs alone.
+    int64_t max_rows = 0;
+};
+
+struct BatchResult {
+    std::vector<Tensor> logits;                // per prompt: (rows kept, vocab)
+    std::vector<ActivationCache> activations;  // per prompt: each captured hook point at the rows kept
+};
+
+// The prompts' logits and activations, each prompt in its own position 0.., stacked into as few passes as
+// max_rows allows (in order). A prompt may not be empty.
+BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const BatchOptions& opt = {});
+
+}  // namespace tfi

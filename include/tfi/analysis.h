@@ -57,6 +57,19 @@ std::vector<std::string> dla_hook_points(const Model& model);
 DLAResult direct_logit_attribution_from(const Model& model, const ActivationCache& cache, int64_t row, int64_t target,
                                         int64_t other = -1);
 
+// --- over many prompts at once ---------------------------------------------------------
+// logit_lens and direct_logit_attribution of each prompt i at position pos[i] (negative: from its end), with
+// target[i] and other[i] (empty: -1 for every prompt; one value: the same for every prompt). The prompts run
+// stacked (run_batch, tfi/batch.h), keeping only the hook points and the rows these need; each result is the
+// single-prompt call's, up to rounding.
+std::vector<std::vector<LensEntry>> logit_lens_batch(const Model& model, const std::vector<Tokens>& prompts,
+                                                     const std::vector<int64_t>& pos,
+                                                     const std::vector<int64_t>& target = {}, int64_t k = 5);
+std::vector<DLAResult> direct_logit_attribution_batch(const Model& model, const std::vector<Tokens>& prompts,
+                                                      const std::vector<int64_t>& pos,
+                                                      const std::vector<int64_t>& target,
+                                                      const std::vector<int64_t>& other = {});
+
 // --- attention-head pattern scores ------------------------------------------------------
 // Averaged over random sequences made of a segment repeated twice, at queries in the repeat.
 struct TwoHop {

@@ -10,6 +10,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -20,6 +21,7 @@
 #include "analysis/lens.h"
 #include "analysis/testing.h"
 #include "backend/backend.h"
+#include "tfi/batch.h"
 #include "backend/chunks.h"
 #include "core/gemm.h"
 #include "model/ops.h"
@@ -325,6 +327,70 @@ DLAResult direct_logit_attribution(const Model& m, const Tokens& tokens, int64_t
     ActivationCache cache;
     m.run_with_cache(tokens, cache, only(std::set<std::string>(points.begin(), points.end())));
     return direct_logit_attribution_from(m, cache, pos, target, other);
+}
+
+// --- over many prompts at once ---------------------------------------------------------
+
+namespace {
+// Value i of a per-prompt list given as none (`fill`), one value for all, or one per prompt.
+int64_t per_prompt(const std::vector<int64_t>& v, size_t i, size_t n, int64_t fill, const char* what) {
+    if (v.empty()) return fill;
+    if (v.size() == 1) return v[0];
+    if (v.size() != n) throw std::invalid_argument(std::format("{}: {} values for {} prompts", what, v.size(), n));
+    return v[i];
+}
+
+// The activations at hook points `points`, at each prompt's position pos[i] (one row each), the prompts stacked.
+std::vector<ActivationCache> rows_at(const Model& m, const std::vector<Tokens>& prompts,
+                                     const std::vector<int64_t>& pos, const std::vector<std::string>& points,
+                                     const char* what) {
+    const size_t n = prompts.size();
+    BatchOptions o;
+    o.logits = BatchRows::none;
+    o.capture_rows = BatchRows::positions;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t p = per_prompt(pos, i, n, -1, what), T = std::ssize(prompts[i]);
+        check_pos(prompts[i], p < 0 ? p + T : p);
+        o.positions.push_back({p});
+    }
+    auto wanted = std::make_shared<std::set<std::string>>(points.begin(), points.end());
+    o.capture = [wanted](const std::string& name) { return wanted->contains(name); };
+    return run_batch(m, prompts, o).activations;
+}
+}  // namespace
+
+std::vector<std::vector<LensEntry>> logit_lens_batch(const Model& m, const std::vector<Tokens>& prompts,
+                                                     const std::vector<int64_t>& pos, const std::vector<int64_t>& target,
+                                                     int64_t k) {
+    const size_t n = prompts.size();
+    for (size_t i = 0; i < n; ++i)
+        if (const int64_t t = per_prompt(target, i, n, -1, "logit_lens_batch"); t >= 0) check_token(m, t, "target");
+    const std::vector<ActivationCache> acts = rows_at(m, prompts, pos, lens_hook_points(m), "logit_lens_batch");
+    std::vector<std::vector<LensEntry>> out;
+    for (size_t i = 0; i < n; ++i)
+        out.push_back(logit_lens_from(m, acts[i], 0, per_prompt(target, i, n, -1, "logit_lens_batch"), k));
+    return out;
+}
+
+std::vector<DLAResult> direct_logit_attribution_batch(const Model& m, const std::vector<Tokens>& prompts,
+                                                      const std::vector<int64_t>& pos, const std::vector<int64_t>& target,
+                                                      const std::vector<int64_t>& other) {
+    check_dla_model(m);
+    const size_t n = prompts.size();
+    if (target.empty()) throw std::invalid_argument("direct_logit_attribution_batch: no target");
+    for (size_t i = 0; i < n; ++i) {
+        check_token(m, per_prompt(target, i, n, -1, "direct_logit_attribution_batch"), "target");
+        if (const int64_t o = per_prompt(other, i, n, -1, "direct_logit_attribution_batch"); o >= 0)
+            check_token(m, o, "other");
+    }
+    const std::vector<ActivationCache> acts =
+        rows_at(m, prompts, pos, dla_hook_points(m), "direct_logit_attribution_batch");
+    std::vector<DLAResult> out;
+    for (size_t i = 0; i < n; ++i)
+        out.push_back(direct_logit_attribution_from(m, acts[i], 0,
+                                                    per_prompt(target, i, n, -1, "direct_logit_attribution_batch"),
+                                                    per_prompt(other, i, n, -1, "direct_logit_attribution_batch")));
+    return out;
 }
 
 // --- head pattern scores --------------------------------------------------------------

@@ -21,6 +21,7 @@ included. macOS builds need macOS 26 or newer and its SDK (Xcode 26).
 
 ```cpp
 #include "tfi/analysis.h"
+#include "tfi/batch.h"
 #include "tfi/generate.h"
 #include "tfi/runtime.h"
 using namespace tfi;
@@ -48,6 +49,11 @@ PatchResult mix = mixed_patch_heads(m, clean, corrupt, 4, 3, 9, /*verify=*/10, /
 KVCache kv;                                                  // keys and values of the positions so far
 Tensor first = m.forward_cached(t, kv);                      // = forward(t); kv now holds 5 positions
 Tensor next = m.forward_cached({8}, kv);                     // only the new row: = forward(t + {8})'s last
+
+BatchOptions bo;                                             // tfi/batch.h: many prompts, stacked into passes of
+bo.capture = [](const std::string& n) { return n == "blocks.1.hook_resid_post"; };  // batching.max_rows rows
+bo.capture_rows = BatchRows::last;                           // logits and captures: all, last, positions or none
+BatchResult br = run_batch(m, prompts, bo);                  // br.logits[i] (1, vocab), br.activations[i]
 
 GenerateOptions opt;                                         // tfi/generate.h
 opt.max_new_tokens = 20;
@@ -133,6 +139,8 @@ tfi.generate(m, t + new + more, prompt_cache=pc)
 cache = tfi.KVCache()                      # step by step: forward_cached runs only the new tokens
 logits = m.forward_cached(t, cache)
 logits = m.forward_cached([mary], cache)   # (1, vocab); hooks see the new rows
+logits, acts = m.run_batch(prompts, names=["blocks.9.hook_resid_post"], rows="last")  # many prompts (lists
+                                           # or strings) per pass: last-row logits, each prompt's activations
 ```
 
 The functions mirror the C++ API (`logit_lens`, `head_scores`, `patch`, `metric_gradients`,

@@ -16,6 +16,10 @@
     "ablation_batch_rows": 256,
     "gradient_batch_rows": 256
   },
+  "batching": {
+    "max_rows": 1024,
+    "logits_bytes": 335544320
+  },
   "gpu": {
     "chunk_flops": 1.5e+12,
     "commit_linears": 8,

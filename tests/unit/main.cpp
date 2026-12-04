@@ -92,6 +92,8 @@ int main(int argc, char** argv) {
         run("analysis", "KV cache: forward_cached = forward, hooks, copies: " + name, [&] { test_forward_cached(m); });
         run("analysis", "KV batch: several sequences in one pass = each alone: " + name,
             [&] { test_forward_cached_batch(m); });
+        run("analysis", "run_batch = each prompt alone: logits and captures at all, last, chosen rows: " + name,
+            [&] { test_run_batch(m); });
         run("analysis", "generate_batch = generate on each, per-sequence hooks, traces: " + name,
             [&] { test_generate_batch(m); });
         run("analysis", "generate: greedy = argmax, stops, hooks, sampling: " + name, [&] { test_generate(m); });

@@ -311,6 +311,60 @@ def test_kv_cache(tfi, tmp_path):
         m.forward_cached([], c)
 
 
+def test_run_batch(tfi, tmp_path):
+    _, path = exported(tmp_path, n_kv_heads=2)
+    m = tfi.Model.load(str(path))
+    prompts = [TOKENS, [3, 8, 1], CORRUPT + [4, 4], [6]]
+    names = ["blocks.0.attn.hook_k", "blocks.1.hook_resid_post"]
+    want = [m.run_with_cache(p, names=names) for p in prompts]
+    # Every row, two passes of at most 12 rows.
+    logits, acts = m.run_batch(prompts, logits="all", names=names, max_rows=12)
+    assert len(logits) == len(acts) == len(prompts)
+    for (wl, wc), got, a in zip(want, logits, acts):
+        np.testing.assert_allclose(got, wl, rtol=1e-4, atol=1e-5)
+        assert set(a) == set(names)
+        for n in names:
+            np.testing.assert_allclose(a[n], wc[n], rtol=1e-4, atol=1e-5)
+    # The defaults: last row's logits, nothing captured.
+    logits, acts = m.run_batch(prompts)
+    for (wl, _), got, a in zip(want, logits, acts):
+        np.testing.assert_allclose(got, wl[-1:], rtol=1e-4, atol=1e-5)
+        assert a == {}
+    # Chosen positions (negative from the end); no logits; strings are tokenized.
+    pos = [[0, -1], [1], [-2], [0, 0]]
+    logits, acts = m.run_batch(prompts, logits="none", names=names, rows="positions", positions=pos)
+    for (_, wc), got, a, p in zip(want, logits, acts, pos):
+        assert got.shape == (0, m.vocab_size)
+        np.testing.assert_allclose(a["blocks.1.hook_resid_post"], wc["blocks.1.hook_resid_post"][p], rtol=1e-4,
+                                   atol=1e-5)
+        np.testing.assert_allclose(a["blocks.0.attn.hook_k"], wc["blocks.0.attn.hook_k"][:, p], rtol=1e-4, atol=1e-5)
+    # A hook on the stacked pass.
+    def zero(a, name):
+        a[:] = 0
+
+    logits, _ = m.run_batch(prompts, logits="all", hooks={"blocks.0.hook_mlp_out": zero})
+    for p, got in zip(prompts, logits):
+        np.testing.assert_allclose(got, m.forward(p, hooks={"blocks.0.hook_mlp_out": zero}), rtol=1e-4, atol=1e-5)
+    with pytest.raises(ValueError):
+        m.run_batch(prompts, logits="first")
+    with pytest.raises(ValueError):
+        m.run_batch(prompts, logits="positions")  # no positions
+    with pytest.raises(ValueError):
+        m.run_batch([[1], []])
+    # The logit lens and DLA over prompt lists = one prompt at a time.
+    lens = tfi.logit_lens_batch(m, prompts, pos=[-1, 1, 3, 0], target=7, k=3)
+    dla = tfi.direct_logit_attribution_batch(m, prompts, pos=-1, target=[7, 8, 9, 10], other=3)
+    for i, p in enumerate(prompts):
+        want = tfi.logit_lens(m, p, pos=[-1, 1, 3, 0][i], target=7, k=3)
+        assert len(lens[i]) == len(want)
+        for a, b in zip(lens[i], want):
+            assert a["stage"] == b["stage"] and a["target_rank"] == b["target_rank"]
+            np.testing.assert_allclose(a["target_prob"], b["target_prob"], rtol=1e-4, atol=1e-6)
+        d = tfi.direct_logit_attribution(m, p, pos=-1, target=7 + i, other=3)
+        assert dla[i]["labels"] == d["labels"]
+        np.testing.assert_allclose(dla[i]["values"], d["values"], rtol=1e-4, atol=1e-5)
+
+
 def test_kv_cache_clamped(tfi, tmp_path):
     """An fp16 cache counts the keys and values it cut off at fp16's limit; generate warns about them."""
     _, path = exported(tmp_path)

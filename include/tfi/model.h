@@ -207,6 +207,10 @@ class Model {
     // rules as forward_cached, the batch keeping every sequence's keys and values there.
     std::vector<Tensor> forward_cached(const std::vector<Tokens>& tokens, KVBatch& batch, const Hooks* hooks = nullptr,
                                        bool last_only = false) const;
+    // Internal (run_batch, tfi/batch.h): the same, unembedding only rows (*pick)[i] of sequence i (indices into
+    // tokens[i], in the order given; none: no logits, (0, vocab)), or as last_only says when pick is null.
+    std::vector<Tensor> forward_cached(const std::vector<Tokens>& tokens, KVBatch& batch, const Hooks* hooks,
+                                       bool last_only, const std::vector<std::vector<int64_t>>* pick) const;
     // Internal, for speculative decoding: position `pos` (< cache.size()) computed again from block `layer`
     // on, `resid` (1, d_model) being its input to that block (what blocks.<layer>.hook_resid_pre sees).
     // Blocks before `layer` keep the keys and values the cache has at `pos`; later blocks get new ones
@@ -364,10 +368,10 @@ class Model {
     // Blocks layer..n_layers-1 of a batched pass; returns the residual stream after the last one:
     // every row, or with last_rows only each segment's last row, (segments, d_model). With a KV cache on
     // the GPU (batch.kv) and `logits`, the final norm (hook_final, every row) and the unembedding (of the
-    // last row only with logits_last_only) run in the same GPU submission, into *logits, before any final
-    // softcap.
+    // rows listed in logit_rows, in that order, or of every row without it) run in the same GPU submission, into
+    // *logits, before any final softcap.
     Tensor run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows = false,
-                    Tensor* logits = nullptr, bool logits_last_only = false) const;
+                    Tensor* logits = nullptr, const std::vector<int64_t>* logit_rows = nullptr) const;
     Tensor mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const;
     Tensor block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch = nullptr) const;
     Tensor positional_embedding(int64_t start, int64_t T) const;                  // positions start..start+T-1

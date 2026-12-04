@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "tfi/analysis.h"
+#include "tfi/batch.h"
 #include "tfi/generate.h"
 #include "tfi/jlens.h"
 #include "tfi/model.h"
@@ -85,6 +86,21 @@ NameFilter names_filter(const Model& m, const std::optional<std::vector<std::str
             throw std::invalid_argument(std::format("no hook point named '{}' (Model.hook_names() lists them)", n));
     auto wanted = std::make_shared<std::set<std::string>>(names->begin(), names->end());
     return [wanted](const std::string& n) { return wanted->count(n) > 0; };
+}
+
+// None, an int (one value for all) or a list of ints (one per prompt).
+std::vector<int64_t> int_list(nb::handle v) {
+    if (v.is_none()) return {};
+    if (nb::isinstance<nb::int_>(v)) return {nb::cast<int64_t>(v)};
+    return nb::cast<std::vector<int64_t>>(v);
+}
+
+BatchRows batch_rows(const std::string& s, const char* what) {
+    if (s == "all") return BatchRows::all;
+    if (s == "last") return BatchRows::last;
+    if (s == "positions") return BatchRows::positions;
+    if (s == "none") return BatchRows::none;
+    throw std::invalid_argument(std::format("{} must be 'all', 'last', 'positions' or 'none', got '{}'", what, s));
 }
 
 // A RuntimeWarning for each way limited precision may have changed the result, as the CLI's warnings. Its notes, where
@@ -476,6 +492,47 @@ NB_MODULE(_tfi, mod) {
             "tokens"_a, "names"_a = nb::none(), "hooks"_a = nb::none(), "captures"_a = nb::none(),
             "(logits, {hook name: activation}) for the named hook points (all when names is None).")
         .def(
+            "run_batch",
+            [](const Model& m, const nb::list& prompts, const std::string& logits,
+               std::optional<std::vector<std::string>> names, const std::string& rows,
+               std::optional<std::vector<std::vector<int64_t>>> positions, std::optional<nb::dict> hooks,
+               int64_t max_rows) {
+                std::vector<Tokens> toks;
+                for (nb::handle p : prompts) {
+                    if (nb::isinstance<nb::str>(p)) {
+                        const std::string text = nb::cast<std::string>(p);
+                        nb::gil_scoped_release release;
+                        toks.push_back(m.tokenize(text));
+                    } else {
+                        toks.push_back(nb::cast<Tokens>(p));
+                    }
+                }
+                BatchOptions o;
+                o.logits = batch_rows(logits, "logits");
+                o.capture_rows = batch_rows(rows, "rows");
+                if (names) o.capture = names_filter(m, names);
+                if (positions) o.positions = std::move(*positions);
+                o.max_rows = max_rows;
+                std::optional<Hooks> h = python_hooks(m, hooks);
+                if (h) o.hooks = &*h;
+                BatchResult r;
+                {
+                    nb::gil_scoped_release release;
+                    r = run_batch(m, toks, o);
+                }
+                nb::list lg, acts;
+                for (Tensor& t : r.logits) lg.append(to_numpy(std::move(t)));
+                for (ActivationCache& c : r.activations) acts.append(cache_to_dict(std::move(c)));
+                return nb::make_tuple(lg, acts);
+            },
+            "prompts"_a, "logits"_a = "last", "names"_a = nb::none(), "rows"_a = "all", "positions"_a = nb::none(),
+            "hooks"_a = nb::none(), "max_rows"_a = 0,
+            "Many prompts (token lists or strings) in as few passes as batching.max_rows allows, each in its own "
+            "positions 0..: ([logits per prompt], [{hook name: activation} per prompt]). logits and rows choose the "
+            "rows kept of the logits and of the activations of the hook points in names: 'all', 'last', 'positions' "
+            "(positions: one list per prompt, negative from the end) or 'none'. Each prompt's results are its own "
+            "pass's, up to rounding. hooks see the stacked passes (rows of every prompt; no hook_pattern).")
+        .def(
             "embed",
             [](const Model& m, const Tokens& tokens) {
                 Tensor t;
@@ -723,6 +780,24 @@ NB_MODULE(_tfi, mod) {
         "The residual stream after every sublayer decoded at pos with the final norm and unembedding.");
 
     mod.def(
+        "logit_lens_batch",
+        [](const Model& m, const std::vector<Tokens>& prompts, nb::object pos, nb::object target, int64_t k) {
+            const std::vector<int64_t> p = int_list(pos), tg = int_list(target);
+            std::vector<std::vector<LensEntry>> entries;
+            {
+                nb::gil_scoped_release release;
+                entries = logit_lens_batch(m, prompts, p, tg, k);
+            }
+            nb::list out;
+            for (size_t i = 0; i < entries.size(); ++i)
+                out.append(lens_list(entries[i], tg.empty() ? -1 : tg.size() == 1 ? tg[0] : tg[i]));
+            return out;
+        },
+        "model"_a, "prompts"_a, "pos"_a = -1, "target"_a = nb::none(), "k"_a = 5,
+        "logit_lens for many prompts in stacked passes: pos and target are one value for all or a list per prompt "
+        "(pos negative from each prompt's end). A list of logit_lens results.");
+
+    mod.def(
         "lens_grid",
         [](const Model& m, const Tokens& tokens, int64_t k) {
             const auto stages = lens_stages(m);
@@ -793,6 +868,31 @@ NB_MODULE(_tfi, mod) {
         },
         "model"_a, "tokens"_a, "pos"_a, "target"_a, "other"_a = -1,
         "The logit difference split into embeddings, heads, MLPs and norm bias; values sum to 'actual'.");
+
+    mod.def(
+        "direct_logit_attribution_batch",
+        [](const Model& m, const std::vector<Tokens>& prompts, nb::object pos, nb::object target, nb::object other) {
+            const std::vector<int64_t> p = int_list(pos), tg = int_list(target), ot = int_list(other);
+            std::vector<DLAResult> rs;
+            {
+                nb::gil_scoped_release release;
+                rs = direct_logit_attribution_batch(m, prompts, p, tg, ot);
+            }
+            nb::list out;
+            for (DLAResult& r : rs) {
+                nb::dict d;
+                d["labels"] = r.labels;
+                const size_t n = r.values.size();
+                d["values"] = to_numpy(std::move(r.values), {n});
+                d["sum"] = r.sum;
+                d["actual"] = r.actual;
+                out.append(d);
+            }
+            return out;
+        },
+        "model"_a, "prompts"_a, "pos"_a, "target"_a, "other"_a = nb::none(),
+        "direct_logit_attribution for many prompts in stacked passes: pos, target and other are one value for all "
+        "or a list per prompt. A list of its dicts.");
 
     mod.def(
         "head_scores",

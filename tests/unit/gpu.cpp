@@ -1784,7 +1784,7 @@ void test_gpu_wide_heads() {
     }
 }
 
-// forward_cached and generate on the GPU: GPU-only mode, where every cached step runs there,
+// forward_cached, run_batch and generate on the GPU: GPU-only mode, where every cached step runs there,
 // and both mode with chunks of 2 rows or more on the GPU.
 void test_gpu_forward_cached(const Model& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
@@ -1795,6 +1795,7 @@ void test_gpu_forward_cached(const Model& m) {
     set_device(Device::Gpu);
     test_forward_cached(m);
     test_forward_cached_batch(m);
+    test_run_batch(m);  // picked rows unembedded on the GPU
     test_generate(m);
     test_generate_trace(m);
     test_generate_prompt_cache(m, random_model(m.cfg(), 43));  // the cache's GPU copy moves between calls
@@ -1806,6 +1807,7 @@ void test_gpu_forward_cached(const Model& m) {
     detail::set_gpu_min_rows(2);
     test_forward_cached(m);
     test_forward_cached_batch(m);
+    test_run_batch(m);
     test_runtime_mispredictions(m);  // passes of several tokens on the GPU, single tokens computed again on the CPU
     detail::set_gpu_min_rows(0);
 }

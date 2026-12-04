@@ -79,6 +79,13 @@ In C++, `tfi/settings.h`: `settings()`, `setting(key)`, `set_setting(key, value)
 | `patching.ablation_batch_rows` | 256 | 1 to 1e+09 | Rows stacked into one pass by ablation and reference means. Builds without a BLAS use 1. |
 | `patching.gradient_batch_rows` | 256 | 1 to 1e+09 | The most rows stacked into one gradient run by attribution patching (it aims for 8 batches, each at least a GPU batch). |
 
+### batching
+
+| Key | Default | Range | What it does |
+|---|---|---|---|
+| `batching.max_rows` | 1024 | 1 to 1e+09 | run_batch (tfi/batch.h) stacks prompts into passes of up to this many rows; a longer prompt runs alone. |
+| `batching.logits_bytes` | 335544320 | 1 to 1e+15 | ... and, keeping every row's logits, of at most this many bytes of them (rows x vocabulary x 4). |
+
 ### gpu
 
 | Key | Default | Range | What it does |

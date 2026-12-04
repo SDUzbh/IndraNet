@@ -39,6 +39,10 @@
     X(gradient_batch_rows, "patching.gradient_batch_rows", true, 256, 1, 1e9,                                         \
       "The most rows stacked into one gradient run by attribution patching (it aims for 8 batches, each at least "    \
       "a GPU batch).")                                                                                                \
+    X(batch_max_rows, "batching.max_rows", true, 1024, 1, 1e9,                                                        \
+      "run_batch (tfi/batch.h) stacks prompts into passes of up to this many rows; a longer prompt runs alone.")      \
+    X(batch_logits_bytes, "batching.logits_bytes", true, 335544320, 1, 1e15,                                          \
+      "... and, keeping every row's logits, of at most this many bytes of them (rows x vocabulary x 4).")             \
     X(chunk_flops, "gpu.chunk_flops", false, 1.5e12, 1, 1e18,                                                       \
       "GPU work goes in chunks of at most this many floating-point operations (about 0.25 s on an M5 Pro); a "        \
       "failed chunk runs again on its own.")                                                                          \

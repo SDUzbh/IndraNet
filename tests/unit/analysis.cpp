@@ -695,6 +695,111 @@ void test_forward_cached_batch(const Model& m) {
     CHECK_THROWS(m.forward_cached({Tokens{1}}, b2));  // one token list per sequence
 }
 
+// run_batch: prompts of different lengths stacked into passes of at most max_rows rows (here 10: [7, 3], [12]
+// alone, [1, 9]), each prompt's logits and activations = its own pass's, at every row, the last, chosen positions or
+// none; hooks run on the stacked passes; bad arguments refused; the logit lens and DLA over prompt lists.
+void test_run_batch(const Model& m) {
+    const std::vector<Tokens> prompts = {seq(7, 101), seq(3, 102), seq(12, 103), seq(1, 104), seq(9, 105)};
+    const std::vector<std::vector<int64_t>> where = {{0, -1, 3}, {2}, {-1, 0, 5, 5}, {0}, {}};
+    const int64_t V = m.cfg().vocab_size;
+    // Rows `pos` of a (T, ...) or, heads first, (H, T, D) activation.
+    auto pick = [](const Tensor& a, std::vector<int64_t> pos, bool heads) {
+        const int64_t T = heads ? a.shape[1] : a.shape[0];
+        for (int64_t& p : pos) p = p < 0 ? p + T : p;
+        Shape s = a.shape;
+        s[heads ? 1 : 0] = std::ssize(pos);
+        Tensor out(s);
+        const int64_t H = heads ? a.shape[0] : 1, w = a.numel() / (H * T);
+        for (int64_t h = 0; h < H; ++h)
+            for (size_t i = 0; i < pos.size(); ++i)
+                std::copy_n(a.ptr() + (h * T + pos[i]) * w, w, out.ptr() + (h * std::ssize(pos) + static_cast<int64_t>(i)) * w);
+        return out;
+    };
+    const std::vector<std::string> names = {"hook_embed", "blocks.0.attn.hook_k", "blocks.0.attn.hook_z",
+                                            "blocks.1.hook_resid_post", "hook_final"};
+    std::vector<Tensor> full;
+    std::vector<ActivationCache> caches;
+    for (const Tokens& p : prompts) {
+        ActivationCache c;
+        full.push_back(m.run_with_cache(p, c));
+        caches.push_back(std::move(c));
+    }
+    BatchOptions o;
+    o.max_rows = 10;
+    o.positions = where;
+    o.capture = [&](const std::string& n) {
+        return std::ranges::find(names, n) != names.end() || n == "blocks.0.attn.hook_pattern";
+    };
+    for (BatchRows rows : {BatchRows::all, BatchRows::last, BatchRows::positions, BatchRows::none}) {
+        o.logits = rows;
+        o.capture_rows = rows;
+        const BatchResult r = run_batch(m, prompts, o);
+        CHECK(r.logits.size() == prompts.size() && r.activations.size() == prompts.size());
+        for (size_t i = 0; i < prompts.size() && r.logits.size() == prompts.size(); ++i) {
+            const int64_t T = std::ssize(prompts[i]);
+            const std::vector<int64_t> pos = rows == BatchRows::all    ? [&] {
+                std::vector<int64_t> a;
+                for (int64_t t = 0; t < T; ++t) a.push_back(t);
+                return a;
+            }()
+                                             : rows == BatchRows::last ? std::vector<int64_t>{T - 1}
+                                             : rows == BatchRows::positions ? where[i]
+                                                                            : std::vector<int64_t>{};
+            if (rows == BatchRows::none) CHECK(r.logits[i].shape == (Shape{0, V}));
+            else check_close(r.logits[i], pick(full[i], pos, false));
+            CHECK(r.activations[i].size() == names.size());  // not hook_pattern
+            for (const std::string& n : names) {
+                CHECK(r.activations[i].contains(n));
+                if (r.activations[i].contains(n))
+                    check_close(r.activations[i].at(n), pick(caches[i].at(n), pos, n.ends_with("hook_k")));
+            }
+        }
+    }
+    // A hook on the stacked passes: zeroing block 0's MLP output, = each prompt's pass with the same hook.
+    Hooks zero;
+    zero.add("blocks.0.hook_mlp_out", [](const std::string&, Tensor& a) { std::ranges::fill(a.data, 0.f); });
+    BatchOptions z;
+    z.logits = BatchRows::all;
+    z.hooks = &zero;
+    const BatchResult zr = run_batch(m, prompts, z);  // the default max_rows: one pass
+    for (size_t i = 0; i < prompts.size(); ++i) check_close(zr.logits[i], m.forward(prompts[i], &zero));
+    BatchOptions bad;
+    bad.logits = BatchRows::positions;
+    CHECK_THROWS(run_batch(m, prompts, bad));                       // no positions
+    bad.positions = {{0}, {3}, {0}, {0}, {0}};                      // prompt 1 has 3 tokens
+    CHECK_THROWS(run_batch(m, prompts, bad));
+    CHECK_THROWS(run_batch(m, {Tokens{1}, Tokens{}}));               // an empty prompt
+    CHECK(run_batch(m, {}).logits.empty());
+
+    // The logit lens and DLA over the prompt list = one prompt at a time.
+    const std::vector<int64_t> at = {3, -1, 11, 0, -2}, target = {1, 2, 3, 4, 5};
+    const std::vector<std::vector<LensEntry>> lenses = logit_lens_batch(m, prompts, at, target, 3);
+    bool post = m.cfg().norm_position == "post";
+    for (int64_t l = 0; l < m.cfg().n_layers; ++l) post = post || m.layer_cfg(l).norm_position == "post";
+    std::vector<DLAResult> dlas;
+    if (post) CHECK_THROWS(direct_logit_attribution_batch(m, prompts, at, target, {7}));
+    else dlas = direct_logit_attribution_batch(m, prompts, at, target, {7});
+    CHECK(lenses.size() == prompts.size());
+    for (size_t i = 0; i < prompts.size() && lenses.size() == prompts.size(); ++i) {
+        const int64_t p = at[i] < 0 ? at[i] + std::ssize(prompts[i]) : at[i];
+        const std::vector<LensEntry> want = logit_lens(m, prompts[i], p, target[i], 3);
+        CHECK(lenses[i].size() == want.size());
+        for (size_t s = 0; s < want.size() && lenses[i].size() == want.size(); ++s) {
+            CHECK(lenses[i][s].stage == want[s].stage);
+            CHECK(lenses[i][s].target_rank == want[s].target_rank);
+            CHECK_NEAR(lenses[i][s].target_prob, want[s].target_prob, 1e-4 + g_half_tol);
+            CHECK_NEAR(lenses[i][s].top_probs[0], want[s].top_probs[0], 1e-4 + g_half_tol);
+        }
+        if (post) continue;
+        const DLAResult d = direct_logit_attribution(m, prompts[i], p, target[i], 7);
+        CHECK(dlas[i].labels == d.labels);
+        check_close(Tensor({1, std::ssize(d.values)}, dlas[i].values), Tensor({1, std::ssize(d.values)}, d.values));
+        CHECK_NEAR(dlas[i].actual, d.actual, 1e-4 * std::max(1.f, std::fabs(d.actual)) + g_half_tol);
+    }
+    CHECK_THROWS(logit_lens_batch(m, prompts, {0, 0}));  // a position list of the wrong length
+    CHECK_THROWS(logit_lens_batch(m, prompts, {-8}));    // prompt 1 has 3 tokens
+}
+
 // generate_batch = generate() on each prompt (seed + i), hooks reaching only their sequence, early
 // stoppers sitting out, traces as generate()'s; bad arguments refused.
 void test_generate_batch(const Model& m) {
