@@ -680,7 +680,8 @@ void test_gpu_single_pass(const Model& m, int64_t T) {
     for (const auto& [name, w] : m.weights())
         if (w.dim() == 2 && name.starts_with("blocks.")) weights += static_cast<double>(w.numel());
     const int64_t L = m.cfg().n_layers;
-    if (!detail::single_pass_on_gpu(T, L, weights / static_cast<double>(L), true, detail::gpu_min_rows(),
+    if (!detail::single_pass_on_gpu(T, L, weights / static_cast<double>(L), true,
+                                    detail::gpu_rows(m, m.weight_format() == WeightFormat::fp16),
                                     detail::gpu_min_work())) {
         ActivationCache both;
         Tensor both_edited;
@@ -1625,6 +1626,25 @@ void test_single_pass_rule() {
     CHECK(single_pass_on_gpu(5000, 24, l, false, rows, work));  // enough work to start the GPU
     CHECK(!single_pass_on_gpu(4, 0, l, true, rows, work));      // no blocks to run
     CHECK(single_pass_on_gpu(1, 2, 1e3, false, 1, 0));          // GPU-only: everything
+}
+
+// The rows from which a model's passes use the GPU: gpu_min_rows for small layers, fewer where the rows x one
+// layer's weights reach placement.gpu_row_work_fp16 / _fp32.
+void test_gpu_rows_rule() {
+    const Model m = random_model(tiny(), 3);
+    const double per_layer = detail::block_weights_per_layer(m);
+    CHECK(per_layer > 0 && per_layer * 256 < setting("placement.gpu_row_work_fp16"));
+    CHECK(detail::gpu_rows(m, true) == 256 && detail::gpu_rows(m, false) == 256);  // small layers: gpu_min_rows
+    set_setting("placement.gpu_row_work_fp16", 9.5 * per_layer);
+    set_setting("placement.gpu_row_work_fp32", 40.5 * per_layer);
+    CHECK(detail::gpu_rows(m, true) == 10 && detail::gpu_rows(m, false) == 41);
+    set_setting("placement.gpu_min_rows", 20);  // still the most
+    CHECK(detail::gpu_rows(m, true) == 10 && detail::gpu_rows(m, false) == 20);
+    set_setting("placement.gpu_row_work_fp16", 0);
+    CHECK(detail::gpu_rows(m, true) == 1);
+    for (const char* k : {"placement.gpu_min_rows", "placement.gpu_row_work_fp16", "placement.gpu_row_work_fp32"})
+        reset_setting(k);
+    CHECK(detail::gpu_rows(m, true) == 256);
 }
 
 // One control for where computations run: Cpu, Both (sizes decide), Gpu (no thresholds, no CPU

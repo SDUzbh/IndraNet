@@ -2,6 +2,9 @@
   "schema": 1,
   "placement": {
     "gpu_min_rows": 256,
+    "gpu_row_work_fp16": 1e+09,
+    "gpu_row_work_fp32": 1e+09,
+    "gpu_unembed_rows_fp32": 1000000000,
     "gpu_min_work": 6e+10,
     "single_pass_layer_weights": 3e+06,
     "single_pass_row_work": 5e+07,

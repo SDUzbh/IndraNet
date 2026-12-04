@@ -356,6 +356,8 @@ Model::Model(ModelConfig cfg, std::map<std::string, Weight> weights, WeightForma
 void Model::check_shapes() {
     (void)detail::knob(detail::Knob::threads);  // reads the settings' files here, so that a bad one is an error now
     cfg_.validate();
+    for (const auto& [name, w] : w_)
+        if (w.dim() == 2 && name.starts_with("blocks.")) block_weights_ += static_cast<double>(w.numel());
     for (int64_t i = 0; i < cfg_.n_layers; ++i) layer_cfgs_.push_back(cfg_.layer_config(i));
     for (int64_t i = 0; i < cfg_.n_layers; ++i)
         for (const char* suffix : kHookSuffix) hook_names_.push_back(layer_prefix(i) + suffix);
@@ -728,7 +730,7 @@ Tensor project(const Model& m, const Tensor& x, const std::string& weight_name, 
                const detail::RowBatch* batch) {
     const Weight& W = m.weight(weight_name);
     const Weight* b = m.weight_or_null(bias_name);
-    if (detail::linear_on_gpu(batch, x)) return batch->gpu->linear(x, W, b, batch->fp16);
+    if (detail::linear_on_gpu(m, batch, x)) return batch->gpu->linear(x, W, b, batch->fp16);
     return linear(x, W, b);
 }
 
@@ -742,7 +744,7 @@ std::vector<Tensor> project_many(const Model& m, const Tensor& x,
         Ws.push_back(&m.weight(*w));
         bs.push_back(m.weight_or_null(*b));
     }
-    if (detail::linear_on_gpu(batch, x)) return batch->gpu->linear_many(x, Ws, bs, batch->fp16);
+    if (detail::linear_on_gpu(m, batch, x)) return batch->gpu->linear_many(x, Ws, bs, batch->fp16);
     return linear_many(x, Ws, bs);  // few rows: one threaded pass over all the weights
 }
 
@@ -1197,7 +1199,7 @@ Tensor Model::logits_from_final(const Tensor& normed) const { return logits_from
 
 Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* batch) const {
     Tensor logits;
-    if (detail::unembed_on_gpu(batch, normed))
+    if (detail::unembed_on_gpu(*this, batch, normed))
         logits = batch->gpu->linear(normed, unembed(), nullptr, batch->fp16);
     else
         logits = linear(normed, unembed());

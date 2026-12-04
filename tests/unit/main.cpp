@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
     run("gpu", "GPU backends: which one Gpu::create picks, what it offers", test_backend_registry);
     run("gpu", "chunked GPU work: packing, retries, failure", test_gpu_chunks);
     run("gpu", "which single passes go to the GPU", test_single_pass_rule);
+    run("gpu", "GPU rows scale with the layers' weights", test_gpu_rows_rule);
     if (detail::Gpu::any_built()) {  // the GPU tests, with a GPU backend built
         run("gpu", "GPU linear layer", test_gpu_linear);
         run("gpu", "memory-mapped weights on the GPU = CPU", test_gpu_mapped_weights);

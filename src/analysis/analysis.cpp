@@ -471,9 +471,9 @@ int64_t ablation_batch_rows() {
 // Attribution patching's gradient runs (steps sequences of P rows), tuned on an M5 Pro: aim for 8
 // batches running in parallel, at most patching.gradient_batch_rows rows each, and at least the rows of a batch that
 // goes to the GPU (detail::min_gradient_batch_rows).
-int64_t gradient_batch_rows(int64_t steps, int64_t P) {
+int64_t gradient_batch_rows(const Model& m, int64_t steps, int64_t P) {
     if (g_head_batch_rows) return g_head_batch_rows.load();
-    const int64_t min_rows = detail::min_gradient_batch_rows();
+    const int64_t min_rows = detail::min_gradient_batch_rows(m);
     const int64_t most = detail::knob_int(detail::Knob::gradient_batch_rows);
     const int64_t per = std::min(std::max((steps + 7) / 8, (min_rows + P - 1) / P), std::max<int64_t>(1, most / P));
     return per * P;
@@ -510,17 +510,18 @@ std::vector<Batch> make_batches(std::vector<std::vector<int64_t>> items_per_laye
     return batches;
 }
 
-// Multiply-adds of the batches big enough for the GPU (gpu_min_rows): each runs its rows from its
-// layer to the last.
+// Multiply-adds of the batches big enough for the GPU (detail::gpu_rows, with the multiplies of the model's weights):
+// each runs its rows from its layer to the last.
 double gpu_work(const Model& m, const std::vector<Batch>& batches) {
+    const int64_t rows = detail::gpu_rows(m, m.weight_format() == WeightFormat::fp16);
     double rows_x_layers = 0;
     for (const Batch& b : batches)
-        if (b.rows >= detail::gpu_min_rows())
+        if (b.rows >= rows)
             rows_x_layers += static_cast<double>(b.rows) * static_cast<double>(m.cfg().n_layers - b.layer);
     return rows_x_layers > 0 ? rows_x_layers * detail::block_weights_per_layer(m) : 0.0;
 }
 
-// The model's GPU context, only when the batches large enough for it (gpu_min_rows) add up to
+// The model's GPU context, only when the batches large enough for it (detail::gpu_rows) add up to
 // enough work to repay starting it (gpu_min_work), or it has started already (its start-up is paid):
 // otherwise everything runs on the CPU.
 detail::Gpu* gpu_for(const Model& m, const std::vector<Batch>& batches) {
@@ -787,8 +788,8 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     std::vector<int64_t> cpu_steps;
     detail::Gpu* gpu = nullptr;
     if (detail::gradient_runs_use_gpu(m, steps * P))
-        for (Batch& b : make_batches({all_steps}, [P](int64_t) { return P; }, gradient_batch_rows(steps, P))) {
-            if (b.rows >= detail::min_gradient_batch_rows() && (gpu || (gpu = m.gpu())))
+        for (Batch& b : make_batches({all_steps}, [P](int64_t) { return P; }, gradient_batch_rows(m, steps, P))) {
+            if (b.rows >= detail::min_gradient_batch_rows(m) && (gpu || (gpu = m.gpu())))
                 gpu_batches.push_back(std::move(b));
             else cpu_steps.insert(cpu_steps.end(), b.items.begin(), b.items.end());
         }

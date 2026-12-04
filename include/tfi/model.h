@@ -251,6 +251,7 @@ class Model {
     // kept with its copies of the weights; nullptr when no GPU backend finds a device.
     detail::Gpu* gpu() const;
     bool has_gpu() const;  // Internal: whether gpu() has created the context (its start-up is paid)
+    double block_weight_count() const { return block_weights_; }  // Internal: the blocks' 2-D weights (placement)
     // The fp16 work done on this model's GPU so far, all threads' together (zeros without a GPU): see HalfWatch.
     HalfCounts half_counts() const;
     // Like forward, but also stores activations (after `hooks` ran) for hooks the filter accepts.
@@ -350,6 +351,7 @@ class Model {
     std::vector<int64_t> eos_;
     std::shared_ptr<detail::TokenizerSlot> tokenizer_;
     mutable detail::GpuSlot gpu_;
+    double block_weights_ = 0;  // the 2-D weights of all blocks, counted once (check_shapes)
 
     Tensor attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const;
     // Attention from the projections q (T, H*D), k and v (T, Hkv*D): qk_norm, RoPE, hook_q/k/v, the

@@ -707,7 +707,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         return out;
     };
     const int64_t R = batch.rows();
-    if (detail::blocks_on_gpu(batch, R)) {
+    if (detail::blocks_on_gpu(*this, batch, R)) {
         // A KV cache on the GPU brings its own Gpu::Seq, whose slots hold it; otherwise one for this pass.
         std::optional<detail::Gpu::Seq> own;
         if (!batch.kv) own.emplace(*batch.gpu);

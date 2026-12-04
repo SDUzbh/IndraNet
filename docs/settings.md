@@ -61,7 +61,10 @@ In C++, `tfi/settings.h`: `settings()`, `setting(key)`, `set_setting(key, value)
 
 | Key | Default | Range | What it does |
 |---|---|---|---|
-| `placement.gpu_min_rows` | 256 | 1 to 1e+12 | Batched passes and linear layers with at least this many rows use the GPU (smaller ones are faster on the CPU). GPU-only mode: 1. |
+| `placement.gpu_min_rows` | 256 | 1 to 1e+12 | Passes and linear layers with at least this many rows use the GPU (smaller ones are faster on the CPU), fewer for models with large layers (gpu_row_work_fp16, _fp32). GPU-only mode: 1. |
+| `placement.gpu_row_work_fp16` | 1e+09 | 0 to 1e+18 | ... a pass with fp16 multiplies uses the GPU from the rows whose product with one layer's weights reaches this, if fewer than gpu_min_rows. |
+| `placement.gpu_row_work_fp32` | 1e+09 | 0 to 1e+18 | ... the same with float32 multiplies (fp32 weights, gradient passes). |
+| `placement.gpu_unembed_rows_fp32` | 1000000000 | 1 to 1e+12 | Batched passes with float32 multiplies unembed on the GPU from this many rows (fp16: the rule above; a single pass that runs on the GPU always does). The CPU measured faster: off by default. |
 | `placement.gpu_min_work` | 6e+10 | 0 to 1e+18 | A command uses the GPU only if the multiply-adds of its GPU-sized batches (rows x layers x each layer's weights; a gradient run counts 3 passes) reach this; below it the CPU finishes before the GPU would repay its start-up. GPU-only mode: 0. |
 | `placement.single_pass_layer_weights` | 3e+06 | 0 to 1e+15 | Once the GPU is running, a single pass goes to it from 2 rows when a layer holds this many weights. |
 | `placement.single_pass_row_work` | 5e+07 | 0 to 1e+18 | ... or when its rows x a layer's weights reach this. |

@@ -77,6 +77,12 @@ Analyses and the model ask placement instead of comparing sizes themselves. That
 must agree are always placed alike. Attribution patching's clean and corrupted runs are one
 example: their metrics must equal exact patching's, bit for bit.
 
+The rules weigh a pass's size against the model's. A pass goes to the GPU from `gpu_rows(m, fp16)` rows: 256
+(`placement.gpu_min_rows`), or fewer for a model whose layers are large enough that the rows times one layer's
+weights reach `placement.gpu_row_work_fp16` (or `_fp32`). Models of up to about 4M weights a layer keep the 256; a
+12x768 model starts at 142 rows, Llama 3.2 1B at 17, Qwen3 4B at 10, Qwen3 8B at 6. Batched passes with float32 multiplies unembed on the CPU (`placement.gpu_unembed_rows_fp32`), where
+MPS was 3 times slower.
+
 The thresholds the rules compare against are settings ([settings.md](settings.md)): numbers a config file can change
 without rebuilding, listed in `src/support/settings.h` and read where they are used (`gpu_min_rows`, `gpu_min_work`
 in `src/backend/`). The GPU's capabilities (`Gpu::caps`, which kernels a head size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the

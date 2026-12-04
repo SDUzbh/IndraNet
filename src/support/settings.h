@@ -8,8 +8,16 @@
 // follow this list.
 #define TFI_SETTINGS(X)                                                                                               \
     X(gpu_min_rows, "placement.gpu_min_rows", true, 256, 1, 1e12,                                                     \
-      "Batched passes and linear layers with at least this many rows use the GPU (smaller ones are faster on the "    \
-      "CPU). GPU-only mode: 1.")                                                                                      \
+      "Passes and linear layers with at least this many rows use the GPU (smaller ones are faster on the CPU), "      \
+      "fewer for models with large layers (gpu_row_work_fp16, _fp32). GPU-only mode: 1.")                             \
+    X(gpu_row_work_fp16, "placement.gpu_row_work_fp16", false, 1e9, 0, 1e18,                                          \
+      "... a pass with fp16 multiplies uses the GPU from the rows whose product with one layer's weights reaches "    \
+      "this, if fewer than gpu_min_rows.")                                                                            \
+    X(gpu_row_work_fp32, "placement.gpu_row_work_fp32", false, 1e9, 0, 1e18,                                          \
+      "... the same with float32 multiplies (fp32 weights, gradient passes).")                                        \
+    X(gpu_unembed_rows_fp32, "placement.gpu_unembed_rows_fp32", true, 1e9, 1, 1e12,                                   \
+      "Batched passes with float32 multiplies unembed on the GPU from this many rows (fp16: the rule above; a "       \
+      "single pass that runs on the GPU always does). The CPU measured faster: off by default.")                      \
     X(gpu_min_work, "placement.gpu_min_work", false, 6e10, 0, 1e18,                                                   \
       "A command uses the GPU only if the multiply-adds of its GPU-sized batches (rows x layers x each layer's "      \
       "weights; a gradient run counts 3 passes) reach this; below it the CPU finishes before the GPU would repay "     \

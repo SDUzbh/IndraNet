@@ -22,13 +22,20 @@ struct RowBatch;
 double block_weights(const Model& m);
 double block_weights_per_layer(const Model& m);
 
+// The fewest rows with which a pass of `m` (a batched pass's blocks and linear layers, a single or cached pass) uses
+// the GPU, with fp16 multiply inputs or float32 ones: gpu_min_rows, or fewer for a model with large layers, where
+// the rows times one layer's weights reach placement.gpu_row_work_fp16 / _fp32 (the GPU's fixed costs per layer are
+// then small against the CPU's work). Measured on an M5 Pro: with 256 rows for every model, Llama 3.2 1B and Qwen3 4B
+// left the GPU idle on 128-token prompts and short patching runs that it does 4 to 15 times faster.
+int64_t gpu_rows(const Model& m, bool fp16);
+
 // The model's GPU for `work` multiply-adds, or null (then the CPU does it): only above gpu_min_work, unless the GPU
 // has started already (its start-up is paid), and never with Device::Cpu.
 Gpu* gpu_for_work(const Model& m, double work);
 
 // Whether a single pass (Model::forward_from) of T rows through `layers` blocks of `layer_weights`
 // weights each goes to the GPU, `started` saying whether it is running, with the batched passes'
-// thresholds min_rows and min_work (gpu_min_rows, gpu_min_work). The batched passes' rule, or, once
+// thresholds min_rows and min_work (gpu_rows, gpu_min_work). The batched passes' rule, or, once
 // the GPU is running, from 2 rows when a layer holds placement.single_pass_layer_weights weights or the rows x
 // a layer's weights reach placement.single_pass_row_work (the settings; tuned on an M5 Pro, models of 4x256 to
 // 24x1024).
@@ -55,9 +62,12 @@ bool gpu_attention_fits(const Model& m, int64_t layer);
 // the GPU; whether the unembedding does (a single pass's too: its rows were already judged worth it); whether
 // the blocks run there with the residual stream kept on the GPU (Model::run_rows), R rows; and whether their
 // attention does too from `layer` on.
-bool linear_on_gpu(const RowBatch* batch, const Tensor& x);
-bool unembed_on_gpu(const RowBatch* batch, const Tensor& normed);
-bool blocks_on_gpu(const RowBatch& batch, int64_t R);
+// (The unembedding of a batched pass with float32 multiplies stays on the CPU below
+// placement.gpu_unembed_rows_fp32 rows: MPS took 3 times as long as the CPU for 252 rows of Llama 3.2 1B and
+// Qwen3 4B, turning head ablation's gain into a loss.)
+bool linear_on_gpu(const Model& m, const RowBatch* batch, const Tensor& x);
+bool unembed_on_gpu(const Model& m, const RowBatch* batch, const Tensor& normed);
+bool blocks_on_gpu(const Model& m, const RowBatch& batch, int64_t R);
 bool batch_attention_on_gpu(const Model& m, const RowBatch& batch, int64_t layer);
 // Gradient passes on the GPU (Model::gradients_rows): whether attention and its backward pass run there too.
 // In GPU-only mode, and in both mode where every layer's run on the neural accelerators: then faster than the
@@ -75,9 +85,10 @@ bool gradients_go_to_gpu(const Model& m, int64_t T);
 Gpu* pull_back_gpu(const Model& m, int64_t rows);
 // Attribution patching's gradient runs, `rows` rows in all (steps x positions): whether the GPU takes part (enough
 // work to repay starting it; a forward and backward pass count as 3 passes), and the fewest rows of a batch that
-// goes to it: a quarter of gpu_min_rows (default 64), where one such sequence already runs faster there.
+// goes to it: a quarter of gpu_rows (float32: gradient passes multiply in float32), where one such sequence already
+// runs faster there.
 bool gradient_runs_use_gpu(const Model& m, int64_t rows);
-int64_t min_gradient_batch_rows();
+int64_t min_gradient_batch_rows(const Model& m);
 
 // For tests (with a GPU backend): false runs a batched pass's GPU work one linear layer at a time, the residual
 // stream returning to the CPU after each, instead of keeping it on the GPU (Model::run_rows).

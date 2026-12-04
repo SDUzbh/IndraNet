@@ -59,6 +59,7 @@ void test_gpu_work_threshold();
 void test_gpu_batch();
 void test_gpu_circuits(const Model& m);
 void test_single_pass_rule();
+void test_gpu_rows_rule();
 void test_device_modes();
 void test_gpu_mapped_weights();
 void test_gpu_wide_heads();
