@@ -495,7 +495,10 @@ static void check_patch_inputs(const Model& m, const Tokens& clean, const Tokens
 //   stacked, so every linear layer is one large matrix multiply instead of one small one per pass.
 //   On macOS large multiplies run faster on the matrix units, and go to the GPU (gpu.h).
 // - A residual-stream patch at position t recomputes only positions t..pos: earlier positions are
-//   as in the corrupted run at every layer, and attention reads their keys and values from it.
+//   as in the corrupted run at every layer, and attention reads their keys and values from it. A head
+//   patch likewise starts at the first position where the head's output differs between the runs.
+// - Only `pos` is read at the end, so the last layer runs the other positions only as far as
+//   attention's keys and values (Model::run_rows).
 // - The batches run in parallel (set_num_threads). They are fixed by the sites alone.
 namespace {
 
@@ -551,10 +554,10 @@ struct Batch {
     int64_t rows, cost;            // stacked rows; rows x layers run
 };
 
-// Each layer's items in batches of at most max_rows rows (rows(item) each), most expensive first
+// Each layer's items in batches of at most max_rows rows (rows(layer, item) each), most expensive first
 // so the threads finish together.
 std::vector<Batch> make_batches(std::vector<std::vector<int64_t>> items_per_layer,
-                                const std::function<int64_t(int64_t)>& rows, int64_t max_rows) {
+                                const std::function<int64_t(int64_t, int64_t)>& rows, int64_t max_rows) {
     const int64_t L = std::ssize(items_per_layer);
     std::vector<Batch> batches;
     for (int64_t i = 0; i < L; ++i) {
@@ -566,9 +569,9 @@ std::vector<Batch> make_batches(std::vector<std::vector<int64_t>> items_per_laye
             b = Batch{.layer = i, .rows = 0, .cost = 0};
         };
         for (int64_t item : items_per_layer[i]) {
-            if (!b.items.empty() && b.rows + rows(item) > max_rows) flush();
+            if (!b.items.empty() && b.rows + rows(i, item) > max_rows) flush();
             b.items.push_back(item);
-            b.rows += rows(item);
+            b.rows += rows(i, item);
         }
         if (!b.items.empty()) flush();
     }
@@ -646,7 +649,7 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
             if (s.first >= 0 && s.first < L && src[s.first] && s.second >= 0 && s.second < P)
                 consider(s.first, s.second);
 
-    const std::vector<Batch> batches = make_batches(todo, [P](int64_t t) { return P - t; }, batch_rows());
+    const std::vector<Batch> batches = make_batches(todo, [P](int64_t, int64_t t) { return P - t; }, batch_rows());
     detail::Gpu* const gpu = gpu_for(m, batches);
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     parallel_for(std::ssize(batches), [&](int64_t j) {
@@ -682,30 +685,43 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
                               int64_t other, const std::vector<Site>* selected, const PatchRuns* runs = nullptr) {
     check_patch_inputs(m, clean, corrupt, pos, target, other);
     const int64_t L = m.cfg().n_layers, H = m.max_heads(), d = m.cfg().d_model, P = pos + 1;
-    std::set<std::string> needed;
-    for (int64_t i = 0; i < L; ++i) needed.insert(lp(i) + "attn.hook_z");
+    std::set<std::string> needed, corrupt_needed;
+    for (int64_t i = 0; i < L; ++i) {
+        needed.insert(lp(i) + "attn.hook_z");
+        corrupt_needed.insert({lp(i) + "attn.hook_z", lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
+    }
     PatchRuns own;
-    if (!runs) own = prepare_patch(m, clean, corrupt, pos, target, other, needed, needed);
+    if (!runs) own = prepare_patch(m, clean, corrupt, pos, target, other, needed, corrupt_needed);
     const PatchRuns& p = runs ? *runs : own;
     PatchResult r = p.result;
     r.effect = Tensor({L, H}, kNaN);
     for (int64_t i = 0; i < L; ++i) r.row_labels.push_back(std::format("L{}", i));
     for (int64_t h = 0; h < H; ++h) r.col_labels.push_back(std::format("H{}", h));
 
-    std::vector<const Tensor*> src(L), start(L);
+    std::vector<const Tensor*> src(L), start(L), prefix_k(L), prefix_v(L);
     std::vector<std::vector<int64_t>> todo(L);
+    // Per layer and head, the first position whose output differs between the runs: the patched pass changes
+    // nothing before it, so it recomputes only positions first..pos (as a residual-stream patch at `first` does).
+    std::vector<std::vector<int64_t>> first(L);
     auto consider = [&](int64_t i, int64_t h) {  // run unless the head's output is the same in both runs
         const int64_t Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
         const Tensor& cor = p.corrupt_cache.at(lp(i) + "attn.hook_z");
-        bool same = true;
-        for (int64_t t = 0; t < P && same; ++t)
-            same = same_floats(std::span(src[i]->data).subspan((t * Hl + h) * D, D), cor.ptr() + (t * Hl + h) * D);
-        if (same) r.effect.data[i * H + h] = 0.f;
-        else todo[i].push_back(h);
+        int64_t t = 0;
+        while (t < P &&
+               same_floats(std::span(src[i]->data).subspan((t * Hl + h) * D, D), cor.ptr() + (t * Hl + h) * D))
+            ++t;
+        if (t == P) r.effect.data[i * H + h] = 0.f;
+        else {
+            todo[i].push_back(h);
+            first[i][h] = t;
+        }
     };
     for (int64_t i = 0; i < L; ++i) {
         src[i] = &p.clean_cache.at(lp(i) + "attn.hook_z");  // (pos+1, H, D)
         start[i] = &p.corrupt_cache.at(lp(i) + "hook_resid_pre");
+        prefix_k[i] = &p.corrupt_cache.at(lp(i) + "attn.hook_k");
+        prefix_v[i] = &p.corrupt_cache.at(lp(i) + "attn.hook_v");
+        first[i].assign(m.layer_cfg(i).n_heads, 0);
         if (!selected)
             for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) consider(i, h);
     }
@@ -714,26 +730,30 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
             if (s.first >= 0 && s.first < L && s.second >= 0 && s.second < m.layer_cfg(s.first).n_heads)
                 consider(s.first, s.second);
 
-    const std::vector<Batch> batches = make_batches(todo, [P](int64_t) { return P; }, head_batch_rows());
+    const std::vector<Batch> batches =
+        make_batches(todo, [&](int64_t i, int64_t h) { return P - first[i][h]; }, head_batch_rows());
     detail::Gpu* const gpu = gpu_for(m, batches);
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     parallel_for(std::ssize(batches), [&](int64_t j) {
         const Batch& b = batches[j];
         const int64_t i = b.layer, Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
         detail::RowBatch rb;
+        rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
+        rb.prefix_v.assign(prefix_v.begin(), prefix_v.end());
         rb.gpu = gpu;
         rb.fp16 = fp16;
-        for (size_t s = 0; s < b.items.size(); ++s) rb.add(0, P);
-        Tensor x({rb.rows(), d});
-        for (size_t s = 0; s < b.items.size(); ++s) std::copy_n(start[i]->ptr(), P * d, x.ptr() + rb.offset[s] * d);
+        for (int64_t h : b.items) rb.add(first[i][h], P - first[i][h]);
+        Tensor x({rb.rows(), d});  // the corrupted residual stream, positions first..pos of each pass
+        for (size_t s = 0; s < b.items.size(); ++s)
+            std::copy(start[i]->ptr() + rb.start[s] * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
         const Tensor* sp = src[i];
         Hooks hooks;
         hooks.add(lp(i) + "attn.hook_z", [&](const std::string&, Tensor& act) {  // each pass's head, every position
             for (size_t s = 0; s < b.items.size(); ++s) {
-                const int64_t h = b.items[s], off = rb.offset[s];
-                for (int64_t t = 0; t < P; ++t)
+                const int64_t h = b.items[s], off = rb.offset[s], t0 = rb.start[s];
+                for (int64_t t = t0; t < P; ++t)
                     std::copy(sp->ptr() + (t * Hl + h) * D, sp->ptr() + (t * Hl + h + 1) * D,
-                              act.ptr() + ((off + t) * Hl + h) * D);
+                              act.ptr() + ((off + t - t0) * Hl + h) * D);
             }
         });
         const Tensor logits = m.forward_rows(i, std::move(x), rb, &hooks);
@@ -854,7 +874,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     std::vector<int64_t> cpu_steps;
     detail::Gpu* gpu = nullptr;
     if (detail::gradient_runs_use_gpu(m, steps * P))
-        for (Batch& b : make_batches({all_steps}, [P](int64_t) { return P; }, gradient_batch_rows(m, steps, P))) {
+        for (Batch& b : make_batches({all_steps}, [P](int64_t, int64_t) { return P; }, gradient_batch_rows(m, steps, P))) {
             if (b.rows >= detail::min_gradient_batch_rows(m) && (gpu || (gpu = m.gpu())))
                 gpu_batches.push_back(std::move(b));
             else cpu_steps.insert(cpu_steps.end(), b.items.begin(), b.items.end());
@@ -941,14 +961,12 @@ std::set<std::string> head_names(const Model& m) {
     return names;
 }
 
-// What exact patching caches beyond the patched activations: every layer's input (and for residual
-// sites, attention's keys and values) in the corrupted run.
-std::set<std::string> exact_corrupt_extra(const Model& m, bool residual) {
+// What exact patching caches beyond the patched activations: every layer's input and attention's keys and values in
+// the corrupted run.
+std::set<std::string> exact_corrupt_extra(const Model& m) {
     std::set<std::string> names;
-    for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
-        names.insert(lp(i) + "hook_resid_pre");
-        if (residual) names.insert({lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
-    }
+    for (int64_t i = 0; i < m.cfg().n_layers; ++i)
+        names.insert({lp(i) + "hook_resid_pre", lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
     return names;
 }
 
@@ -1056,7 +1074,7 @@ PatchResult merge_mixed(PatchResult atp, const PatchResult& exact, const std::ve
 PatchResult mixed_patch_residual(const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site,
                                  int64_t pos, int64_t target, int64_t other, int64_t verify, int64_t steps) {
     const AttributionRuns a = prepare_attribution(m, clean, corrupt, pos, target, other, residual_names(m, site), steps,
-                                                  {}, exact_corrupt_extra(m, true));
+                                                  {}, exact_corrupt_extra(m));
     PatchResult atp = attribution_residual_result(m, a, site, pos, std::ssize(clean));
     const std::vector<Site> sites = top_sites(atp.effect, verify, [pos](int64_t, int64_t t) { return t <= pos; });
     const PatchResult exact = exact_patch_residual(m, clean, corrupt, site, pos, target, other, &sites, &a.runs);
@@ -1066,7 +1084,7 @@ PatchResult mixed_patch_residual(const Model& m, const Tokens& clean, const Toke
 PatchResult mixed_patch_heads(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
                               int64_t other, int64_t verify, int64_t steps) {
     const AttributionRuns a = prepare_attribution(m, clean, corrupt, pos, target, other, head_names(m), steps, {},
-                                                  exact_corrupt_extra(m, false));
+                                                  exact_corrupt_extra(m));
     PatchResult atp = attribution_heads_result(m, a);
     const std::vector<Site> sites = top_sites(atp.effect, verify, [](int64_t, int64_t) { return true; });
     const PatchResult exact = exact_patch_heads(m, clean, corrupt, pos, target, other, &sites, &a.runs);
@@ -1090,7 +1108,7 @@ HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64
     std::vector<int64_t> all(R);
     for (int64_t n = 0; n < R; ++n) all[n] = n;
     const std::vector<Batch> batches =
-        make_batches({all}, [&](int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows());
+        make_batches({all}, [&](int64_t, int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows());
     detail::Gpu* const gpu = gpu_for(m, batches);
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     std::vector<std::vector<Tensor>> zs(R, std::vector<Tensor>(L));  // reference n, layer i: (len, H, D)
@@ -1184,9 +1202,9 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
         for (size_t n = 0; n < refs.size(); ++n) refs[n] = static_cast<int64_t>(n);
         const double work =
             gpu_work(m, make_batches(
-                            heads, [T](int64_t) { return T; }, ablation_batch_rows())) +
+                            heads, [T](int64_t, int64_t) { return T; }, ablation_batch_rows())) +
             gpu_work(m,
-                     make_batches({refs}, [&](int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows()));
+                     make_batches({refs}, [&](int64_t, int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows()));
         if (work >= detail::gpu_min_work()) m.gpu();
     }
     const HeadMeans means = mode == Ablation::Mean ? head_means(m, reference, T) : HeadMeans{};
@@ -1224,7 +1242,7 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
         }
     }
 
-    const std::vector<Batch> batches = make_batches(todo, [T](int64_t) { return T; }, ablation_batch_rows());
+    const std::vector<Batch> batches = make_batches(todo, [T](int64_t, int64_t) { return T; }, ablation_batch_rows());
     detail::Gpu* const gpu = gpu_for(m, batches);
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     // Logits are unembedded a few passes at a time: at most this many floats at once.

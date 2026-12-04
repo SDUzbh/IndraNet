@@ -357,7 +357,9 @@ class Model {
     mutable detail::GpuSlot gpu_;
     double block_weights_ = 0;  // the 2-D weights of all blocks, counted once (check_shapes)
 
-    Tensor attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const;
+    // Attention with o_proj; with `keep`, o_proj and the result only for those rows (in that order).
+    Tensor attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,
+                     const std::vector<int64_t>* keep = nullptr) const;
     // Attention from the projections q (T, H*D), k and v (T, Hkv*D): qk_norm, RoPE, hook_q/k/v, the
     // pattern and hook_z. Returns z as (T, H*D), before o_proj.
     Tensor attend(int64_t layer, Tensor q, Tensor k, Tensor v, const Hooks* hooks, const detail::RowBatch* batch) const;
@@ -373,7 +375,10 @@ class Model {
     Tensor run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows = false,
                     Tensor* logits = nullptr, const std::vector<int64_t>* logit_rows = nullptr) const;
     Tensor mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const;
-    Tensor block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch = nullptr) const;
+    // With `keep`, every row through attention (its keys and values), then only those rows (in that order): the
+    // result is (keep.size(), d_model), and no hook after attention may be set.
+    Tensor block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch = nullptr,
+                 const std::vector<int64_t>* keep = nullptr) const;
     Tensor positional_embedding(int64_t start, int64_t T) const;                  // positions start..start+T-1
     Tensor positional_embedding_at(const std::vector<int64_t>& positions) const;  // one row per position
     // embed() with each token's own position (several sequences stacked, each at its own place).

@@ -776,14 +776,16 @@ void test_gpu_resident(const Model& m) {
     m.run_with_cache(t, cache);
     auto lp = [](int64_t i) { return std::format("blocks.{}.", i); };
     const Tensor fin = m.final_norm(cache.at(lp(L - 1) + "hook_resid_post"));
-    // A whole sequence and two that start later, reading earlier keys and values from the cache.
+    // A whole sequence and four that start later, reading earlier keys and values from the cache (the last two of
+    // one row each).
     detail::RowBatch rb;
     for (int64_t i = 0; i < L; ++i) {
         rb.prefix_k.push_back(&cache.at(lp(i) + "attn.hook_k"));
         rb.prefix_v.push_back(&cache.at(lp(i) + "attn.hook_v"));
     }
     rb.gpu = m.gpu();
-    for (const auto& [s0, n] : std::vector<std::pair<int64_t, int64_t>>{{0, T}, {4, T - 4}, {2, 5}}) rb.add(s0, n);
+    for (const auto& [s0, n] : std::vector<std::pair<int64_t, int64_t>>{{0, T}, {4, T - 4}, {2, 5}, {7, 1}, {8, 1}})
+        rb.add(s0, n);
     auto stack = [&](const Tensor& full) {
         Tensor x({rb.rows(), d});
         for (size_t s = 0; s < rb.start.size(); ++s)
@@ -815,6 +817,29 @@ void test_gpu_resident(const Model& m) {
         const Tensor got = pass(true, false, nullptr);
         check_close(got, stack(fin));
         check_close(got, pass(false, false, nullptr));
+        // forward_rows keeps each segment's last row, and runs the last layer on those rows alone after attention:
+        // the logits of those rows of the every-row pass, on the GPU, per layer and on the CPU. A hook after the
+        // last layer's attention still sees every row.
+        {
+            const int64_t S = std::ssize(rb.start);
+            Tensor last_rows({S, d});
+            for (int64_t s = 0; s < S; ++s)
+                std::copy_n(got.ptr() + (rb.offset[s] + rb.len[s] - 1) * d, d, last_rows.ptr() + s * d);
+            const Tensor want = m.logits_from_final(last_rows);
+            for (int mode = 0; mode < 3; ++mode) {  // GPU-resident, per layer, CPU
+                detail::set_gpu_resident(mode == 0);
+                if (mode == 2) rb.gpu = nullptr;
+                check_close(m.forward_rows(start, x, rb), want);
+                int64_t rows_seen = 0;
+                Hooks after;
+                after.add_capture([&](const std::string& n) { return n == lp(L - 1) + "hook_attn_out"; },
+                                  [&](const std::string&, Tensor& a) { rows_seen = a.shape[0]; });
+                check_close(m.forward_rows(start, x, rb, &after), want);
+                CHECK(rows_seen == rb.rows());
+                detail::set_gpu_resident(true);
+                rb.gpu = m.gpu();
+            }
+        }
         Hooks h = hooks;
         const int64_t mid = std::min(start + 1, L - 1);
         h.add(lp(mid) + edited, [&](const std::string& n, Tensor& a) {

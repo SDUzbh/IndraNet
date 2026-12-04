@@ -133,6 +133,17 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
     corrupt[6] = (corrupt[6] + 9) % m.cfg().vocab_size;
     const int64_t last = m.cfg().n_layers - 1;
     const NaiveRefs naive = naive_refs(m, t, corrupt);
+    // A corruption late in the prompt: head passes recompute only the positions from it on, and before it (pos 3)
+    // nothing differs, so every head's effect is exactly 0.
+    Tokens late = t;
+    late[7] = (late[7] + 3) % m.cfg().vocab_size;
+    Tensor late_heads;
+    {
+        const Device before = device();
+        set_device(Device::Cpu);
+        late_heads = naive_patch_heads(m, t, late, 8, 1, 2);
+        set_device(before);
+    }
     std::vector<bool> gpu_modes;
     if (cpu_parts) gpu_modes.push_back(false);
     if (m.gpu()) gpu_modes.push_back(true);
@@ -152,6 +163,8 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
                 check_close(patch_heads(m, t, corrupt, pos, 1, 2).effect, naive.heads.at({pos, 2}));
                 check_close(patch_heads(m, t, corrupt, pos, 1, -1).effect, naive.heads.at({pos, -1}));
             }
+            check_close(patch_heads(m, t, late, 8, 1, 2).effect, late_heads);
+            for (float v : patch_heads(m, t, late, 3, 1, 2).effect.data) CHECK(v == 0.f || std::isnan(v));
             check_ablation_matches_naive(m, t, naive.ablation);
         }
         // The thread count never changes a result.

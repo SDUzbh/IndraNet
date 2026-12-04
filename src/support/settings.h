@@ -32,7 +32,7 @@
     X(batch_rows, "patching.batch_rows", true, 1024, 1, 1e9,                                                          \
       "Rows stacked into one pass by residual-stream patching. Builds without a BLAS (whose multiply is no faster "   \
       "on more rows) use 1.")                                                                                         \
-    X(head_batch_rows, "patching.head_batch_rows", true, 512, 1, 1e9,                                                 \
+    X(head_batch_rows, "patching.head_batch_rows", true, 1024, 1, 1e9,                                                \
       "Rows stacked into one pass by head patching. Builds without a BLAS use 1.")                                    \
     X(ablation_batch_rows, "patching.ablation_batch_rows", true, 256, 1, 1e9,                                         \
       "Rows stacked into one pass by ablation and reference means. Builds without a BLAS use 1.")                     \

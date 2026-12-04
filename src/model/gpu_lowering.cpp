@@ -101,6 +101,10 @@ enum Slot : int {
     // a whole sequence's attention pattern (hook_pattern) and the lse it is made from
     kPattern,
     kLse,
+    // run_rows' last layer on each segment's last row only: z, the residual stream and a parallel MLP's output
+    kZLast,
+    kXLast,
+    kParLast,
     kLayerSlots = 64
 };
 constexpr int kSlotsPerLayer = 21;
@@ -245,10 +249,11 @@ struct GpuBlocks {
     void report(const std::string& name, int slot, int64_t width, View view = View::Rows, int64_t D = 0) {
         if (grad_at) grad_at(name, slot, width, static_cast<int>(view), D);
     }
-    Tensor view_of(const float* src, int64_t width, View view, int64_t D) const {
-        const int64_t n = R * width;
-        return view == View::Heads ? detail::split_heads(src, R, width / D, D)
-                                   : Tensor(view == View::Rows ? Shape{R, width} : Shape{R, width / D, D},
+    // `rows` rows of `width` at `src`, as `view` shows them.
+    static Tensor view_of(const float* src, int64_t rows, int64_t width, View view, int64_t D) {
+        const int64_t n = rows * width;
+        return view == View::Heads ? detail::split_heads(src, rows, width / D, D)
+                                   : Tensor(view == View::Rows ? Shape{rows, width} : Shape{rows, width / D, D},
                                             std::vector<float>(src, src + n));
     }
     int at(const std::string& name, int slot, int64_t width, View view = View::Rows, int64_t D = 0, bool keep = false) {
@@ -262,7 +267,7 @@ struct GpuBlocks {
         }
         run();
         const float* src = s.data(slot);
-        Tensor t = view_of(src, width, view, D);
+        Tensor t = view_of(src, R, width, view, D);
         hook(hooks, name, t);
         if (t.numel() != n) throw std::runtime_error(name + ": a hook changed the activation's size");
         const Tensor back = view == View::Heads ? detail::merge_heads(t) : std::move(t);
@@ -282,6 +287,7 @@ struct GpuBlocks {
         Shape shape;
         View view;
         int64_t width, D;
+        int64_t rows;  // R when it was captured
     };
     std::vector<Capture> captures = {};
     // A free capture slot of n floats (running what is recorded first if they are all taken).
@@ -292,7 +298,7 @@ struct GpuBlocks {
         return dst;
     }
     void defer(const std::string& name, int slot, Shape shape, View view, int64_t width, int64_t D) {
-        captures.push_back({name, slot, std::move(shape), view, width, D});
+        captures.push_back({name, slot, std::move(shape), view, width, D, R});
     }
     // Runs what is recorded, then hands the captured activations to their hooks.
     void run() {
@@ -302,7 +308,7 @@ struct GpuBlocks {
         for (const Capture& c : done) {
             const float* src = s.data(c.slot);
             Tensor t = c.view == View::Whole ? Tensor(c.shape, std::vector<float>(src, src + numel(c.shape)))
-                                             : view_of(src, c.width, c.view, c.D);
+                                             : view_of(src, c.rows, c.width, c.view, c.D);
             hook(hooks, c.name, t);
         }
     }
@@ -707,6 +713,16 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         return out;
     };
     const int64_t R = batch.rows();
+    // With only each segment's last row wanted, the last layer needs the others only for attention's keys and values:
+    // after attention it runs on the last rows alone, unless a hook there would see the rows.
+    std::vector<int64_t> keep;
+    if (last_rows && !batch.kv) {
+        bool hooked = false;
+        for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookPost})
+            hooked = hooked || (hooks && hooks->matches(hook_name(L - 1, point)));
+        if (!hooked && S < R)
+            for (int64_t sg = 0; sg < S; ++sg) keep.push_back(batch.offset[sg] + batch.len[sg] - 1);
+    }
     if (detail::blocks_on_gpu(*this, batch, R)) {
         // A KV cache on the GPU brings its own Gpu::Seq, whose slots hold it; otherwise one for this pass.
         std::optional<detail::Gpu::Seq> own;
@@ -841,6 +857,26 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 float* zp = s.reserve(kZ, R * H * D);
                 attend_into(l, s.data(q0), s.data(k0), s.data(v0), R, hooks, &batch, zp);
             }
+            if (l == L - 1 && !keep.empty()) {  // the last rows of z, the residual stream and a parallel MLP's output
+                const int64_t Hd = H * D;
+                const bool par = c.parallel_residual && c.has_mlp();
+                s.reserve(kZLast, S * Hd);
+                s.reserve(kXLast, S * d);
+                if (par) s.reserve(kParLast, S * d);
+                for (int64_t sg = 0; sg < S;) {  // runs of adjacent rows (one-row segments) in one copy each
+                    const int64_t r = keep[static_cast<size_t>(sg)];
+                    int64_t n = 1;
+                    while (sg + n < S && keep[static_cast<size_t>(sg + n)] == r + n) ++n;
+                    s.copy(z, kZLast, n * Hd, r * Hd, sg * Hd);
+                    s.copy(ls.x, kXLast, n * d, r * d, sg * d);
+                    if (par) s.copy(gb.par_out, kParLast, n * d, r * d, sg * d);
+                    sg += n;
+                }
+                z = kZLast;
+                ls.x = kXLast;
+                if (par) gb.par_out = kParLast;
+                gb.R = S;
+            }
             cur = gb.after_attention(l, ls, z);
             if (l + 1 < L) {
                 ls = inference_slots(layer_cfgs_[l + 1], l + 1, cur, out_slot(l + 1, cur));
@@ -879,13 +915,15 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             *logits = Tensor({n_logits, cfg_.vocab_size},
                              n_logits ? std::vector<float>(lp, lp + n_logits * cfg_.vocab_size) : std::vector<float>{});
         }
+        if (!keep.empty()) return Tensor({S, d}, std::vector<float>(s.data(cur), s.data(cur) + S * d));
         if (last_rows) return lasts(s.data(cur));  // only what the caller reads comes back
         x = Tensor({R, d});
         std::copy_n(s.data(cur), R * d, x.ptr());
         return last_rows ? lasts(x.ptr()) : x;
     }
-    for (int64_t i = layer; i < L; ++i) x = block(i, std::move(x), hooks, &batch);
-    return last_rows ? lasts(x.ptr()) : x;
+    for (int64_t i = layer; i < L; ++i)
+        x = block(i, std::move(x), hooks, &batch, i == L - 1 && !keep.empty() ? &keep : nullptr);
+    return last_rows && keep.empty() ? lasts(x.ptr()) : x;
 }
 
 // Forward: one submission per block as in run_rows, keeping each block's activations on the GPU

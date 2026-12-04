@@ -949,10 +949,21 @@ struct HeadAttention {
 
 }  // namespace
 
-Tensor Model::attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const {
+// Rows `rows` of a 2-D tensor, in that order.
+static Tensor gather_rows(const Tensor& a, const std::vector<int64_t>& rows) {
+    const int64_t w = a.shape[1];
+    Tensor out({std::ssize(rows), w});
+    for (size_t i = 0; i < rows.size(); ++i)
+        std::copy_n(a.ptr() + rows[i] * w, w, out.ptr() + static_cast<int64_t>(i) * w);
+    return out;
+}
+
+Tensor Model::attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,
+                        const std::vector<int64_t>* keep) const {
     auto names = [&](int param) { return std::make_pair(&param_name(layer, param), &param_name(layer, param, true)); };
     std::vector<Tensor> qkv = project_many(*this, x, {names(kParamQ), names(kParamK), names(kParamV)}, batch);
     Tensor z = attend(layer, std::move(qkv[0]), std::move(qkv[1]), std::move(qkv[2]), hooks, batch);
+    if (keep) z = gather_rows(z, *keep);
     return project(*this, z, param_name(layer, kParamO), param_name(layer, kParamO, true), batch);
 }
 
@@ -1149,7 +1160,8 @@ Tensor Model::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const deta
     return project(*this, post, param_name(layer, kParamDown), param_name(layer, kParamDown, true), batch);
 }
 
-Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch) const {
+Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch,
+                    const std::vector<int64_t>* keep) const {
     const ModelConfig& c = layer_cfgs_[layer];
     auto norm_ = [&](int param, const Tensor& t) {
         return norm_named(param_name(layer, param), param_name(layer, param, true), c, t);
@@ -1159,7 +1171,8 @@ Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::R
 
     Tensor attn_in = post ? x : norm_(kParamLn1, x);
     hook(hooks, hook_name(layer, kHookAttnIn), attn_in);
-    Tensor attn_out = attention(layer, attn_in, hooks, batch);
+    Tensor attn_out = attention(layer, attn_in, hooks, batch, keep);
+    if (keep) x = gather_rows(x, *keep);
     if (sandwich) attn_out = norm_(kParamLn1Post, attn_out);
     hook(hooks, hook_name(layer, kHookAttnOut), attn_out);
 
