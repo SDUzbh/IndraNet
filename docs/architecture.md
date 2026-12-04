@@ -15,7 +15,7 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
-| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); many prompts per pass (`batch.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
+| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); many prompts per pass (`batch.cpp`); the planner, which cuts a job of many passes (prompt lists, patching, ablation, attribution's steps) into row batches (`planner.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -62,6 +62,16 @@ only one so far; `Gpu::create` picks the first one built that finds a device (`T
 may test the platform macros (`TFI_WITH_METAL`, `TFI_USE_ACCELERATE`): the rest asks at runtime (`Gpu::create`,
 `Gpu::any_built`). The CPU is the reference every backend is tested against: a backend passes the `gpu` group
 (`TFI_BACKEND=<name> build/tfi_tests --group gpu`), which skips its GPU tests in a build without one.
+
+## The planner
+
+Jobs of many passes go through one planner, `src/model/planner.h`: a list of prompts (`run_batch`), exact
+patching of the residual stream or of heads, head ablation and reference means, and attribution patching's steps.
+A job is a set of items, each a run of rows from a layer to the last (a prompt, a patched position or head, a step).
+The planner packs them into row batches of at most the job's setting (`batching.max_rows`, `patching.*_batch_rows`),
+most expensive first, and asks placement once per job whether the batches go to the GPU. The analyses run the
+batches it returns; they don't size or place them. Analyses with no row batches (composition scores) ask it for
+their multiplies' work alone (`plan_work`).
 
 ## CPU or GPU
 

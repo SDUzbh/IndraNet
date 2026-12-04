@@ -2,7 +2,8 @@
 // gradient pass or a batch of patched passes, in one place. The rules weigh a pass's work against the GPU's fixed
 // costs (gpu_min_rows, gpu_min_work in backend/backend.h), as measured on an M5 Pro, and follow the device setting
 // (tfi/device.h). Callers ask here instead of comparing sizes themselves, so that passes meant to agree (e.g.
-// attribution patching's clean and corrupted runs) are always placed alike. Internal.
+// attribution patching's clean and corrupted runs) are always placed alike. Jobs of many batched passes (patching,
+// ablation, prompt lists) ask through the planner (model/planner.h), which sizes their batches. Internal.
 #pragma once
 
 #include <cstdint>

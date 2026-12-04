@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "support/settings.h"
+#include "model/planner.h"
 
 namespace tfi {
 
@@ -75,21 +75,17 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
                     throw std::invalid_argument(
                         std::format("run_batch: position {} of prompt {}, which has {} tokens", q, i, T));
     }
-    int64_t max_rows = opt.max_rows > 0 ? opt.max_rows : detail::knob_int(detail::Knob::batch_max_rows);
-    if (opt.logits == BatchRows::all && opt.max_rows <= 0)  // every row's logits: a bounded block of them per pass
-        max_rows = std::clamp<int64_t>(detail::knob_int(detail::Knob::batch_logits_bytes) / (4 * m.cfg().vocab_size), 1,
-                                       max_rows);
+    std::vector<int64_t> lengths(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) lengths[static_cast<size_t>(i)] = std::ssize(prompts[static_cast<size_t>(i)]);
+    const std::vector<int64_t> starts =  // each pass's first prompt, then the end
+        detail::plan_prompts(m, lengths, opt.max_rows, opt.logits == BatchRows::all);
 
     BatchResult out;
     out.logits.resize(static_cast<size_t>(n));
     out.activations.resize(static_cast<size_t>(n));
     std::mutex mu;  // a GPU pass may hand captures over from another thread
-    for (int64_t first = 0; first < n;) {
-        // The prompts of this pass: as many as fit in max_rows, at least one.
-        int64_t last = first, rows = 0;
-        while (last < n && (last == first || rows + std::ssize(prompts[static_cast<size_t>(last)]) <= max_rows))
-            rows += std::ssize(prompts[static_cast<size_t>(last++)]);
-        const int64_t k = last - first;
+    for (size_t pass = 0; pass + 1 < starts.size(); ++pass) {
+        const int64_t first = starts[pass], last = starts[pass + 1], k = last - first;
         std::vector<Tokens> group(prompts.begin() + first, prompts.begin() + last);
         std::vector<int64_t> offset;  // each prompt's first row in the stacked pass
         for (int64_t i = 0, r = 0; i < k; r += std::ssize(group[static_cast<size_t>(i)]), ++i) offset.push_back(r);
@@ -125,7 +121,6 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
             logits = m.forward_cached(group, kb, &h, false, &pick);
         }
         for (int64_t i = 0; i < k; ++i) out.logits[static_cast<size_t>(first + i)] = std::move(logits[static_cast<size_t>(i)]);
-        first = last;
     }
     return out;
 }

@@ -26,6 +26,7 @@
 #include "core/gemm.h"
 #include "model/ops.h"
 #include "model/placement.h"
+#include "model/planner.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/settings.h"
@@ -523,79 +524,8 @@ PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corru
     return p;
 }
 
-// Stacked rows per batch: the settings patching.batch_rows, head_batch_rows and ablation_batch_rows (tuned on an
-// M5 Pro: head patching has few passes per layer and needs smaller batches to keep every thread busy, and ablation
-// and reference means have fewer passes still: 256 rows is the GPU threshold and leaves several batches). Where
-// larger multiplies are no faster (detail::gemm_prefers_batches: no BLAS), one pass per batch keeps every thread
-// busy.
-int64_t rows_setting(detail::Knob k) { return detail::gemm_prefers_batches() ? detail::knob_int(k) : 1; }
-std::atomic<int64_t> g_batch_rows{0}, g_head_batch_rows{0};  // test overrides
-int64_t batch_rows() { return g_batch_rows ? g_batch_rows.load() : rows_setting(detail::Knob::batch_rows); }
-int64_t head_batch_rows() {
-    return g_head_batch_rows ? g_head_batch_rows.load() : rows_setting(detail::Knob::head_batch_rows);
-}
-int64_t ablation_batch_rows() {
-    return g_head_batch_rows ? g_head_batch_rows.load() : rows_setting(detail::Knob::ablation_batch_rows);
-}
-// Attribution patching's gradient runs (steps sequences of P rows), tuned on an M5 Pro: aim for 8
-// batches running in parallel, at most patching.gradient_batch_rows rows each, and at least the rows of a batch that
-// goes to the GPU (detail::min_gradient_batch_rows).
-int64_t gradient_batch_rows(const Model& m, int64_t steps, int64_t P) {
-    if (g_head_batch_rows) return g_head_batch_rows.load();
-    const int64_t min_rows = detail::min_gradient_batch_rows(m);
-    const int64_t most = detail::knob_int(detail::Knob::gradient_batch_rows);
-    const int64_t per = std::min(std::max((steps + 7) / 8, (min_rows + P - 1) / P), std::max<int64_t>(1, most / P));
-    return per * P;
-}
-
-struct Batch {
-    int64_t layer;                 // where its passes start
-    std::vector<int64_t> items{};  // positions (residual stream) or heads
-    int64_t rows, cost;            // stacked rows; rows x layers run
-};
-
-// Each layer's items in batches of at most max_rows rows (rows(layer, item) each), most expensive first
-// so the threads finish together.
-std::vector<Batch> make_batches(std::vector<std::vector<int64_t>> items_per_layer,
-                                const std::function<int64_t(int64_t, int64_t)>& rows, int64_t max_rows) {
-    const int64_t L = std::ssize(items_per_layer);
-    std::vector<Batch> batches;
-    for (int64_t i = 0; i < L; ++i) {
-        std::ranges::sort(items_per_layer[i]);  // batches depend only on the set of sites
-        Batch b{.layer = i, .rows = 0, .cost = 0};
-        auto flush = [&] {
-            b.cost = b.rows * (L - i);
-            batches.push_back(std::move(b));
-            b = Batch{.layer = i, .rows = 0, .cost = 0};
-        };
-        for (int64_t item : items_per_layer[i]) {
-            if (!b.items.empty() && b.rows + rows(i, item) > max_rows) flush();
-            b.items.push_back(item);
-            b.rows += rows(i, item);
-        }
-        if (!b.items.empty()) flush();
-    }
-    std::ranges::stable_sort(batches, std::ranges::greater{}, &Batch::cost);
-    return batches;
-}
-
-// Multiply-adds of the batches big enough for the GPU (detail::gpu_rows, with the multiplies of the model's weights):
-// each runs its rows from its layer to the last.
-double gpu_work(const Model& m, const std::vector<Batch>& batches) {
-    const int64_t rows = detail::gpu_rows(m, m.weight_format() == WeightFormat::fp16);
-    double rows_x_layers = 0;
-    for (const Batch& b : batches)
-        if (b.rows >= rows)
-            rows_x_layers += static_cast<double>(b.rows) * static_cast<double>(m.cfg().n_layers - b.layer);
-    return rows_x_layers > 0 ? rows_x_layers * detail::block_weights_per_layer(m) : 0.0;
-}
-
-// The model's GPU context, only when the batches large enough for it (detail::gpu_rows) add up to
-// enough work to repay starting it (gpu_min_work), or it has started already (its start-up is paid):
-// otherwise everything runs on the CPU.
-detail::Gpu* gpu_for(const Model& m, const std::vector<Batch>& batches) {
-    return detail::gpu_for_work(m, gpu_work(m, batches));
-}
+using detail::JobKind;
+using detail::PlanBatch;
 
 bool same_floats(std::span<const float> a, const float* b) { return std::memcmp(a.data(), b, a.size_bytes()) == 0; }
 
@@ -649,11 +579,13 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
             if (s.first >= 0 && s.first < L && src[s.first] && s.second >= 0 && s.second < P)
                 consider(s.first, s.second);
 
-    const std::vector<Batch> batches = make_batches(todo, [P](int64_t, int64_t t) { return P - t; }, batch_rows());
-    detail::Gpu* const gpu = gpu_for(m, batches);
+    const detail::Plan plan = detail::plan_job(m, JobKind::patch_residual, std::move(todo),
+                                               [P](int64_t, int64_t t) { return P - t; });
+    const std::vector<PlanBatch>& batches = plan.batches;
+    detail::Gpu* const gpu = plan.gpu;
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     parallel_for(std::ssize(batches), [&](int64_t j) {
-        const Batch& b = batches[j];
+        const PlanBatch& b = batches[j];
         const int64_t i = b.layer;
         detail::RowBatch rb;
         rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
@@ -727,12 +659,13 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
             if (s.first >= 0 && s.first < L && s.second >= 0 && s.second < m.layer_cfg(s.first).n_heads)
                 consider(s.first, s.second);
 
-    const std::vector<Batch> batches =
-        make_batches(todo, [&](int64_t i, int64_t h) { return P - first[i][h]; }, head_batch_rows());
-    detail::Gpu* const gpu = gpu_for(m, batches);
+    const detail::Plan plan = detail::plan_job(m, JobKind::patch_heads, std::move(todo),
+                                               [&](int64_t i, int64_t h) { return P - first[i][h]; });
+    const std::vector<PlanBatch>& batches = plan.batches;
+    detail::Gpu* const gpu = plan.gpu;
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     parallel_for(std::ssize(batches), [&](int64_t j) {
-        const Batch& b = batches[j];
+        const PlanBatch& b = batches[j];
         const int64_t i = b.layer, Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
         detail::RowBatch rb;
         rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
@@ -764,11 +697,6 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
 }
 
 }  // namespace
-
-void detail::set_patch_batch_rows(int64_t residual, int64_t heads) {
-    g_batch_rows = residual;
-    g_head_batch_rows = heads;
-}
 
 PatchResult patch_residual(const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site,
                            int64_t pos, int64_t target, int64_t other) {
@@ -866,18 +794,10 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     // (Model::gradients_rows); batches too small for the GPU, and other systems, run one sequence
     // at a time on the CPU. The batches depend only on the number of steps and the length.
     const int64_t P = pos + 1;
-    std::vector<int64_t> all_steps(steps);
-    for (int64_t k = 0; k < steps; ++k) all_steps[k] = k;
-    std::vector<Batch> gpu_batches;
-    std::vector<int64_t> cpu_steps;
-    detail::Gpu* gpu = nullptr;
-    if (detail::gradient_runs_use_gpu(m, steps * P))
-        for (Batch& b : make_batches({all_steps}, [P](int64_t, int64_t) { return P; }, gradient_batch_rows(m, steps, P))) {
-            if (b.rows >= detail::min_gradient_batch_rows(m) && (gpu || (gpu = m.gpu())))
-                gpu_batches.push_back(std::move(b));
-            else cpu_steps.insert(cpu_steps.end(), b.items.begin(), b.items.end());
-        }
-    else cpu_steps = all_steps;
+    detail::GradientPlan plan = detail::plan_gradient_steps(m, steps, P);
+    const std::vector<PlanBatch>& gpu_batches = plan.gpu_batches;
+    const std::vector<int64_t>& cpu_steps = plan.cpu_steps;
+    detail::Gpu* const gpu = plan.gpu;
     const bool corrupt_on_cpu = std::ranges::find(cpu_steps, 0) != cpu_steps.end();
     // The corrupted run's activations come from a forward pass like the clean run's, so that what the
     // corruption can't reach is the same in both, bit for bit: so from step 0's gradient pass only where its
@@ -912,7 +832,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
                 if (corrupt_on_cpu) metric_gradients(m, x, pos, target, other, step_grads[0], only(names));
             }
         } else if (j < 2 + gpu_job) {
-            for (const Batch& b : gpu_batches) {
+            for (const PlanBatch& b : gpu_batches) {
                 detail::RowBatch rb;
                 rb.gpu = gpu;
                 Tensor x0({b.rows, m.cfg().d_model});
@@ -1092,7 +1012,7 @@ PatchResult mixed_patch_heads(const Model& m, const Tokens& clean, const Tokens&
 // --- ablation -----------------------------------------------------------------------------
 
 // Reference sequences run like patching passes (see exact patching above): stacked into batches
-// of at most head_batch_rows() rows, on the GPU on macOS when large enough, batches in parallel.
+// of at most the planner's ablation rows (detail::batch_rows), on the GPU on macOS when large enough, batches in parallel.
 // The batches depend only on the references, and the sums run in reference order, so the means are
 // the same for any thread count.
 HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64_t T) {
@@ -1105,13 +1025,14 @@ HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64
         means.layers.emplace_back(Shape{per_position ? T : 1, m.layer_cfg(i).n_heads, m.layer_cfg(i).head_dim()});
     std::vector<int64_t> all(R);
     for (int64_t n = 0; n < R; ++n) all[n] = n;
-    const std::vector<Batch> batches =
-        make_batches({all}, [&](int64_t, int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows());
-    detail::Gpu* const gpu = gpu_for(m, batches);
+    const detail::Plan plan =
+        detail::plan_job(m, JobKind::ablation, {all}, [&](int64_t, int64_t n) { return std::ssize(reference[n]); });
+    const std::vector<PlanBatch>& batches = plan.batches;
+    detail::Gpu* const gpu = plan.gpu;
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     std::vector<std::vector<Tensor>> zs(R, std::vector<Tensor>(L));  // reference n, layer i: (len, H, D)
     parallel_for(std::ssize(batches), [&](int64_t j) {
-        const Batch& b = batches[j];
+        const PlanBatch& b = batches[j];
         detail::RowBatch rb;
         rb.gpu = gpu;
         rb.fp16 = fp16;
@@ -1192,12 +1113,9 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
             for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) heads[i].push_back(h);
         std::vector<int64_t> refs(reference.size());
         for (size_t n = 0; n < refs.size(); ++n) refs[n] = static_cast<int64_t>(n);
-        const double work =
-            gpu_work(m, make_batches(
-                            heads, [T](int64_t, int64_t) { return T; }, ablation_batch_rows())) +
-            gpu_work(m,
-                     make_batches({refs}, [&](int64_t, int64_t n) { return std::ssize(reference[n]); }, ablation_batch_rows()));
-        if (work >= detail::gpu_min_work()) m.gpu();
+        detail::plan_together(m, {{JobKind::ablation, heads}, {JobKind::ablation, {refs}}},
+                              {[T](int64_t, int64_t) { return T; },
+                               [&](int64_t, int64_t n) { return std::ssize(reference[n]); }});
     }
     const HeadMeans means = mode == Ablation::Mean ? head_means(m, reference, T) : HeadMeans{};
     std::set<std::string> needed;
@@ -1234,13 +1152,14 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
         }
     }
 
-    const std::vector<Batch> batches = make_batches(todo, [T](int64_t, int64_t) { return T; }, ablation_batch_rows());
-    detail::Gpu* const gpu = gpu_for(m, batches);
+    const detail::Plan plan = detail::plan_job(m, JobKind::ablation, std::move(todo), [T](int64_t, int64_t) { return T; });
+    const std::vector<PlanBatch>& batches = plan.batches;
+    detail::Gpu* const gpu = plan.gpu;
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     // Logits are unembedded a few passes at a time: at most this many floats at once.
     constexpr int64_t kMaxLogits = int64_t(1) << 23;
     parallel_for(std::ssize(batches), [&](int64_t j) {
-        const Batch& b = batches[j];
+        const PlanBatch& b = batches[j];
         const int64_t i = b.layer, D = m.layer_cfg(i).head_dim();
         const int64_t S = std::ssize(b.items);
         detail::RowBatch rb;
@@ -1374,7 +1293,7 @@ GpuRun composition_gpu(const Model& m, const std::vector<std::pair<int64_t, int6
             work += 3.0 * double(H(lb) * D(lb)) * double(d) * double(H(la) * D(la));
             scratch = std::max(scratch, 3 * H(lb) * D(lb) * H(la) * D(la));
         }
-    detail::Gpu* gpu = detail::gpu_for_work(m, work);
+    detail::Gpu* gpu = detail::plan_work(m, work);
     if (!gpu) return GpuRun::NotWorth;
     detail::Gpu::Batch batch(*gpu);
     using Mat = detail::Gpu::Batch::Mat;
@@ -1620,7 +1539,7 @@ GpuRun ov_copying_gpu(const Model& m, int64_t max_tokens, Tensor& out, bool fp16
         max_hd = std::max(max_hd, HD);
         max_kv = std::max(max_kv, KV);
     }
-    detail::Gpu* gpu = detail::gpu_for_work(m, work);
+    detail::Gpu* gpu = detail::plan_work(m, work);
     if (!gpu) return GpuRun::NotWorth;
     const OvInputs in(m, max_tokens);
     detail::Gpu::Batch batch(*gpu);
@@ -1701,7 +1620,7 @@ GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector
             max_m = std::max(max_m, KV(lb) * H(la) * D(la));
         }
     }
-    detail::Gpu* gpu = detail::gpu_for_work(m, work);
+    detail::Gpu* gpu = detail::plan_work(m, work);
     if (!gpu) return GpuRun::NotWorth;
     const OvInputs in(m, max_tokens);
     detail::Gpu::Batch batch(*gpu);
