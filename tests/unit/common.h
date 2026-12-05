@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,7 @@
 #include "core/gemm.h"            // internal: the CPU's linear algebra
 #include "model/ops.h"            // internal: the passes' building blocks
 #include "model/placement.h"      // internal: CPU or GPU, and the tests' switches
+#include "model/planner.h"        // internal: row batches of the passes of a job
 #include "support/half.h"         // internal: fp16 conversion
 #include "support/vmath.h"        // internal: vectorizable exp / erf / tanh
 #include "text/regex.h"            // internal: tokenizer split patterns

@@ -33,12 +33,15 @@ int64_t batch_rows(JobKind kind);
 // For tests: residual patching's and heads' (also ablation's) rows per batch instead of the settings; 0 restores them.
 void set_patch_batch_rows(int64_t residual, int64_t heads);
 
-// A batch: items of one layer's passes, stacked.
+// A batch: items' passes, stacked. Each item's passes start at its own layer, the batch's first or a later one: there
+// its rows join the batch (RowBatch::join).
 struct PlanBatch {
-    int64_t layer;                 // where its passes start
-    std::vector<int64_t> items{};  // the items (positions, heads, prompts, steps), in increasing order
-    int64_t rows = 0;              // stacked rows
-    int64_t cost = 0;              // rows x layers run
+    int64_t layer;                       // where its first passes start
+    std::vector<int64_t> items{};        // the items (positions, heads, prompts, steps), by layer, then increasing
+    std::vector<int64_t> item_layers{};  // ... the layer each starts at (non-decreasing)
+    int64_t rows = 0;                    // stacked rows
+    int64_t cost = 0;                    // rows x layers run, each item's from its layer
+    bool shared() const { return !item_layers.empty() && item_layers.back() != layer; }
 };
 
 // A job's batches and the device they run on (null: the CPU).
@@ -54,11 +57,20 @@ using ItemRows = std::function<int64_t(int64_t layer, int64_t item)>;
 // of items, not on their order.
 std::vector<PlanBatch> make_batches(std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows,
                                     int64_t max_rows);
+// The same with a batch's items from several layers: the items of each layer in turn, a batch filled with the next
+// layer's items when one layer's leave room (patching of short prompts, or of chosen sites, has too few per layer
+// to fill a batch), up to shared_rows rows (patching.shared_batch_rows) once it holds several layers'. Each item's
+// rows join at its own layer.
+std::vector<PlanBatch> make_shared_batches(std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows,
+                                           int64_t max_rows, int64_t shared_rows);
+// For tests: false keeps every batch to one layer's items (make_batches) for every job kind.
+void set_share_layers(bool on);
 // Multiply-adds of the batches big enough for the GPU (placement's gpu_rows): each runs its rows from its layer to
 // the last, through every block's weights.
 double gpu_work(const Model& m, const std::vector<PlanBatch>& batches);
 
-// A job of `kind`: its batches, on the GPU when the batches big enough for it add up to enough work to repay
+// A job of `kind`: its batches (patching: from several layers, make_shared_batches; ablation: one layer's each), on
+// the GPU when the batches big enough for it add up to enough work to repay
 // starting it (placement.gpu_min_work), or it has started already.
 Plan plan_job(const Model& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows);
 // Several jobs that run one after another (mean ablation: the reference passes, then the ablations): starts the GPU

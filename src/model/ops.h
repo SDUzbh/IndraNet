@@ -139,7 +139,35 @@ struct RowBatch {
     const KVRef& prefix_v_of(size_t s, int64_t layer) const {
         return seg_prefix_v.empty() ? prefix_v.at(layer) : seg_prefix_v.at(s).at(layer);
     }
+    // Segments that join a batched pass (Model::run_rows) at a later layer: join[s] is the layer segment s enters
+    // (non-decreasing, at least the pass's first layer), its rows in the pass's input being its residual stream
+    // there. The segments not yet joined take no part in a layer: its rows are those of the segments joined by it.
+    // Empty: every segment from the first layer.
+    std::vector<int64_t> join;
     int64_t rows() const { return offset.empty() ? 0 : offset.back() + len.back(); }
+    // The segments joined by `layer` (all without join), and their rows.
+    size_t segments_at(int64_t layer) const {
+        size_t n = 0;
+        while (n < join.size() && join[n] <= layer) ++n;
+        return join.empty() ? start.size() : n;
+    }
+    int64_t rows_at(int64_t layer) const {
+        const size_t n = segments_at(layer);
+        return n == start.size() ? rows() : offset[n];
+    }
+    // This batch with only the segments joined by `layer` (and no join).
+    RowBatch joined(int64_t layer) const {
+        RowBatch b = *this;
+        const size_t n = segments_at(layer);
+        b.start.resize(n);
+        b.len.resize(n);
+        b.offset.resize(n);
+        if (!b.seg_prefix_k.empty()) b.seg_prefix_k.resize(n);
+        if (!b.seg_prefix_v.empty()) b.seg_prefix_v.resize(n);
+        if (!b.kbase.empty()) b.kbase.resize(n);
+        b.join.clear();
+        return b;
+    }
     void add(int64_t start_pos, int64_t n) {
         offset.push_back(rows());
         start.push_back(start_pos);

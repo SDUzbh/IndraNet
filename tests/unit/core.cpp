@@ -700,6 +700,41 @@ void test_numeric_messages() {
     CHECK(c.runs == 7 && c.fell_back == 3 && (c - HalfCounts{5, 1}).runs == 2);
 }
 
+// The planner's batches (model/planner.h): one layer's items each, or (make_shared_batches) the next layers' items
+// filling a batch while they fit, each item's layer kept, most expensive first; every item exactly once.
+void test_planner_batches() {
+    const std::vector<std::vector<int64_t>> items = {{2, 0, 1}, {}, {0, 3}, {1}};  // 4 layers
+    const detail::ItemRows rows = [](int64_t, int64_t item) { return item + 1; };
+    const std::vector<detail::PlanBatch> one = detail::make_batches(items, rows, 4);
+    for (const detail::PlanBatch& b : one) {
+        CHECK(!b.shared() && b.rows <= 4 && b.item_layers.size() == b.items.size());
+        CHECK(b.cost == b.rows * (4 - b.layer));
+    }
+    const std::vector<detail::PlanBatch> shared = detail::make_shared_batches(items, rows, 7, 7);
+    // Layer 0's items (rows 1, 2, 3) and layer 2's first (1) fill a batch of 7; layer 2's other (4) and layer 3's (2)
+    // the next.
+    CHECK(shared.size() == 2 && shared[0].rows == 7 && shared[1].rows == 6);
+    std::multiset<std::pair<int64_t, int64_t>> seen;
+    int64_t cost = 0;
+    for (const detail::PlanBatch& b : shared) {
+        CHECK(b.rows <= 7 && b.layer == b.item_layers.front() && std::ranges::is_sorted(b.item_layers));
+        int64_t c = 0;
+        for (size_t k = 0; k < b.items.size(); ++k) {
+            seen.insert({b.item_layers[k], b.items[k]});
+            c += rows(0, b.items[k]) * (4 - b.item_layers[k]);
+        }
+        CHECK(b.cost == c);
+        CHECK(cost == 0 || b.cost <= cost);  // most expensive first
+        cost = b.cost;
+    }
+    CHECK(seen == (std::multiset<std::pair<int64_t, int64_t>>{{0, 0}, {0, 1}, {0, 2}, {2, 0}, {2, 3}, {3, 1}}));
+    CHECK(std::ranges::any_of(shared, [](const detail::PlanBatch& b) { return b.shared(); }));
+    // Several layers' items only up to shared_rows: layer 0's 6 rows, layer 2's 5 and layer 3's 2 each alone.
+    const std::vector<detail::PlanBatch> capped = detail::make_shared_batches(items, rows, 7, 4);
+    CHECK(capped.size() == 3 && std::ranges::none_of(capped, [](const detail::PlanBatch& b) { return b.rows > 7; }));
+    for (const detail::PlanBatch& b : capped) CHECK(!b.shared() || b.rows <= 4);
+}
+
 // The capture store's kept memory (core/buffers.h): recycle keeps a tensor's buffer, take_buffer hands it back for
 // exactly its size only, at most memory.capture_pool_bytes are kept (the least recently given back freed first), and
 // 0 keeps nothing.

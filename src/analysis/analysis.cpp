@@ -586,24 +586,29 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     parallel_for(std::ssize(batches), [&](int64_t j) {
         const PlanBatch& b = batches[j];
-        const int64_t i = b.layer;
         detail::RowBatch rb;
         rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
         rb.prefix_v.assign(prefix_v.begin(), prefix_v.end());
         rb.gpu = gpu;
         rb.fp16 = fp16;
         for (int64_t t : b.items) rb.add(t, P - t);
-        Tensor x({rb.rows(), d});  // the corrupted residual stream, positions t..pos of each pass
-        for (size_t s = 0; s < b.items.size(); ++s)
-            std::copy(start[i]->ptr() + b.items[s] * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
-        Intervention patch;  // each pass's first row: the clean activation at its position
-        patch.rows.assign(rb.offset.begin(), rb.offset.end());
-        for (int64_t t : b.items) patch.values.insert(patch.values.end(), src[i]->ptr() + t * d, src[i]->ptr() + (t + 1) * d);
+        if (b.shared()) rb.join = b.item_layers;  // each pass joins at its site's layer
+        // The corrupted residual stream, positions t..pos of each pass, where it joins; each pass's first row patched
+        // there to the clean activation at its position (one intervention per layer).
+        Tensor x({rb.rows(), d});
+        std::map<int64_t, Intervention> patch;
+        for (size_t s = 0; s < b.items.size(); ++s) {
+            const int64_t i = b.item_layers[s], t = b.items[s];
+            std::copy(start[i]->ptr() + t * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
+            Intervention& e = patch[i];
+            e.rows.push_back(rb.offset[s]);
+            e.values.insert(e.values.end(), src[i]->ptr() + t * d, src[i]->ptr() + (t + 1) * d);
+        }
         Hooks hooks;
-        hooks.add_intervention(hook_name(i), std::move(patch));
-        const Tensor logits = m.forward_rows(i, std::move(x), rb, &hooks);
+        for (auto& [i, e] : patch) hooks.add_intervention(hook_name(i), std::move(e));
+        const Tensor logits = m.forward_rows(b.layer, std::move(x), rb, &hooks);
         for (size_t s = 0; s < b.items.size(); ++s)
-            r.effect.data[i * T + b.items[s]] =
+            r.effect.data[b.item_layers[s] * T + b.items[s]] =
                 logit_metric(logits, static_cast<int64_t>(s), target, other) - r.corrupt_metric;
     });
     normalize_patch(r);
@@ -666,18 +671,23 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
     const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
     parallel_for(std::ssize(batches), [&](int64_t j) {
         const PlanBatch& b = batches[j];
-        const int64_t i = b.layer, Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
         detail::RowBatch rb;
         rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
         rb.prefix_v.assign(prefix_v.begin(), prefix_v.end());
         rb.gpu = gpu;
         rb.fp16 = fp16;
-        for (int64_t h : b.items) rb.add(first[i][h], P - first[i][h]);
-        Tensor x({rb.rows(), d});  // the corrupted residual stream, positions first..pos of each pass
+        for (size_t s = 0; s < b.items.size(); ++s) {
+            const int64_t t0 = first[b.item_layers[s]][b.items[s]];
+            rb.add(t0, P - t0);
+        }
+        if (b.shared()) rb.join = b.item_layers;  // each pass joins at its head's layer
+        Tensor x({rb.rows(), d});  // the corrupted residual stream, positions first..pos of each pass, where it joins
         for (size_t s = 0; s < b.items.size(); ++s)
-            std::copy(start[i]->ptr() + rb.start[s] * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
+            std::copy(start[b.item_layers[s]]->ptr() + rb.start[s] * d, start[b.item_layers[s]]->ptr() + P * d,
+                      x.ptr() + rb.offset[s] * d);
         Hooks hooks;
         for (size_t s = 0; s < b.items.size(); ++s) {  // each pass's head at its positions: the clean output
+            const int64_t i = b.item_layers[s], Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
             const int64_t h = b.items[s], off = rb.offset[s], t0 = rb.start[s];
             std::vector<float> values;
             std::vector<int64_t> rows;
@@ -687,9 +697,9 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
             }
             hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values), std::move(rows)));
         }
-        const Tensor logits = m.forward_rows(i, std::move(x), rb, &hooks);
+        const Tensor logits = m.forward_rows(b.layer, std::move(x), rb, &hooks);
         for (size_t s = 0; s < b.items.size(); ++s)
-            r.effect.data[i * H + b.items[s]] =
+            r.effect.data[b.item_layers[s] * H + b.items[s]] =
                 logit_metric(logits, static_cast<int64_t>(s), target, other) - r.corrupt_metric;
     });
     normalize_patch(r);

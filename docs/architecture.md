@@ -74,7 +74,9 @@ Jobs of many passes go through one planner, `src/model/planner.h`: a list of pro
 patching of the residual stream or of heads, head ablation and reference means, and attribution patching's steps.
 A job is a set of items, each a run of rows from a layer to the last (a prompt, a patched position or head, a step).
 The planner packs them into row batches of at most the job's setting (`batching.max_rows`, `patching.*_batch_rows`),
-most expensive first, and asks placement once per job whether the batches go to the GPU. The analyses run the
+most expensive first, and asks placement once per job whether the batches go to the GPU. Patching's batches take
+sites of several layers when one layer's leave room (short prompts, chosen sites): each pass's rows join the
+batched pass at their own layer (`RowBatch::join`; the layers before run without them). The analyses run the
 batches it returns; they don't size or place them. Analyses with no row batches (composition scores) ask it for
 their multiplies' work alone (`plan_work`).
 

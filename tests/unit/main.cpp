@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     run("core", "matmul", test_matmul);
     run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
     run("core", "settings: files, precedence, bad keys and values", test_settings);
+    run("core", "planner: batches of one layer's items, or of several layers' (each joining at its own)", test_planner_batches);
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
     for (const auto& [name, cfg] : configs()) {
         const Model m = random_model(cfg, 42);

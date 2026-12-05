@@ -184,6 +184,14 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
         CHECK(same_values(head_ablation(m, t, Ablation::Mean, {refs.begin(), refs.begin() + 3}), a1));
         CHECK(same_values(head_means(m, refs, 9).layers.back(), pooled1));
         set_num_threads(0);
+        // Batches of several layers' sites (each joining at its layer) = batches of one layer's: the same passes.
+        detail::set_patch_batch_rows(0, 0);
+        const Tensor shared_r = patch_residual(m, t, corrupt, "resid_mid", 8, 1, 2).effect;
+        const Tensor shared_h = patch_heads(m, t, corrupt, 8, 1, 2).effect;
+        detail::set_share_layers(false);
+        check_close(shared_r, patch_residual(m, t, corrupt, "resid_mid", 8, 1, 2).effect);
+        check_close(shared_h, patch_heads(m, t, corrupt, 8, 1, 2).effect);
+        detail::set_share_layers(true);
     }
     detail::set_patch_batch_rows(0, 0);
     // A copy of the model gets its own GPU context (the context caches weights by address) and the

@@ -40,6 +40,9 @@
       "Rows stacked into one pass by head patching. Builds without a BLAS use 1.")                                    \
     X(ablation_batch_rows, "patching.ablation_batch_rows", true, 256, 1, 1e9,                                         \
       "Rows stacked into one pass by ablation and reference means. Builds without a BLAS use 1.")                     \
+    X(shared_batch_rows, "patching.shared_batch_rows", true, 512, 1, 1e9,                                          \
+      "Exact patching fills a batch whose layer leaves room with the next layers' sites (each pass joining at its "  \
+      "layer), up to this many rows: fewer than a one-layer batch, so that enough batches run side by side.")         \
     X(gradient_batch_rows, "patching.gradient_batch_rows", true, 256, 1, 1e9,                                         \
       "The most rows stacked into one gradient run by attribution patching (it aims for 8 batches, each at least "    \
       "a GPU batch).")                                                                                                \

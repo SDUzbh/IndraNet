@@ -15,6 +15,7 @@ namespace tfi::detail {
 namespace {
 
 std::atomic<int64_t> g_batch_rows{0}, g_head_batch_rows{0};  // test overrides
+std::atomic<bool> g_share_layers{true};
 
 int64_t rows_setting(Knob k) { return gemm_prefers_batches() ? knob_int(k) : 1; }
 
@@ -66,6 +67,7 @@ std::vector<PlanBatch> make_batches(std::vector<std::vector<int64_t>> items_per_
         for (int64_t item : items_per_layer[i]) {
             if (!b.items.empty() && b.rows + rows(i, item) > max_rows) flush();
             b.items.push_back(item);
+            b.item_layers.push_back(i);
             b.rows += rows(i, item);
         }
         if (!b.items.empty()) flush();
@@ -74,17 +76,60 @@ std::vector<PlanBatch> make_batches(std::vector<std::vector<int64_t>> items_per_
     return batches;
 }
 
+std::vector<PlanBatch> make_shared_batches(std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows,
+                                           int64_t max_rows, int64_t shared_rows) {
+    const int64_t L = std::ssize(items_per_layer);
+    std::vector<PlanBatch> batches;
+    PlanBatch b{.layer = -1};
+    auto flush = [&] {
+        if (b.items.empty()) return;
+        batches.push_back(std::move(b));
+        b = PlanBatch{.layer = -1};
+    };
+    for (int64_t i = 0; i < L; ++i) {
+        std::ranges::sort(items_per_layer[i]);  // batches depend only on the set of items
+        for (int64_t item : items_per_layer[i]) {
+            const int64_t n = rows(i, item);
+            // One layer's items up to max_rows; a batch of several layers' up to shared_rows.
+            if (!b.items.empty() && b.rows + n > (b.layer < i ? std::min(shared_rows, max_rows) : max_rows)) flush();
+            if (b.items.empty()) b.layer = i;
+            b.items.push_back(item);
+            b.item_layers.push_back(i);
+            b.rows += n;
+            b.cost += n * (L - i);
+        }
+    }
+    flush();
+    std::ranges::stable_sort(batches, std::ranges::greater{}, &PlanBatch::cost);
+    return batches;
+}
+
 double gpu_work(const Model& m, const std::vector<PlanBatch>& batches) {
     const int64_t rows = gpu_rows(m, m.weight_format() == WeightFormat::fp16);
     double rows_x_layers = 0;
     for (const PlanBatch& b : batches)
-        if (b.rows >= rows) rows_x_layers += static_cast<double>(b.rows) * static_cast<double>(m.cfg().n_layers - b.layer);
+        if (b.rows >= rows) rows_x_layers += static_cast<double>(b.cost);
     return rows_x_layers > 0 ? rows_x_layers * block_weights_per_layer(m) : 0.0;
+}
+
+namespace {
+// Whether a job's batches take items of several layers (Model::run_rows lets them join at their own layer): patching,
+// whose layers often hold too few sites to fill a batch (short prompts, chosen sites). Ablation's layers fill theirs.
+bool shares_layers(JobKind kind) { return kind != JobKind::ablation && g_share_layers; }
+}  // namespace
+
+void set_share_layers(bool on) { g_share_layers = on; }
+
+std::vector<PlanBatch> make_job_batches(JobKind kind, std::vector<std::vector<int64_t>> items_per_layer,
+                                        const ItemRows& rows) {
+    return shares_layers(kind) ? make_shared_batches(std::move(items_per_layer), rows, batch_rows(kind),
+                                                     knob_int(Knob::shared_batch_rows))
+                               : make_batches(std::move(items_per_layer), rows, batch_rows(kind));
 }
 
 Plan plan_job(const Model& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows) {
     Plan p;
-    p.batches = make_batches(std::move(items_per_layer), rows, batch_rows(kind));
+    p.batches = make_job_batches(kind, std::move(items_per_layer), rows);
     p.gpu = gpu_for_work(m, gpu_work(m, p.batches));
     return p;
 }
@@ -93,7 +138,7 @@ void plan_together(const Model& m, const std::vector<std::pair<JobKind, std::vec
                    const std::vector<ItemRows>& rows) {
     double work = 0;
     for (size_t j = 0; j < jobs.size(); ++j)
-        work += gpu_work(m, make_batches(jobs[j].second, rows[j], batch_rows(jobs[j].first)));
+        work += gpu_work(m, make_job_batches(jobs[j].first, jobs[j].second, rows[j]));
     if (work >= gpu_min_work()) m.gpu();
 }
 

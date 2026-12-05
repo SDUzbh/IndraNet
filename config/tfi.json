@@ -15,6 +15,7 @@
     "batch_rows": 1024,
     "head_batch_rows": 1024,
     "ablation_batch_rows": 256,
+    "shared_batch_rows": 512,
     "gradient_batch_rows": 256
   },
   "batching": {

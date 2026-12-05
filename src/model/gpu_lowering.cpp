@@ -53,6 +53,7 @@ enum Slot : int {
     kResid0,
     kResid1,
     kResid2,
+    kJoin,  // the input rows of segments that join a batched pass at a later layer (RowBatch::join)
     kAttnIn,
     kQ,
     kK,
@@ -241,6 +242,9 @@ struct GpuBlocks {
     std::function<void(const std::string& name, int slot, int64_t width, int view, int64_t D)> grad_at = nullptr;
     bool fp16 = false;             // ... and how its runs multiply
     int par_out = -1;              // a parallel-residual MLP's output (set by mlp())
+    // The most rows R grows to (segments joining later, RowBatch::join): a hooked activation's slot holds that many,
+    // so that it can take the joining rows if it is the residual stream.
+    int64_t R_most = 0;
     int next_hand = 0;
     // Inference passes: a run's captures are handed over on another thread while the pass goes on (their slots
     // alternate between two banks), and finish() waits for the last (also before a hook runs on the pass's
@@ -301,7 +305,7 @@ struct GpuBlocks {
                 // except in a gradient pass's own slot, as a hook's edit does.
                 if (cur == slot && !(in_place && !keep)) {
                     cur = hand0 + next_hand++ % kHandSlots;
-                    s.reserve(cur, n);
+                    s.reserve(cur, std::max(R, R_most) * width);
                     s.copy(slot, cur, n);
                 }
                 const Intervention& e = *st.edit;
@@ -324,7 +328,7 @@ struct GpuBlocks {
             return slot;
         }
         const int dst = hand0 + next_hand++ % kHandSlots;
-        std::copy_n(back.ptr(), n, s.reserve(dst, n));
+        std::copy_n(back.ptr(), n, s.reserve(dst, std::max(R, R_most) * width));
         return dst;
     }
     // Captures waiting for the end of the run: the slot the GPU copied the activation into, and how
@@ -925,7 +929,27 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         if (whole_run) s.reserve(kResid2, R * d);
         if (batch.kv)
             for (int64_t l = layer; l < L; ++l) s.reserve(detail::GpuKV::resid(l), R * d);
+        // Segments joining later (RowBatch::join): a layer runs on the rows joined by it (gb.R), the later ones'
+        // inputs waiting in kJoin until they join, copied in after the layer before.
+        const bool joins = !batch.join.empty();
+        if (joins && (batch.kv || whole_run)) throw std::logic_error("run_rows: segments joining a cached or whole pass");
+        auto rows_at = [&](int64_t l) { return joins ? batch.rows_at(l) : R; };
         std::copy_n(x.ptr(), R * d, s.reserve(kResid0, R * d));
+        if (joins) std::copy_n(x.ptr(), R * d, s.reserve(kJoin, R * d));
+        gb.R = rows_at(layer);
+        gb.R_most = R;
+        if (joins && gpu_attention) {  // attention runs on every row (below): its inputs' slots hold them all
+            int64_t widest = 0;
+            for (int64_t l = layer; l < L; ++l) widest = std::max(widest, layer_cfgs_[l].n_heads * layer_cfgs_[l].head_dim());
+            for (int slot : {kQ, kK, kV, kQ2, kK2, kV2, kQn, kKn, kQr, kKr, kZ}) s.reserve(slot, R * widest);
+        }
+        // Attention's segments at layer l: those joined by it.
+        std::optional<detail::RowBatch> joined;
+        auto batch_at = [&](int64_t l) -> const detail::RowBatch& {
+            if (!joins) return batch;
+            joined = batch.joined(l);
+            return *joined;
+        };
         int cur = kResid0;
         LayerSlots ls = inference_slots(layer_cfgs_[layer], layer, cur, out_slot(layer, cur));
         use_qkv(layer);
@@ -951,7 +975,10 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 }
                 const bool pattern = batch.whole && hooks && hooks->matches(p + "hook_pattern");
                 gb.lse = pattern ? static_cast<int>(kLse) : -1;
+                const int64_t rows_now = gb.R;
+                gb.R = R;  // every row, as write_rows described them: a segment not joined yet reads only its own rows
                 gb.attention(l, q, k, v, Tp);
+                gb.R = rows_now;
                 gb.lse = -1;
                 if (batch.kv) {  // the new positions' keys and values (as the hooks left them) join the cache
                     const int64_t Tp_all = batch.kv->cap * batch.kv->regions;
@@ -983,7 +1010,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             } else {  // attention on the CPU, reading q, k, v and writing z in the GPU's slots
                 float* zp = s.reserve(kZ, R * H * D);
                 gb.finish();  // its hooks run here: earlier captures first, as GpuBlocks::at
-                attend_into(l, s.data(q0), s.data(k0), s.data(v0), R, hooks, &batch, zp);
+                attend_into(l, s.data(q0), s.data(k0), s.data(v0), gb.R, hooks, &batch_at(l), zp);
             }
             if (l == L - 1 && !keep.empty()) {  // the last rows of z, the residual stream and a parallel MLP's output
                 const int64_t Hd = H * D;
@@ -1006,6 +1033,11 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 gb.R = S;
             }
             cur = gb.after_attention(l, ls, z);
+            if (l + 1 < L && joins && rows_at(l + 1) > gb.R) {  // segments joining at the next layer
+                const int64_t from = rows_at(l), to = rows_at(l + 1);
+                s.copy(kJoin, cur, (to - from) * d, from * d, from * d);
+                gb.R = to;
+            }
             if (l + 1 < L) {
                 ls = inference_slots(layer_cfgs_[l + 1], l + 1, cur, out_slot(l + 1, cur));
                 use_qkv(l + 1);
@@ -1049,6 +1081,20 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         x = Tensor({R, d});
         std::copy_n(s.data(cur), R * d, x.ptr());
         return last_rows ? lasts(x.ptr()) : x;
+    }
+    if (!batch.join.empty()) {  // each layer on the segments joined by it, the next ones' rows appended
+        Tensor all = std::move(x);
+        int64_t have = batch.rows_at(layer);
+        x = Tensor({have, d}, std::vector<float>(all.ptr(), all.ptr() + have * d));
+        for (int64_t i = layer; i < L; ++i) {
+            if (const int64_t now = batch.rows_at(i); now > have) {
+                x.data.insert(x.data.end(), all.ptr() + have * d, all.ptr() + now * d);
+                x.shape[0] = have = now;
+            }
+            const detail::RowBatch at = batch.joined(i);
+            x = block(i, std::move(x), hooks, &at, i == L - 1 && !keep.empty() ? &keep : nullptr);
+        }
+        return last_rows && keep.empty() ? lasts(x.ptr()) : x;
     }
     for (int64_t i = layer; i < L; ++i)
         x = block(i, std::move(x), hooks, &batch, i == L - 1 && !keep.empty() ? &keep : nullptr);

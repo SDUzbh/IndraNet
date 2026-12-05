@@ -79,6 +79,7 @@ In C++, `tfi/settings.h`: `settings()`, `setting(key)`, `set_setting(key, value)
 | `patching.batch_rows` | 1024 | 1 to 1e+09 | Rows stacked into one pass by residual-stream patching. Builds without a BLAS (whose multiply is no faster on more rows) use 1. |
 | `patching.head_batch_rows` | 1024 | 1 to 1e+09 | Rows stacked into one pass by head patching. Builds without a BLAS use 1. |
 | `patching.ablation_batch_rows` | 256 | 1 to 1e+09 | Rows stacked into one pass by ablation and reference means. Builds without a BLAS use 1. |
+| `patching.shared_batch_rows` | 512 | 1 to 1e+09 | Exact patching fills a batch whose layer leaves room with the next layers' sites (each pass joining at its layer), up to this many rows: fewer than a one-layer batch, so that enough batches run side by side. |
 | `patching.gradient_batch_rows` | 256 | 1 to 1e+09 | The most rows stacked into one gradient run by attribution patching (it aims for 8 batches, each at least a GPU batch). |
 
 ### batching
