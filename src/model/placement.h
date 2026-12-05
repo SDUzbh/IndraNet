@@ -1,6 +1,6 @@
 // Where the model's passes run: every rule that chooses between the CPU and the GPU for a forward pass, a
 // gradient pass or a batch of patched passes, in one place. The rules weigh a pass's work against the GPU's fixed
-// costs (gpu_min_rows, gpu_min_work in backend/backend.h), as measured on an M5 Pro, and follow the device setting
+// costs (gpu_min_rows, gpu_min_work below), as measured on an M5 Pro, and follow the device setting
 // (tfi/device.h). Callers ask here instead of comparing sizes themselves, so that passes meant to agree (e.g.
 // attribution patching's clean and corrupted runs) are always placed alike. Jobs of many batched passes (patching,
 // ablation, prompt lists) ask through the planner (model/planner.h), which sizes their batches. Internal.
@@ -18,6 +18,19 @@ namespace detail {
 
 class Gpu;
 struct RowBatch;
+
+// Batched passes and linear layers with at least this many rows use the GPU (smaller ones are
+// faster on the CPU). GPU-only mode (Device::Gpu): 1.
+int64_t gpu_min_rows();
+// For tests: 0 restores the default; a very large value turns the GPU off.
+void set_gpu_min_rows(int64_t rows);
+// A command uses the GPU only if the multiply-adds its GPU-sized batches would run add up to at
+// least this many (rows x layers x each layer's weights; a gradient run counts 3 passes). Below it,
+// the CPU finishes before the GPU would repay its start-up (about 35 ms in a fresh process).
+// GPU-only mode: 0.
+double gpu_min_work();
+// For tests: 0 restores the default.
+void set_gpu_min_work(double multiply_adds);
 
 // The 2-D weights (multiply-adds per row) of all the model's blocks, and of one block on average.
 double block_weights(const Model& m);

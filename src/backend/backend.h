@@ -363,18 +363,6 @@ class Gpu::Batch {
 // first while the CPU encodes the rest. For tests and tuning: 0 restores the default.
 int64_t commit_linears();
 void set_commit_linears(int64_t n);
-// Batched passes and linear layers with at least this many rows use the GPU (smaller ones are
-// faster on the CPU). GPU-only mode (Device::Gpu): 1.
-int64_t gpu_min_rows();
-// For tests: 0 restores the default; a very large value turns the GPU off.
-void set_gpu_min_rows(int64_t rows);
-// A command uses the GPU only if the multiply-adds its GPU-sized batches would run add up to at
-// least this many (rows x layers x each layer's weights; a gradient run counts 3 passes). Below it,
-// the CPU finishes before the GPU would repay its start-up (about 35 ms in a fresh process).
-// GPU-only mode: 0.
-double gpu_min_work();
-// For tests: 0 restores the default.
-void set_gpu_min_work(double multiply_adds);
 // Whether Gpu::Seq's tiled attention may run on the neural accelerators (Metal 4 tensor operations: Apple10 GPUs,
 // e.g. M5) for head sizes 32, 64, 96 and 128; on (the default) uses them where they are available.
 // For tests, which compare both kernels.

@@ -7,7 +7,6 @@
 #include <string>
 
 #include "backend/backend_impl.h"
-#include "backend/device.h"
 #include "support/settings.h"
 
 namespace tfi {
@@ -22,25 +21,7 @@ std::atomic<int64_t> g_split_dispatches{0}, g_split_chunks{0};  // Gpu::Seq::spl
 std::atomic<int64_t> g_half_written{0}, g_f32_skipped{0};       // Gpu::Seq::half_output_counts
 }  // namespace
 
-// The settings (support/settings.h): placement.gpu_min_rows, placement.gpu_min_work, gpu.commit_linears. The tests'
-// setters override them, 0 or less resetting.
-int64_t gpu_min_rows() {
-    if (gpu_only()) return 1;  // GPU-only: no threshold
-    return knob_int(Knob::gpu_min_rows);
-}
-void set_gpu_min_rows(int64_t rows) {
-    if (rows > 0) set_knob(Knob::gpu_min_rows, static_cast<double>(rows));
-    else reset_knob(Knob::gpu_min_rows);
-}
-double gpu_min_work() {
-    if (gpu_only()) return 0;  // GPU-only: no threshold
-    return knob(Knob::gpu_min_work);
-}
-void set_gpu_min_work(double multiply_adds) {
-    if (multiply_adds > 0) set_knob(Knob::gpu_min_work, multiply_adds);
-    else reset_knob(Knob::gpu_min_work);
-}
-
+// The setting gpu.commit_linears (support/settings.h). The tests' setter overrides it, 0 or less resetting.
 int64_t commit_linears() { return knob_int(Knob::commit_linears); }
 void set_commit_linears(int64_t n) {
     if (n > 0) set_knob(Knob::commit_linears, static_cast<double>(n));

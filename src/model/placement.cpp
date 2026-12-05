@@ -24,6 +24,25 @@ void set_gpu_attention(bool on) { g_gpu_attention = on; }
 void set_gpu_attention_tiled(bool on) { g_attn_tiled = on; }
 bool gpu_attention_tiled() { return g_attn_tiled.load(); }
 
+// The settings placement.gpu_min_rows and placement.gpu_min_work (support/settings.h). The tests' setters override
+// them, 0 or less resetting.
+int64_t gpu_min_rows() {
+    if (gpu_only()) return 1;  // GPU-only: no threshold
+    return knob_int(Knob::gpu_min_rows);
+}
+void set_gpu_min_rows(int64_t rows) {
+    if (rows > 0) set_knob(Knob::gpu_min_rows, static_cast<double>(rows));
+    else reset_knob(Knob::gpu_min_rows);
+}
+double gpu_min_work() {
+    if (gpu_only()) return 0;  // GPU-only: no threshold
+    return knob(Knob::gpu_min_work);
+}
+void set_gpu_min_work(double multiply_adds) {
+    if (multiply_adds > 0) set_knob(Knob::gpu_min_work, multiply_adds);
+    else reset_knob(Knob::gpu_min_work);
+}
+
 double block_weights(const Model& m) { return m.block_weight_count(); }
 
 double block_weights_per_layer(const Model& m) {

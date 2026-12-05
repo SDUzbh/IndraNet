@@ -102,7 +102,7 @@ MPS was 3 times slower.
 
 The thresholds the rules compare against are settings ([settings.md](settings.md)): numbers a config file can change
 without rebuilding, listed in `src/support/settings.h` and read where they are used (`gpu_min_rows`, `gpu_min_work`
-in `src/backend/`). The GPU's capabilities (`Gpu::caps`, which kernels a head size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the
+in placement.h). The GPU's capabilities (`Gpu::caps`, which kernels a head size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the
 others) are in placement.h too.
 
 The GPU computes what the CPU computes. `gpu_lowering.cpp` records each block, and its backward
