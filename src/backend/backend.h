@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 #include "backend/chunks.h"
@@ -231,53 +232,124 @@ class Gpu::Seq {
     // overwrite a slot that they read before writing it (anything the CPU or an earlier run left there).
     void run(bool fp16);
 
-    // An operation as recorded, for backends (which encode them in run()): its slots, sizes and arguments.
-    struct Op {
-        enum Kind {
-            Linear,
-            LinearT,
-            Norm,
-            NormBwd,
-            Act,
-            Glu,
-            Add,
-            Copy,
-            ActBwd,
-            GluBwd,
-            Rope,
-            Attention,
-            AttentionBwd,
-            Pattern,
-            Apply,
-            DPattern,
-            PatternBwd,
-            KvAppend,
-            RoundHalf,
-            SegSum,
-            Edit
-        } kind;
-        int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = 0, j = -1;
-        int kb = -1;                        // Attention: each row's start in pk / pv (uint), or none
-        int more[4] = {0, 0, 0, 0};         // AttentionBwd: delta, dq, dk, dv
-        AttnShape attn{};                   // Attention
-        int64_t heads = 0, D = 0, rot = 0;  // Rope
-        float scale = 1.f;                  // Rope
-        int64_t rows = 0, n = 0;
-        int64_t offset = 0;             // Copy, KvAppend: where in slot a it starts (floats)
-        int64_t offset_y = 0;           // Copy: where in slot c it goes
-        const Tensor* W = nullptr;      // Norm, NormBwd
-        const Tensor* bias = nullptr;   // Norm
-        const Weight* lw = nullptr;     // Linear, LinearT
-        const Weight* lbias = nullptr;  // Linear
-        GpuAct act = GpuAct::Relu;
-        float eps = 0.f;
-        bool layernorm = false;
-        bool inverse = false;  // Rope
-        // Edit: x a, op (0 add, 1 multiply, 2 set) in heads, values_per in rot, offset, n = length, rows, D = width;
-        // the rows listed and the values
-        std::shared_ptr<const std::vector<uint32_t>> rows_listed = nullptr;
-        std::shared_ptr<const std::vector<float>> values = nullptr;
+    // The operations as recorded, for backends (which encode them in run()): one struct per kind, its slots by role
+    // (numbers of slots; -1: none) and its sizes, as the recording methods above take them.
+    struct Linear {  // y = x W^T (+ b)
+        int x, y;
+        int64_t rows;
+        const Weight* W;
+        const Weight* b;
     };
+    struct LinearT {  // dx = dy W
+        int dy, dx;
+        int64_t rows;
+        const Weight* W;
+    };
+    struct Norm {  // y = norm(x) over rows of w->numel() values
+        int x, y;
+        int64_t rows;
+        const Tensor* w;
+        const Tensor* b;
+        bool layernorm;
+        float eps;
+    };
+    struct NormBwd {  // dx from x and dy
+        int x, dy, dx;
+        int64_t rows;
+        const Tensor* w;
+        bool layernorm;
+        float eps;
+    };
+    struct Act {  // x = act(x), in place
+        int x;
+        int64_t n;
+        GpuAct act;
+    };
+    struct Glu {  // gate = act(gate) * up, in place
+        int gate, up;
+        int64_t n;
+        GpuAct act;
+    };
+    struct ActBwd {  // dpre = dpost * act'(pre)
+        int dpost, pre, dpre;
+        int64_t n;
+        GpuAct act;
+    };
+    struct GluBwd {  // dpre = dpost * up * act'(pre), dup = dpost * act(pre)
+        int dpost, pre, up, dpre, dup;
+        int64_t n;
+        GpuAct act;
+    };
+    struct Add {  // out = a + b
+        int a, b, out;
+        int64_t n;
+    };
+    struct Copy {  // y[y_offset..][0, n) = x[x_offset..][0, n)
+        int x, y;
+        int64_t n, x_offset, y_offset;
+    };
+    struct Edit {  // edit()'s, in place; op 0 add, 1 multiply, 2 set; values_per as edit() takes it
+        int x;
+        int64_t rows, width;
+        int op;
+        int64_t offset, length;
+        int values_per;
+        std::shared_ptr<const std::vector<uint32_t>> rows_listed;
+        std::shared_ptr<const std::vector<float>> values;
+    };
+    struct KvAppend {  // kv_append()'s; src_offset = src_row * heads * D floats
+        int src, dst;
+        int64_t rows, heads, D, cap, start, src_offset;
+        bool half;
+    };
+    struct RoundHalf {  // x[0, n) rounded to fp16 values, in place
+        int x;
+        int64_t n;
+    };
+    struct SegSum {  // segment_sum()'s
+        int x, y;
+        int64_t segments, T, first, last, d;
+    };
+    struct Rope {  // y = rope(x), rope()'s
+        int x, y, inv_freq, meta;
+        int64_t rows, heads, D, rot;
+        bool inverse;
+        float scale;
+    };
+    struct Attention {  // attention()'s (slopes: meta when there are none)
+        int q, k, v, z, pk, pv, meta, slopes, blk, lse, kbase;
+        AttnShape shape;
+    };
+    struct AttentionBwd {  // attention_backward()'s
+        AttnSlots in;
+        int delta, dq, dk, dv;
+        AttnShape shape;
+    };
+    struct Pattern {  // attention_pattern()'s (slopes: lse when there are none)
+        int q, k, lse, slopes, P;
+        AttnShape shape;
+    };
+    struct Apply {  // attention_apply()'s
+        int P, v, z;
+        AttnShape shape;
+    };
+    struct DPattern {  // attention_dpattern()'s
+        int dz, v, dP;
+        AttnShape shape;
+    };
+    struct PatternBwd {  // attention_backward_pattern()'s (in.lse, meta, slopes and blk unused)
+        AttnSlots in;
+        int P, dP, dS, delta, dq, dk, dv;
+        AttnShape shape;
+    };
+    using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Edit, KvAppend,
+                            RoundHalf, SegSum, Rope, Attention, AttentionBwd, Pattern, Apply, DPattern, PatternBwd>;
+    // The slots an operation reads and those it writes (an in-place one's in both), for backends' scheduling.
+    static std::vector<int> reads(const Op& op);
+    static std::vector<int> writes(const Op& op);
+    static bool is_multiply(const Op& op) {
+        return std::holds_alternative<Linear>(op) || std::holds_alternative<LinearT>(op);
+    }
 
   private:
     std::vector<Op> ops_;

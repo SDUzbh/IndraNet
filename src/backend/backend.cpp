@@ -102,63 +102,23 @@ float* Gpu::Seq::data(int slot) { return impl_->data(slot); }
 void Gpu::Seq::linear(int x, int y, int64_t rows, const Weight& W, const Weight* b) {
     if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
     if (b && b->is_fp16()) throw std::invalid_argument("Gpu::Seq: linear biases must be float32");
-    Op op{Op::Linear};
-    op.a = x;
-    op.c = y;
-    op.rows = rows;
-    op.lw = &W;
-    op.lbias = b;
-    ops_.push_back(op);
+    ops_.push_back(Linear{x, y, rows, &W, b});
 }
 
 void Gpu::Seq::norm(int x, int y, int64_t rows, const Tensor& w, const Tensor* b, bool layernorm, float eps) {
     if (b && !layernorm) throw std::invalid_argument("Gpu::Seq: rmsnorm has no bias");
-    Op op{Op::Norm};
-    op.a = x;
-    op.c = y;
-    op.rows = rows;
-    op.W = &w;
-    op.bias = b;
-    op.layernorm = layernorm;
-    op.eps = eps;
-    ops_.push_back(op);
+    ops_.push_back(Norm{x, y, rows, &w, b, layernorm, eps});
 }
 
-void Gpu::Seq::activate(int x, int64_t n, GpuAct act) {
-    Op op{Op::Act};
-    op.a = x;
-    op.n = n;
-    op.act = act;
-    ops_.push_back(op);
-}
+void Gpu::Seq::activate(int x, int64_t n, GpuAct act) { ops_.push_back(Act{x, n, act}); }
 
-void Gpu::Seq::glu(int gate, int up, int64_t n, GpuAct act) {
-    Op op{Op::Glu};
-    op.a = gate;
-    op.b = up;
-    op.n = n;
-    op.act = act;
-    ops_.push_back(op);
-}
+void Gpu::Seq::glu(int gate, int up, int64_t n, GpuAct act) { ops_.push_back(Glu{gate, up, n, act}); }
 
-void Gpu::Seq::add(int a, int b, int out, int64_t n) {
-    Op op{Op::Add};
-    op.a = a;
-    op.b = b;
-    op.c = out;
-    op.n = n;
-    ops_.push_back(op);
-}
+void Gpu::Seq::add(int a, int b, int out, int64_t n) { ops_.push_back(Add{a, b, out, n}); }
 
 void Gpu::Seq::copy(int x, int y, int64_t n, int64_t x_offset, int64_t y_offset) {
     if (x_offset < 0 || y_offset < 0) throw std::invalid_argument("Gpu::Seq: negative copy offset");
-    Op op{Op::Copy};
-    op.a = x;
-    op.c = y;
-    op.n = n;
-    op.offset = x_offset;
-    op.offset_y = y_offset;
-    ops_.push_back(op);
+    ops_.push_back(Copy{x, y, n, x_offset, y_offset});
 }
 
 void Gpu::Seq::edit(int x, int64_t rows, int64_t width, int op_kind, int64_t offset, int64_t length,
@@ -171,76 +131,32 @@ void Gpu::Seq::edit(int x, int64_t rows, int64_t width, int op_kind, int64_t off
     if (std::ssize(values) != want) throw std::invalid_argument("Gpu::Seq: an edit's values don't match its span");
     for (uint32_t r : rows_listed)
         if (r >= rows) throw std::invalid_argument("Gpu::Seq: an edit's row outside the slot");
-    Op op{Op::Edit};
-    op.a = x;
-    op.rows = rows;
-    op.D = width;
-    op.offset = offset;
-    op.n = length;
-    op.heads = op_kind;
-    op.rot = values_per;
-    op.rows_listed = std::make_shared<const std::vector<uint32_t>>(std::move(rows_listed));
-    op.values = std::make_shared<const std::vector<float>>(std::move(values));
-    ops_.push_back(op);
+    ops_.push_back(Edit{x, rows, width, op_kind, offset, length, values_per,
+                        std::make_shared<const std::vector<uint32_t>>(std::move(rows_listed)),
+                        std::make_shared<const std::vector<float>>(std::move(values))});
 }
 
 void Gpu::Seq::segment_sum(int x, int y, int64_t segments, int64_t T, int64_t first, int64_t last, int64_t d) {
     if (first < 0 || first > last || last > T) throw std::invalid_argument("Gpu::Seq: segment_sum rows out of range");
-    Op op{Op::SegSum};
-    op.a = x;
-    op.c = y;
-    op.rows = segments;
-    op.n = T;
-    op.offset = first;
-    op.offset_y = last;
-    op.D = d;
-    ops_.push_back(op);
+    ops_.push_back(SegSum{x, y, segments, T, first, last, d});
 }
 
 void Gpu::Seq::linear_t(int dy, int dx, int64_t rows, const Weight& W) {
     if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
-    Op op{Op::LinearT};
-    op.a = dy;
-    op.c = dx;
-    op.rows = rows;
-    op.lw = &W;
-    ops_.push_back(op);
+    ops_.push_back(LinearT{dy, dx, rows, &W});
 }
 
 void Gpu::Seq::norm_backward(int x, int dy, int dx, int64_t rows, const Tensor& w, bool layernorm, float eps) {
-    Op op{Op::NormBwd};
-    op.a = x;
-    op.b = dy;
-    op.c = dx;
-    op.rows = rows;
-    op.W = &w;
-    op.layernorm = layernorm;
-    op.eps = eps;
-    ops_.push_back(op);
+    ops_.push_back(NormBwd{x, dy, dx, rows, &w, layernorm, eps});
 }
 
-void Gpu::Seq::round_half(int x, int64_t n) {
-    Op op{Op::RoundHalf};
-    op.a = x;
-    op.n = n;
-    ops_.push_back(op);
-}
+void Gpu::Seq::round_half(int x, int64_t n) { ops_.push_back(RoundHalf{x, n}); }
 
 void Gpu::Seq::kv_append(int src, int dst, int64_t rows, int64_t heads, int64_t D, int64_t cap, int64_t start,
                          int64_t src_row, bool half) {
     if (src == dst) throw std::invalid_argument("Gpu::Seq: kv_append into the slot it reads");
     if (src_row < 0) throw std::invalid_argument("Gpu::Seq: negative kv_append row");
-    Op op{Op::KvAppend};
-    op.inverse = half;
-    op.offset = src_row * heads * D;
-    op.a = src;
-    op.c = dst;
-    op.rows = rows;
-    op.heads = heads;
-    op.D = D;
-    op.n = cap;
-    op.rot = start;
-    ops_.push_back(op);
+    ops_.push_back(KvAppend{src, dst, rows, heads, D, cap, start, src_row * heads * D, half});
 }
 
 void Gpu::Seq::rope(int x, int y, int64_t rows, int64_t heads, int64_t D, int64_t rot, int inv_freq, int meta,
@@ -248,72 +164,30 @@ void Gpu::Seq::rope(int x, int y, int64_t rows, int64_t heads, int64_t D, int64_
     if (rot < 0 || rot % 2 || rot > D)
         throw std::invalid_argument("Gpu::Seq: RoPE rotates an even number of values, at most D");
     if (x == y) throw std::invalid_argument("Gpu::Seq: RoPE works out of place");
-    Op op{Op::Rope};
-    op.a = x;
-    op.c = y;
-    op.d = inv_freq;
-    op.e = meta;
-    op.rows = rows;
-    op.heads = heads;
-    op.D = D;
-    op.rot = rot;
-    op.inverse = inverse;
-    op.scale = scale;
-    ops_.push_back(op);
+    ops_.push_back(Rope{x, y, inv_freq, meta, rows, heads, D, rot, inverse, scale});
 }
-
 
 void Gpu::Seq::attention(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
                          int blk, int lse, int kbase) {
     if (z == q || z == k || z == v) throw std::invalid_argument("Gpu::Seq: attention writes z to a slot of its own");
     if (lse >= 0 && (lse == q || lse == k || lse == v || lse == z))
         throw std::invalid_argument("Gpu::Seq: attention writes lse to a slot of its own");
-    Op op{Op::Attention};
-    op.a = q;
-    op.b = k;
-    op.c = z;
-    op.d = v;
-    op.e = pk;
-    op.f = pv;
-    op.g = meta;
-    op.h = slopes;
-    op.i = blk;
-    op.j = lse;
-    op.kb = kbase;
-    op.attn = shape;
-    ops_.push_back(op);
+    ops_.push_back(Attention{q, k, v, z, pk, pv, meta, slopes, blk, lse, kbase, shape});
 }
 
 void Gpu::Seq::attention_pattern(int q, int k, int lse, int slopes, int P, const AttnShape& shape) {
     if (P == q || P == k || P == lse) throw std::invalid_argument("Gpu::Seq: the pattern goes to a slot of its own");
-    Op op{Op::Pattern};
-    op.a = q;
-    op.b = k;
-    op.f = lse;
-    op.h = slopes;
-    op.c = P;
-    op.attn = shape;
-    ops_.push_back(op);
+    ops_.push_back(Pattern{q, k, lse, slopes, P, shape});
 }
 
 void Gpu::Seq::attention_apply(int P, int v, int z, const AttnShape& shape) {
     if (z == P || z == v) throw std::invalid_argument("Gpu::Seq: attention writes z to a slot of its own");
-    Op op{Op::Apply};
-    op.a = P;
-    op.d = v;
-    op.c = z;
-    op.attn = shape;
-    ops_.push_back(op);
+    ops_.push_back(Apply{P, v, z, shape});
 }
 
 void Gpu::Seq::attention_dpattern(int dz, int v, int dP, const AttnShape& shape) {
     if (dP == dz || dP == v) throw std::invalid_argument("Gpu::Seq: the pattern's gradient goes to a slot of its own");
-    Op op{Op::DPattern};
-    op.a = dz;
-    op.d = v;
-    op.c = dP;
-    op.attn = shape;
-    ops_.push_back(op);
+    ops_.push_back(DPattern{dz, v, dP, shape});
 }
 
 void Gpu::Seq::attention_backward_pattern(const AttnSlots& in, int P, int dP, int dS, int delta, int dq, int dk, int dv,
@@ -326,21 +200,7 @@ void Gpu::Seq::attention_backward_pattern(const AttnSlots& in, int P, int dP, in
             throw std::invalid_argument("Gpu::Seq: attention's backward pass writes six different slots");
     }
     if (shape.Tp != 0) throw std::invalid_argument("Gpu::Seq: attention's backward pass takes no earlier positions");
-    Op op{Op::PatternBwd};
-    op.a = in.q;
-    op.b = in.k;
-    op.d = in.v;
-    op.c = in.z;
-    op.e = in.dz;
-    op.f = P;
-    op.g = dP;
-    op.h = dS;
-    op.more[0] = delta;
-    op.more[1] = dq;
-    op.more[2] = dk;
-    op.more[3] = dv;
-    op.attn = shape;
-    ops_.push_back(op);
+    ops_.push_back(PatternBwd{in, P, dP, dS, delta, dq, dk, dv, shape});
 }
 
 void Gpu::Seq::attention_backward(const AttnSlots& in, int delta, int dq, int dk, int dv, const AttnShape& shape) {
@@ -350,45 +210,92 @@ void Gpu::Seq::attention_backward(const AttnSlots& in, int delta, int dq, int dk
     if (delta == dq || delta == dk || delta == dv || dq == dk || dq == dv || dk == dv)
         throw std::invalid_argument("Gpu::Seq: attention's backward pass writes four different slots");
     if (shape.Tp != 0) throw std::invalid_argument("Gpu::Seq: attention's backward pass takes no earlier positions");
-    Op op{Op::AttentionBwd};
-    op.a = in.q;
-    op.b = in.k;
-    op.d = in.v;
-    op.c = in.z;
-    op.e = in.dz;
-    op.f = in.lse;
-    op.g = in.meta;
-    op.h = in.slopes;
-    op.more[0] = delta;
-    op.more[1] = dq;
-    op.more[2] = dk;
-    op.more[3] = dv;
-    op.i = in.blk;
-    op.attn = shape;
-    ops_.push_back(op);
+    ops_.push_back(AttentionBwd{in, delta, dq, dk, dv, shape});
 }
 
 void Gpu::Seq::act_backward(int dpost, int pre, int dpre, int64_t n, GpuAct act) {
-    Op op{Op::ActBwd};
-    op.a = dpost;
-    op.b = pre;
-    op.c = dpre;
-    op.n = n;
-    op.act = act;
-    ops_.push_back(op);
+    ops_.push_back(ActBwd{dpost, pre, dpre, n, act});
 }
 
 void Gpu::Seq::glu_backward(int dpost, int pre, int up, int dpre, int dup, int64_t n, GpuAct act) {
-    Op op{Op::GluBwd};
-    op.a = dpost;
-    op.b = pre;
-    op.c = up;
-    op.d = dpre;
-    op.e = dup;
-    op.n = n;
-    op.act = act;
-    ops_.push_back(op);
+    ops_.push_back(GluBwd{dpost, pre, up, dpre, dup, n, act});
 }
+
+namespace {
+template <class... F>
+struct Overloads : F... {
+    using F::operator()...;
+};
+// The slots, without the -1s (none).
+std::vector<int> slots_of(std::initializer_list<int> s) {
+    std::vector<int> out;
+    for (int x : s)
+        if (x >= 0) out.push_back(x);
+    return out;
+}
+}  // namespace
+
+std::vector<int> Gpu::Seq::reads(const Op& op) {
+    using S = Seq;
+    return std::visit(
+        Overloads{
+            [](const S::Linear& o) { return slots_of({o.x}); },
+            [](const S::LinearT& o) { return slots_of({o.dy}); },
+            [](const S::Norm& o) { return slots_of({o.x}); },
+            [](const S::NormBwd& o) { return slots_of({o.x, o.dy}); },
+            [](const S::Act& o) { return slots_of({o.x}); },
+            [](const S::Glu& o) { return slots_of({o.gate, o.up}); },
+            [](const S::ActBwd& o) { return slots_of({o.dpost, o.pre}); },
+            [](const S::GluBwd& o) { return slots_of({o.dpost, o.pre, o.up}); },
+            [](const S::Add& o) { return slots_of({o.a, o.b}); },
+            [](const S::Copy& o) { return slots_of({o.x}); },
+            [](const S::Edit& o) { return slots_of({o.x}); },
+            [](const S::KvAppend& o) { return slots_of({o.src}); },
+            [](const S::RoundHalf& o) { return slots_of({o.x}); },
+            [](const S::SegSum& o) { return slots_of({o.x}); },
+            [](const S::Rope& o) { return slots_of({o.x, o.inv_freq, o.meta}); },
+            [](const S::Attention& o) {
+                return slots_of({o.q, o.k, o.v, o.pk, o.pv, o.meta, o.slopes, o.blk, o.kbase});
+            },
+            [](const S::AttentionBwd& o) {
+                return slots_of({o.in.q, o.in.k, o.in.v, o.in.z, o.in.dz, o.in.lse, o.in.meta, o.in.slopes, o.in.blk});
+            },
+            [](const S::Pattern& o) { return slots_of({o.q, o.k, o.lse, o.slopes}); },
+            [](const S::Apply& o) { return slots_of({o.P, o.v}); },
+            [](const S::DPattern& o) { return slots_of({o.dz, o.v}); },
+            [](const S::PatternBwd& o) { return slots_of({o.in.q, o.in.k, o.in.v, o.in.z, o.in.dz, o.P}); },
+        },
+        op);
+}
+
+std::vector<int> Gpu::Seq::writes(const Op& op) {
+    using S = Seq;
+    return std::visit(Overloads{
+                          [](const S::Linear& o) { return slots_of({o.y}); },
+                          [](const S::LinearT& o) { return slots_of({o.dx}); },
+                          [](const S::Norm& o) { return slots_of({o.y}); },
+                          [](const S::NormBwd& o) { return slots_of({o.dx}); },
+                          [](const S::Act& o) { return slots_of({o.x}); },
+                          [](const S::Glu& o) { return slots_of({o.gate}); },
+                          [](const S::ActBwd& o) { return slots_of({o.dpre}); },
+                          [](const S::GluBwd& o) { return slots_of({o.dpre, o.dup}); },
+                          [](const S::Add& o) { return slots_of({o.out}); },
+                          [](const S::Copy& o) { return slots_of({o.y}); },
+                          [](const S::Edit& o) { return slots_of({o.x}); },
+                          [](const S::KvAppend& o) { return slots_of({o.dst}); },
+                          [](const S::RoundHalf& o) { return slots_of({o.x}); },
+                          [](const S::SegSum& o) { return slots_of({o.y}); },
+                          [](const S::Rope& o) { return slots_of({o.y}); },
+                          [](const S::Attention& o) { return slots_of({o.z, o.lse}); },
+                          [](const S::AttentionBwd& o) { return slots_of({o.delta, o.dq, o.dk, o.dv}); },
+                          [](const S::Pattern& o) { return slots_of({o.P}); },
+                          [](const S::Apply& o) { return slots_of({o.z}); },
+                          [](const S::DPattern& o) { return slots_of({o.dP}); },
+                          [](const S::PatternBwd& o) { return slots_of({o.dP, o.dS, o.delta, o.dq, o.dk, o.dv}); },
+                      },
+                      op);
+}
+
 void Gpu::Seq::run(bool fp16) {
     if (ops_.empty()) return;
     struct Clear {  // the next run starts empty, even after a failure

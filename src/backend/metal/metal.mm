@@ -1727,7 +1727,8 @@ struct MetalSeq final : Gpu::SeqBackend {
         id<MTLBuffer> buf = nil, half = nil;  // half: fp16 copy for half-precision multiplies
         int64_t floats = 0;
     };
-    using Op = Gpu::Seq::Op;
+    using S = Gpu::Seq;
+    using Op = S::Op;
     using AttnShape = Gpu::Seq::AttnShape;
     using AttnSlots = Gpu::Seq::AttnSlots;
     static constexpr int64_t kMaxHeadDim = Gpu::kMaxHeadDim;
@@ -1813,19 +1814,11 @@ struct MetalSeq final : Gpu::SeqBackend {
     // The slot an operation writes that a multiply may read next, and how many values: Norm, Act, Glu and
     // Attention. -1 for the others.
     static std::pair<int, int64_t> multiply_input(const Op& op) {
-        switch (op.kind) {
-            case Op::Norm: return {op.c, op.rows * op.W->numel()};
-            case Op::Act:
-            case Op::Glu: return {op.a, op.n};
-            case Op::Attention: return {op.c, op.attn.rows * op.attn.H * op.attn.D};
-            default: return {-1, 0};
-        }
-    }
-    static bool mentions(const Op& o, int t) {
-        for (const int x : {o.a, o.b, o.c, o.d, o.e, o.f, o.g, o.h, o.i, o.j, o.kb, o.more[0], o.more[1], o.more[2],
-                            o.more[3]})
-            if (x == t) return true;
-        return false;
+        if (const auto* o = std::get_if<S::Norm>(&op)) return {o->y, o->rows * o->w->numel()};
+        if (const auto* o = std::get_if<S::Act>(&op)) return {o->x, o->n};
+        if (const auto* o = std::get_if<S::Glu>(&op)) return {o->gate, o->n};
+        if (const auto* o = std::get_if<S::Attention>(&op)) return {o->z, o->shape.rows * o->shape.H * o->shape.D};
+        return {-1, 0};
     }
     // For an fp16 attempt, per operation: kHalfOut where its output (multiply_input) is read by a half-precision
     // multiply before anything overwrites it, so it writes that fp16 copy itself instead of half_k making one
@@ -1835,30 +1828,48 @@ struct MetalSeq final : Gpu::SeqBackend {
     static constexpr uint8_t kHalfOut = 1, kSkipF32 = 2;
     std::vector<uint8_t> plan_half_outputs() {
         std::vector<uint8_t> plan(ops.size(), 0);
+        // Per operation: the slots it names, and the one it writes whole without reading it (a multiply's, a
+        // norm's or attention's output; -1 for the others) with how many values.
+        struct Use {
+            std::vector<int> reads, names;
+            int whole = -1;
+            int64_t whole_n = 0;
+        };
+        std::vector<Use> use(ops.size());
+        for (size_t j = 0; j < ops.size(); ++j) {
+            const Op& o = ops[j];
+            Use& u = use[j];
+            u.reads = S::reads(o);
+            u.names = u.reads;
+            for (const int w : S::writes(o)) u.names.push_back(w);
+            if (const auto* l = std::get_if<S::Linear>(&o)) u.whole = l->y, u.whole_n = l->rows * l->W->shape[0];
+            else if (const auto* l = std::get_if<S::LinearT>(&o)) u.whole = l->dx, u.whole_n = l->rows * l->W->shape[1];
+            else if (std::holds_alternative<S::Norm>(o) || std::holds_alternative<S::Attention>(o))
+                std::tie(u.whole, u.whole_n) = multiply_input(o);
+            if (std::ranges::find(u.reads, u.whole) != u.reads.end()) u.whole = -1;
+        }
+        auto has = [](const std::vector<int>& slots, int t) { return std::ranges::find(slots, t) != slots.end(); };
         for (size_t i = 0; i < ops.size(); ++i) {
             const auto [t, n] = multiply_input(ops[i]);
             if (t < 0 || n == 0) continue;
             bool half_reader = false, other_reader = false, overwritten = false;
             for (size_t j = i + 1; j < ops.size() && !other_reader && !overwritten; ++j) {
                 const Op& o = ops[j];
-                const bool multiply = o.kind == Op::Linear || o.kind == Op::LinearT;
-                if (multiply && o.a == t && o.c != t) {
-                    const int64_t reads = o.rows * (o.kind == Op::Linear ? o.lw->shape[1] : o.lw->shape[0]);
-                    const MetalImpl::WBuf wb = g.weight_for(*o.lw, true);
+                // A multiply that reads t (and writes elsewhere): fp16 if its weight is, reading no more than n.
+                const Weight* w = nullptr;
+                int64_t reads = 0;
+                if (const auto* l = std::get_if<S::Linear>(&o); l && l->x == t && l->y != t)
+                    w = l->W, reads = l->rows * l->W->shape[1];
+                else if (const auto* l = std::get_if<S::LinearT>(&o); l && l->dy == t && l->dx != t)
+                    w = l->W, reads = l->rows * l->W->shape[0];
+                if (w) {
+                    const MetalImpl::WBuf wb = g.weight_for(*w, true);
                     if (wb.buf && wb.half && reads <= n) half_reader = true;
                     else other_reader = true;
                     continue;
                 }
-                // Multiplies, norms and attention write their output (c) whole, without reading it.
-                const int64_t writes = multiply ? o.rows * (o.kind == Op::Linear ? o.lw->shape[0] : o.lw->shape[1])
-                                       : o.kind == Op::Norm || o.kind == Op::Attention ? multiply_input(o).second
-                                                                                       : 0;
-                const bool reads_it = o.a == t || (o.kind == Op::Attention &&
-                                                   std::ranges::any_of(std::array{o.b, o.d, o.e, o.f, o.g, o.h, o.i,
-                                                                                  o.j, o.kb},
-                                                                       [t](int x) { return x == t; }));
-                if (o.c == t && writes >= n && !reads_it) overwritten = true;
-                else if (mentions(o, t)) other_reader = true;
+                if (use[j].whole == t && use[j].whole_n >= n) overwritten = true;
+                else if (has(use[j].names, t)) other_reader = true;
             }
             if (half_reader) plan[i] = kHalfOut | (!other_reader && overwritten ? kSkipF32 : 0);
         }
@@ -1888,18 +1899,21 @@ struct MetalSeq final : Gpu::SeqBackend {
         return s.half;
     }
 
-    void encode_linear(const Op& op, bool fp16) {
-        const Weight& W = *op.lw;
-        const int64_t m = op.rows, n = W.shape[0], k = W.shape[1];
-        need(op.a, m * k);
-        need(op.c, m * n);
+    // One encoder per kind of operation (encode visits them).
+
+    // y (m, n) = x (m, k) W^T (+ b), W (n, k).
+    void encode_op(const S::Linear& o, bool fp16) {
+        const Weight& W = *o.W;
+        const int64_t m = o.rows, n = W.shape[0], k = W.shape[1];
+        need(o.x, m * k);
+        need(o.y, m * n);
         if (m == 0 || n == 0) return;
         if (k == 0) throw std::logic_error("Gpu::Seq: linear with an empty input");
         MetalImpl::WBuf wb = fp16 ? g.weight_for(W, true) : MetalImpl::WBuf{};
         const bool half = wb.buf && wb.half;  // fp16 inputs
-        id<MTLBuffer> in = slot(op.a).buf;
+        id<MTLBuffer> in = slot(o.x).buf;
         if (half) {
-            in = half_copy(op.a, m * k);
+            in = half_copy(o.x, m * k);
         } else {
             wb = g.weight_for(W, false);
         }
@@ -1922,32 +1936,32 @@ struct MetalSeq final : Gpu::SeqBackend {
                                                                        dataType:MPSDataTypeFloat32];
         MPSMatrix* mx = [[MPSMatrix alloc] initWithBuffer:in descriptor:dx];
         MPSMatrix* mw = [[MPSMatrix alloc] initWithBuffer:wb.buf descriptor:dw];
-        MPSMatrix* my = [[MPSMatrix alloc] initWithBuffer:slot(op.c).buf descriptor:dy];
+        MPSMatrix* my = [[MPSMatrix alloc] initWithBuffer:slot(o.y).buf descriptor:dy];
         [mm(m, n, k) encodeToCommandBuffer:cmd leftMatrix:mx rightMatrix:mw resultMatrix:my];
-        if (op.lbias) {
-            if (op.lbias->numel() != n) throw std::invalid_argument("Gpu::Seq: bias does not match the weight");
+        if (o.b) {
+            if (o.b->numel() != n) throw std::invalid_argument("Gpu::Seq: bias does not match the weight");
             const BiasArgs args{u32(m * n), u32(n)};
             id<MTLComputeCommandEncoder> e = compute();
             [e setComputePipelineState:g.bias_k];
-            [e setBuffer:slot(op.c).buf offset:0 atIndex:0];
-            [e setBuffer:g.weight_buffer(op.lbias->f32(), false) offset:0 atIndex:1];
+            [e setBuffer:slot(o.y).buf offset:0 atIndex:0];
+            [e setBuffer:g.weight_buffer(o.b->f32(), false) offset:0 atIndex:1];
             [e setBytes:&args length:sizeof args atIndex:2];
             dispatch(g.bias_k, m * n);
         }
     }
 
     // dx (m, k) = dy (m, n) W, W (n, k).
-    void encode_linear_t(const Op& op, bool fp16) {
-        const Weight& W = *op.lw;
-        const int64_t m = op.rows, n = W.shape[0], k = W.shape[1];
-        need(op.a, m * n);
-        need(op.c, m * k);
+    void encode_op(const S::LinearT& o, bool fp16) {
+        const Weight& W = *o.W;
+        const int64_t m = o.rows, n = W.shape[0], k = W.shape[1];
+        need(o.dy, m * n);
+        need(o.dx, m * k);
         if (m == 0 || k == 0) return;
         if (n == 0) throw std::logic_error("Gpu::Seq: linear_t with an empty input");
         MetalImpl::WBuf wb = fp16 ? g.weight_for(W, true) : MetalImpl::WBuf{};
         const bool half = wb.buf && wb.half;  // fp16 inputs
-        id<MTLBuffer> in = slot(op.a).buf;
-        if (half) in = half_copy(op.a, m * n);
+        id<MTLBuffer> in = slot(o.dy).buf;
+        if (half) in = half_copy(o.dy, m * n);
         else wb = g.weight_for(W, false);
         end_compute();
         MPSMatrixDescriptor* ddy =
@@ -1958,630 +1972,622 @@ struct MetalSeq final : Gpu::SeqBackend {
         MPSMatrixDescriptor* dw =
             [MPSMatrixDescriptor matrixDescriptorWithRows:n
                                                   columns:k
-                                                 rowBytes:k * (wb.half ? sizeof(__fp16) : sizeof(float))dataType:wb.half
-                                                              ? MPSDataTypeFloat16
-                                                              : MPSDataTypeFloat32];
+                                                 rowBytes:k * (wb.half ? sizeof(__fp16) : sizeof(float))
+                                                 dataType:wb.half ? MPSDataTypeFloat16 : MPSDataTypeFloat32];
         MPSMatrixDescriptor* ddx = [MPSMatrixDescriptor matrixDescriptorWithRows:m
                                                                          columns:k
                                                                         rowBytes:k * sizeof(float)
                                                                         dataType:MPSDataTypeFloat32];
         MPSMatrix* mdy = [[MPSMatrix alloc] initWithBuffer:in descriptor:ddy];
         MPSMatrix* mw = [[MPSMatrix alloc] initWithBuffer:wb.buf descriptor:dw];
-        MPSMatrix* mdx = [[MPSMatrix alloc] initWithBuffer:slot(op.c).buf descriptor:ddx];
+        MPSMatrix* mdx = [[MPSMatrix alloc] initWithBuffer:slot(o.dx).buf descriptor:ddx];
         [mm(m, k, n, false) encodeToCommandBuffer:cmd leftMatrix:mdy rightMatrix:mw resultMatrix:mdx];
     }
 
-    void encode(const Op& op, bool fp16) {
-        using enum Op::Kind;
-        switch (op.kind) {
-            case Linear: encode_linear(op, fp16); break;
-            case LinearT: encode_linear_t(op, fp16); break;
-            case NormBwd: {
-                const int64_t d = op.W->numel();
-                need(op.a, op.rows * d);
-                need(op.b, op.rows * d);
-                need(op.c, op.rows * d);
-                if (op.rows == 0 || d == 0) break;
-                const NormArgs args{u32(d), op.eps, op.layernorm ? 1u : 0u, 0u};
-                id<MTLBuffer> wb = g.weight_buffer(*op.W, false);
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:g.norm_bwd_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                [e setBuffer:wb offset:0 atIndex:2];
-                [e setBuffer:slot(op.c).buf offset:0 atIndex:3];
-                [e setBytes:&args length:sizeof args atIndex:4];
-                const NSUInteger tg = std::min<NSUInteger>(256, g.norm_bwd_k.maxTotalThreadsPerThreadgroup);
-                [e dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(op.rows), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                break;
+    void encode_op(const S::Norm& o, bool) {
+        const int64_t d = o.w->numel();
+        need(o.x, o.rows * d);
+        need(o.y, o.rows * d);
+        if (o.rows == 0 || d == 0) return;
+        if (o.b && o.b->numel() != d) throw std::invalid_argument("Gpu::Seq: norm bias does not match");
+        NormArgs args{u32(d), o.eps, o.layernorm ? 1u : 0u, o.b ? 1u : 0u};
+        args.half_out = out_plan & kHalfOut ? 1u : 0u;
+        args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
+        id<MTLBuffer> wb = g.weight_buffer(*o.w, false);
+        id<MTLBuffer> hb = args.half_out ? half_out(o.y, o.rows * d) : slot(o.y).buf;
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.norm_k];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.y).buf offset:0 atIndex:1];
+        [e setBuffer:wb offset:0 atIndex:2];
+        [e setBuffer:o.b ? g.weight_buffer(*o.b, false) : wb offset:0 atIndex:3];
+        [e setBytes:&args length:sizeof args atIndex:4];
+        [e setBuffer:hb offset:0 atIndex:5];
+        [e setBuffer:flag offset:0 atIndex:6];
+        const NSUInteger tg = std::min<NSUInteger>(256, g.norm_k.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(o.rows), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    void encode_op(const S::NormBwd& o, bool) {
+        const int64_t d = o.w->numel();
+        need(o.x, o.rows * d);
+        need(o.dy, o.rows * d);
+        need(o.dx, o.rows * d);
+        if (o.rows == 0 || d == 0) return;
+        const NormArgs args{u32(d), o.eps, o.layernorm ? 1u : 0u, 0u};
+        id<MTLBuffer> wb = g.weight_buffer(*o.w, false);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.norm_bwd_k];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.dy).buf offset:0 atIndex:1];
+        [e setBuffer:wb offset:0 atIndex:2];
+        [e setBuffer:slot(o.dx).buf offset:0 atIndex:3];
+        [e setBytes:&args length:sizeof args atIndex:4];
+        const NSUInteger tg = std::min<NSUInteger>(256, g.norm_bwd_k.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(o.rows), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // act_k on x, or glu_k on x and up (up >= 0), in place in x.
+    void activation(id<MTLComputePipelineState> k, int x, int up, int64_t n, GpuAct act) {
+        need(x, n);
+        if (up >= 0) need(up, n);
+        if (n == 0) return;
+        ActArgs args{u32(n), static_cast<int32_t>(act), std::sqrt(2.f / std::numbers::pi_v<float>)};
+        args.half_out = out_plan & kHalfOut ? 1u : 0u;
+        args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
+        id<MTLBuffer> hb = args.half_out ? half_out(x, n) : slot(x).buf;
+        const int at = up < 0 ? 1 : 2;  // ActArgs' index; the fp16 buffer and flag follow
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:k];
+        [e setBuffer:slot(x).buf offset:0 atIndex:0];
+        if (up >= 0) [e setBuffer:slot(up).buf offset:0 atIndex:1];
+        [e setBytes:&args length:sizeof args atIndex:at];
+        [e setBuffer:hb offset:0 atIndex:at + 1];
+        [e setBuffer:flag offset:0 atIndex:at + 2];
+        dispatch(k, n);
+    }
+    void encode_op(const S::Act& o, bool) { activation(g.act_k, o.x, -1, o.n, o.act); }
+    void encode_op(const S::Glu& o, bool) { activation(g.glu_k, o.gate, o.up, o.n, o.act); }
+
+    // An activation's backward kernel over n values of each slot, bound in order, then ActArgs.
+    void activation_bwd(id<MTLComputePipelineState> k, std::initializer_list<int> bufs, int64_t n, GpuAct act) {
+        for (const int b : bufs) need(b, n);
+        if (n == 0) return;
+        const ActArgs args{u32(n), static_cast<int32_t>(act), std::sqrt(2.f / std::numbers::pi_v<float>)};
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:k];
+        NSUInteger i = 0;
+        for (const int b : bufs) [e setBuffer:slot(b).buf offset:0 atIndex:i++];
+        [e setBytes:&args length:sizeof args atIndex:i];
+        dispatch(k, n);
+    }
+    void encode_op(const S::ActBwd& o, bool) { activation_bwd(g.act_bwd_k, {o.dpost, o.pre, o.dpre}, o.n, o.act); }
+    void encode_op(const S::GluBwd& o, bool) {
+        activation_bwd(g.glu_bwd_k, {o.dpost, o.pre, o.up, o.dpre, o.dup}, o.n, o.act);
+    }
+
+    void encode_op(const S::RoundHalf& o, bool) {
+        need(o.x, o.n);
+        if (o.n == 0) return;
+        const uint32_t cnt = u32(o.n);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.round_half_k];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        [e setBytes:&cnt length:sizeof cnt atIndex:1];
+        dispatch(g.round_half_k, o.n);
+    }
+
+    void encode_op(const S::KvAppend& o, bool) {
+        const int64_t n = o.rows * o.heads * o.D;
+        need(o.src, o.src_offset + n);
+        need(o.dst, o.half ? (o.heads * o.cap * o.D + 1) / 2 : o.heads * o.cap * o.D);  // fp16: 2 per float
+        if (o.start + o.rows > o.cap) throw std::logic_error("Gpu::Seq: kv_append past the cache's capacity");
+        if (n == 0) return;
+        const KvArgs args{u32(o.rows), u32(o.heads), u32(o.D), u32(o.cap), u32(o.start)};
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:o.half ? g.kv_append_k_h : g.kv_append_k];
+        [e setBuffer:slot(o.src).buf offset:static_cast<NSUInteger>(o.src_offset) * sizeof(float) atIndex:0];
+        [e setBuffer:slot(o.dst).buf offset:0 atIndex:1];
+        [e setBytes:&args length:sizeof args atIndex:2];
+        dispatch(g.kv_append_k, n);
+    }
+
+    void encode_op(const S::Rope& o, bool) {
+        const int64_t half = o.rot / 2, rows = o.rows * o.heads;
+        need(o.x, rows * o.D);
+        need(o.y, rows * o.D);
+        need(o.inv_freq, std::max<int64_t>(half, 1));
+        need(o.meta, 4 * o.rows);
+        const int64_t n_rot = rows * half, n_pass = rows * (o.D - o.rot);
+        if (n_rot) {
+            const RopeArgs args{u32(o.heads), u32(o.D), u32(half), u32(n_rot), o.inverse ? 1u : 0u, o.scale};
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:g.rope_k];
+            [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+            [e setBuffer:slot(o.y).buf offset:0 atIndex:1];
+            [e setBuffer:slot(o.inv_freq).buf offset:0 atIndex:2];
+            [e setBuffer:slot(o.meta).buf offset:0 atIndex:3];
+            [e setBytes:&args length:sizeof args atIndex:4];
+            dispatch(g.rope_k, n_rot);
+        }
+        if (n_pass) {
+            const PassArgs args{u32(o.D), u32(o.rot), u32(n_pass)};
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:g.rope_pass_k];
+            [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+            [e setBuffer:slot(o.y).buf offset:0 atIndex:1];
+            [e setBytes:&args length:sizeof args atIndex:2];
+            dispatch(g.rope_pass_k, n_pass);
+        }
+    }
+
+    void encode_op(const S::Attention& o, bool fp16) {
+        const Gpu::Seq::AttnShape& A = o.shape;
+        if (A.D <= 0 || A.D > kMaxHeadDim)
+            throw std::invalid_argument(
+                std::format("Gpu::Seq: attention needs a head size of 1 to {}", kMaxHeadDim));
+        if (A.Hkv <= 0 || A.H % A.Hkv)
+            throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
+        need(o.q, A.rows * A.H * A.D);
+        need(o.k, A.rows * A.Hkv * A.D);
+        need(o.v, A.rows * A.Hkv * A.D);
+        need(o.z, A.rows * A.H * A.D);
+        const int64_t prefix = A.half_prefix ? (A.Hkv * A.Tp * A.D + 1) / 2 : A.Hkv * A.Tp * A.D;  // in floats
+        need(o.pk, std::max<int64_t>(prefix, 1));
+        need(o.pv, std::max<int64_t>(prefix, 1));
+        need(o.meta, 4 * A.rows);
+        if (A.has_slopes) need(o.slopes, A.H);
+        if (o.lse >= 0) need(o.lse, A.rows * A.H);
+        if (o.kbase >= 0) need(o.kbase, A.rows);
+        if (A.rows == 0) return;
+        AttnArgs args{u32(A.H),
+                      u32(A.Hkv),
+                      u32(A.D),
+                      u32(A.Tp),
+                      u32(A.window),
+                      A.has_slopes ? 1u : 0u,
+                      o.lse >= 0 ? 1u : 0u,
+                      o.kbase >= 0 ? 1u : 0u,
+                      A.scale,
+                      A.cap};
+        args.half_out = out_plan & kHalfOut ? 1u : 0u;
+        args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
+        id<MTLBuffer> zh = args.half_out ? half_out(o.z, A.rows * A.H * A.D) : slot(o.z).buf;
+        // Few rows over more keys than one chunk, without lse (only gradient passes ask for it): split the
+        // keys across threadgroups (flash-decoding), then merge. Sized by the rows' positions and the
+        // window (meta, written before the run), not by the cache's capacity A.Tp.
+        const int64_t nsplit =
+            o.lse < 0 ? Gpu::Seq::attn_split_chunks(static_cast<const uint32_t*>(slot(o.meta).buf.contents),
+                                                   A.rows, A.window)
+                     : 0;
+        if (nsplit > 0) {
+            count_split(nsplit);
+            const size_t bytes = static_cast<size_t>(A.rows * A.H * nsplit * (A.D + 2)) * sizeof(float);
+            if (split_bytes < bytes) {
+                if (split)
+                    retired.push_back(split);  // earlier command buffers of this attempt may still read it
+                split = g.acquire(bytes);
+                split_bytes = bytes;
             }
-            case ActBwd:
-            case GluBwd: {
-                const bool glu = op.kind == Op::GluBwd;
-                need(op.a, op.n);
-                need(op.b, op.n);
-                need(op.c, op.n);
-                if (glu) {
-                    need(op.d, op.n);
-                    need(op.e, op.n);
+            const uint32_t ns = u32(nsplit);
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:A.half_prefix ? g.attn_split_k_h : g.attn_split_k];
+            [e setBuffer:slot(o.q).buf offset:0 atIndex:0];
+            [e setBuffer:slot(o.k).buf offset:0 atIndex:1];
+            [e setBuffer:slot(o.v).buf offset:0 atIndex:2];
+            [e setBuffer:split offset:0 atIndex:3];
+            [e setBuffer:slot(o.pk).buf offset:0 atIndex:4];
+            [e setBuffer:slot(o.pv).buf offset:0 atIndex:5];
+            [e setBuffer:slot(o.meta).buf offset:0 atIndex:6];
+            [e setBuffer:slot(A.has_slopes ? o.slopes : o.meta).buf offset:0 atIndex:7];
+            [e setBytes:&args length:sizeof args atIndex:8];
+            [e setBytes:&ns length:sizeof ns atIndex:9];
+            [e setBuffer:slot(o.kbase >= 0 ? o.kbase : o.meta).buf offset:0 atIndex:10];
+            const NSUInteger tg = std::min<NSUInteger>(256, g.attn_split_k.maxTotalThreadsPerThreadgroup);
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H * nsplit)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            id<MTLComputeCommandEncoder> e2 = compute();
+            [e2 setComputePipelineState:g.attn_combine_k];
+            [e2 setBuffer:split offset:0 atIndex:0];
+            [e2 setBuffer:slot(o.z).buf offset:0 atIndex:1];
+            [e2 setBytes:&args length:sizeof args atIndex:2];
+            [e2 setBytes:&ns length:sizeof ns atIndex:3];
+            [e2 setBuffer:zh offset:0 atIndex:4];
+            [e2 setBuffer:flag offset:0 atIndex:5];
+            const NSUInteger tg2 = std::min<NSUInteger>(128, g.attn_combine_k.maxTotalThreadsPerThreadgroup);
+            [e2 dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
+            return;
+        }
+        const bool tiled = A.blocks > 0 && A.D <= 128 && A.D % 8 == 0;
+        if (tiled) need(o.blk, 4 * A.blocks);
+        if (tiled && (A.block_rows < 8 || A.block_rows > 128 || A.block_rows % 8))
+            throw std::invalid_argument(std::format(
+                "Gpu::Seq: attention blocks hold 8 to 128 rows, a multiple of 8 (got {})", A.block_rows));
+        // fp16 runs take half-precision products, unless lse is wanted (gradients, the pattern): it must
+        // match the scores those recompute in float.
+        const bool half_math = fp16 && o.lse < 0;
+        // The neural accelerators where available: in fp16 runs on fp16 copies of q, k, v and the earlier
+        // positions' keys and values (made here, flagging values outside fp16's range); otherwise on the
+        // float32 values, unless those keys and values are fp16 (the tiled kernel then).
+        id<MTLComputePipelineState> tensor_k =
+            tiled && A.block_rows % 16 == 0 && gpu_attention_tensor_on() && (half_math || !A.half_prefix)
+                ? g.attn_tensor_kernel(A.D, half_math)
+                : nil;
+        if (tensor_k) {
+            const int64_t nq = A.rows * A.H * A.D, nkv = A.rows * A.Hkv * A.D, np = A.Hkv * A.Tp * A.D;
+            const bool copy_prefix = half_math && !A.half_prefix && A.Tp > 0;
+            id<MTLComputeCommandEncoder> e = compute();
+            // Byte offsets of q, k, v and pk, pv in `halves` (16-byte aligned).
+            auto al = [](int64_t n) { return static_cast<NSUInteger>((n * 2 + 15) / 16 * 16); };
+            const NSUInteger oq = 0, ok = al(nq), ov = ok + al(nkv), op_k = ov + al(nkv),
+                             op_v = op_k + (copy_prefix ? al(np) : 0), end = op_v + (copy_prefix ? al(np) : 0);
+            if (half_math) {
+                if (halves_bytes < end) {
+                    if (halves) retired.push_back(halves);  // earlier command buffers may still read it
+                    halves = g.acquire(end);
+                    halves_bytes = end;
                 }
-                if (op.n == 0) break;
-                const ActArgs args{u32(op.n), static_cast<int32_t>(op.act), std::sqrt(2.f / std::numbers::pi_v<float>)};
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:glu ? g.glu_bwd_k : g.act_bwd_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                [e setBuffer:slot(op.c).buf offset:0 atIndex:2];
-                if (glu) {
-                    [e setBuffer:slot(op.d).buf offset:0 atIndex:3];
-                    [e setBuffer:slot(op.e).buf offset:0 atIndex:4];
+                auto to_half = [&](id<MTLBuffer> src, NSUInteger dst_off, int64_t n) {
+                    const uint32_t n32 = u32(n);
+                    [e setComputePipelineState:g.half_k];
+                    [e setBuffer:src offset:0 atIndex:0];
+                    [e setBuffer:halves offset:dst_off atIndex:1];
+                    [e setBuffer:flag offset:0 atIndex:2];
+                    [e setBytes:&n32 length:sizeof n32 atIndex:3];
+                    dispatch(g.half_k, n);
+                };
+                to_half(slot(o.q).buf, oq, nq);
+                to_half(slot(o.k).buf, ok, nkv);
+                to_half(slot(o.v).buf, ov, nkv);
+                if (copy_prefix) {
+                    to_half(slot(o.pk).buf, op_k, np);
+                    to_half(slot(o.pv).buf, op_v, np);
                 }
-                [e setBytes:&args length:sizeof args atIndex:glu ? 5 : 3];
-                dispatch(glu ? g.glu_bwd_k : g.act_bwd_k, op.n);
-                break;
             }
-            case Norm: {
-                const int64_t d = op.W->numel();
-                need(op.a, op.rows * d);
-                need(op.c, op.rows * d);
-                if (op.rows == 0 || d == 0) break;
-                if (op.bias && op.bias->numel() != d) throw std::invalid_argument("Gpu::Seq: norm bias does not match");
-                NormArgs args{u32(d), op.eps, op.layernorm ? 1u : 0u, op.bias ? 1u : 0u};
-                args.half_out = out_plan & kHalfOut ? 1u : 0u;
-                args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
-                id<MTLBuffer> wb = g.weight_buffer(*op.W, false);
-                id<MTLBuffer> hb = args.half_out ? half_out(op.c, op.rows * d) : slot(op.c).buf;
+            [e setComputePipelineState:tensor_k];
+            if (half_math) {
+                [e setBuffer:halves offset:oq atIndex:0];
+                [e setBuffer:halves offset:ok atIndex:1];
+                [e setBuffer:halves offset:ov atIndex:2];
+            } else {
+                [e setBuffer:slot(o.q).buf offset:0 atIndex:0];
+                [e setBuffer:slot(o.k).buf offset:0 atIndex:1];
+                [e setBuffer:slot(o.v).buf offset:0 atIndex:2];
+            }
+            [e setBuffer:slot(o.z).buf offset:0 atIndex:3];
+            if (copy_prefix) {
+                [e setBuffer:halves offset:op_k atIndex:4];
+                [e setBuffer:halves offset:op_v atIndex:5];
+            } else {
+                [e setBuffer:slot(o.pk).buf offset:0 atIndex:4];
+                [e setBuffer:slot(o.pv).buf offset:0 atIndex:5];
+            }
+            [e setBuffer:slot(o.blk).buf offset:0 atIndex:6];
+            [e setBuffer:slot(A.has_slopes ? o.slopes : o.meta).buf offset:0 atIndex:7];
+            [e setBytes:&args length:sizeof args atIndex:8];
+            [e setBuffer:slot(o.lse >= 0 ? o.lse : o.z).buf offset:0 atIndex:9];
+            [e setBuffer:slot(o.kbase >= 0 ? o.kbase : o.meta).buf offset:0 atIndex:10];
+            [e setBuffer:zh offset:0 atIndex:11];
+            [e setBuffer:flag offset:0 atIndex:12];
+            const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            return;
+        }
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:tiled ? g.attn_mma_kernel(A.D, A.block_rows, half_math, A.half_prefix)
+                                         : (A.half_prefix ? g.attn_k_h : g.attn_k)];
+        [e setBuffer:slot(o.q).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.k).buf offset:0 atIndex:1];
+        [e setBuffer:slot(o.v).buf offset:0 atIndex:2];
+        [e setBuffer:slot(o.z).buf offset:0 atIndex:3];
+        [e setBuffer:slot(o.pk).buf offset:0 atIndex:4];
+        [e setBuffer:slot(o.pv).buf offset:0 atIndex:5];
+        [e setBuffer:slot(tiled ? o.blk : o.meta).buf offset:0 atIndex:6];
+        [e setBuffer:slot(A.has_slopes ? o.slopes : o.meta).buf offset:0 atIndex:7];
+        [e setBytes:&args length:sizeof args atIndex:8];
+        [e setBuffer:slot(o.lse >= 0 ? o.lse : o.z).buf offset:0 atIndex:9];
+        [e setBuffer:slot(o.kbase >= 0 ? o.kbase : o.meta).buf offset:0 atIndex:10];
+        [e setBuffer:flag offset:0 atIndex:tiled ? 11 : 12];
+        [e setBuffer:zh offset:0 atIndex:tiled ? 12 : 11];
+        if (tiled) {
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(NSUInteger(4 * A.block_rows), 1, 1)];
+            return;
+        }
+        const NSUInteger tg = std::min<NSUInteger>(128, g.attn_k.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    void encode_op(const S::AttentionBwd& o, bool) {
+        const Gpu::Seq::AttnShape& A = o.shape;
+        if (A.D <= 0 || A.D > kMaxHeadDim)
+            throw std::invalid_argument(
+                std::format("Gpu::Seq: attention needs a head size of 1 to {}", kMaxHeadDim));
+        if (A.Hkv <= 0 || A.H % A.Hkv)
+            throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
+        const int64_t nq = A.rows * A.H * A.D, nkv = A.rows * A.Hkv * A.D;
+        need(o.in.q, nq);
+        need(o.in.k, nkv);
+        need(o.in.v, nkv);
+        need(o.in.z, nq);
+        need(o.in.dz, nq);
+        need(o.in.lse, A.rows * A.H);
+        need(o.in.meta, 4 * A.rows);
+        if (A.has_slopes) need(o.in.slopes, A.H);
+        need(o.delta, A.rows * A.H);
+        need(o.dq, nq);
+        need(o.dk, nkv);
+        need(o.dv, nkv);
+        if (A.rows == 0) return;
+        {
+            const uint32_t args[2] = {u32(A.D), u32(A.rows * A.H)};
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:g.attn_delta_k];
+            [e setBuffer:slot(o.in.dz).buf offset:0 atIndex:0];
+            [e setBuffer:slot(o.in.z).buf offset:0 atIndex:1];
+            [e setBuffer:slot(o.delta).buf offset:0 atIndex:2];
+            [e setBytes:args length:sizeof args atIndex:3];
+            dispatch(g.attn_delta_k, A.rows * A.H);
+        }
+        const AttnArgs args{u32(A.H), u32(A.Hkv), u32(A.D), 0u,   u32(A.window), A.has_slopes ? 1u : 0u,
+                            0u,       0u,         A.scale,  A.cap};
+        // The neural accelerators where available, on the forward pass's blocks of rows.
+        using Pipes = std::pair<id<MTLComputePipelineState>, id<MTLComputePipelineState>>;
+        const auto [dq_k, dkv_k] = o.in.blk >= 0 && A.blocks > 0 && A.block_rows % 16 == 0 && gpu_attention_tensor_on()
+                                       ? g.attn_tensor_bwd(A.D)
+                                       : Pipes{};
+        if (dq_k && dkv_k) {
+            need(o.in.blk, 4 * A.blocks);
+            const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
+            for (int pass = 0; pass < 2; ++pass) {
                 id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:g.norm_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                [e setBuffer:wb offset:0 atIndex:2];
-                [e setBuffer:op.bias ? g.weight_buffer(*op.bias, false) : wb offset:0 atIndex:3];
-                [e setBytes:&args length:sizeof args atIndex:4];
-                [e setBuffer:hb offset:0 atIndex:5];
-                [e setBuffer:flag offset:0 atIndex:6];
-                const NSUInteger tg = std::min<NSUInteger>(256, g.norm_k.maxTotalThreadsPerThreadgroup);
-                [e dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(op.rows), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                break;
-            }
-            case Act:
-            case Glu: {
-                need(op.a, op.n);
-                if (op.kind == Op::Glu) need(op.b, op.n);
-                if (op.n == 0) break;
-                ActArgs args{u32(op.n), static_cast<int32_t>(op.act), std::sqrt(2.f / std::numbers::pi_v<float>)};
-                args.half_out = out_plan & kHalfOut ? 1u : 0u;
-                args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
-                id<MTLBuffer> hb = args.half_out ? half_out(op.a, op.n) : slot(op.a).buf;
-                const int at = op.kind == Op::Act ? 1 : 2;  // ActArgs' index; the fp16 buffer and flag follow
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:op.kind == Op::Act ? g.act_k : g.glu_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                if (op.kind == Op::Glu) [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                [e setBytes:&args length:sizeof args atIndex:at];
-                [e setBuffer:hb offset:0 atIndex:at + 1];
-                [e setBuffer:flag offset:0 atIndex:at + 2];
-                dispatch(op.kind == Op::Act ? g.act_k : g.glu_k, op.n);
-                break;
-            }
-            case RoundHalf: {
-                need(op.a, op.n);
-                if (op.n == 0) break;
-                const uint32_t cnt = u32(op.n);
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:g.round_half_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                [e setBytes:&cnt length:sizeof cnt atIndex:1];
-                dispatch(g.round_half_k, op.n);
-                break;
-            }
-            case KvAppend: {  // rows = rows, heads, D, n = cap, rot = start, inverse = an fp16 cache
-                const int64_t n = op.rows * op.heads * op.D;
-                need(op.a, op.offset + n);
-                need(op.c,
-                     op.inverse ? (op.heads * op.n * op.D + 1) / 2 : op.heads * op.n * op.D);  // inverse: an fp16 cache
-                if (op.rot + op.rows > op.n) throw std::logic_error("Gpu::Seq: kv_append past the cache's capacity");
-                if (n == 0) break;
-                const KvArgs args{u32(op.rows), u32(op.heads), u32(op.D), u32(op.n), u32(op.rot)};
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:op.inverse ? g.kv_append_k_h : g.kv_append_k];
-                [e setBuffer:slot(op.a).buf offset:static_cast<NSUInteger>(op.offset) * sizeof(float) atIndex:0];
-                [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                [e setBytes:&args length:sizeof args atIndex:2];
-                dispatch(g.kv_append_k, n);
-                break;
-            }
-            case Rope: {
-                const int64_t half = op.rot / 2, rows = op.rows * op.heads;
-                need(op.a, rows * op.D);
-                need(op.c, rows * op.D);
-                need(op.d, std::max<int64_t>(half, 1));
-                need(op.e, 4 * op.rows);
-                const int64_t n_rot = rows * half, n_pass = rows * (op.D - op.rot);
-                if (n_rot) {
-                    const RopeArgs args{u32(op.heads),        u32(op.D), u32(half), u32(n_rot),
-                                        op.inverse ? 1u : 0u, op.scale};
-                    id<MTLComputeCommandEncoder> e = compute();
-                    [e setComputePipelineState:g.rope_k];
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.d).buf offset:0 atIndex:2];
-                    [e setBuffer:slot(op.e).buf offset:0 atIndex:3];
-                    [e setBytes:&args length:sizeof args atIndex:4];
-                    dispatch(g.rope_k, n_rot);
-                }
-                if (n_pass) {
-                    const PassArgs args{u32(op.D), u32(op.rot), u32(n_pass)};
-                    id<MTLComputeCommandEncoder> e = compute();
-                    [e setComputePipelineState:g.rope_pass_k];
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                    [e setBytes:&args length:sizeof args atIndex:2];
-                    dispatch(g.rope_pass_k, n_pass);
-                }
-                break;
-            }
-            case Attention: {
-                const Gpu::Seq::AttnShape& A = op.attn;
-                if (A.D <= 0 || A.D > kMaxHeadDim)
-                    throw std::invalid_argument(
-                        std::format("Gpu::Seq: attention needs a head size of 1 to {}", kMaxHeadDim));
-                if (A.Hkv <= 0 || A.H % A.Hkv)
-                    throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
-                need(op.a, A.rows * A.H * A.D);
-                need(op.b, A.rows * A.Hkv * A.D);
-                need(op.d, A.rows * A.Hkv * A.D);
-                need(op.c, A.rows * A.H * A.D);
-                const int64_t prefix = A.half_prefix ? (A.Hkv * A.Tp * A.D + 1) / 2 : A.Hkv * A.Tp * A.D;  // in floats
-                need(op.e, std::max<int64_t>(prefix, 1));
-                need(op.f, std::max<int64_t>(prefix, 1));
-                need(op.g, 4 * A.rows);
-                if (A.has_slopes) need(op.h, A.H);
-                if (op.j >= 0) need(op.j, A.rows * A.H);
-                if (op.kb >= 0) need(op.kb, A.rows);
-                if (A.rows == 0) break;
-                AttnArgs args{u32(A.H),
-                              u32(A.Hkv),
-                              u32(A.D),
-                              u32(A.Tp),
-                              u32(A.window),
-                              A.has_slopes ? 1u : 0u,
-                              op.j >= 0 ? 1u : 0u,
-                              op.kb >= 0 ? 1u : 0u,
-                              A.scale,
-                              A.cap};
-                args.half_out = out_plan & kHalfOut ? 1u : 0u;
-                args.skip_f32 = out_plan & kSkipF32 ? 1u : 0u;
-                id<MTLBuffer> zh = args.half_out ? half_out(op.c, A.rows * A.H * A.D) : slot(op.c).buf;
-                // Few rows over more keys than one chunk, without lse (only gradient passes ask for it): split the
-                // keys across threadgroups (flash-decoding), then merge. Sized by the rows' positions and the
-                // window (meta, written before the run), not by the cache's capacity A.Tp.
-                const int64_t nsplit =
-                    op.j < 0 ? Gpu::Seq::attn_split_chunks(static_cast<const uint32_t*>(slot(op.g).buf.contents),
-                                                           A.rows, A.window)
-                             : 0;
-                if (nsplit > 0) {
-                    count_split(nsplit);
-                    const size_t bytes = static_cast<size_t>(A.rows * A.H * nsplit * (A.D + 2)) * sizeof(float);
-                    if (split_bytes < bytes) {
-                        if (split)
-                            retired.push_back(split);  // earlier command buffers of this attempt may still read it
-                        split = g.acquire(bytes);
-                        split_bytes = bytes;
-                    }
-                    const uint32_t ns = u32(nsplit);
-                    id<MTLComputeCommandEncoder> e = compute();
-                    [e setComputePipelineState:A.half_prefix ? g.attn_split_k_h : g.attn_split_k];
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.d).buf offset:0 atIndex:2];
-                    [e setBuffer:split offset:0 atIndex:3];
-                    [e setBuffer:slot(op.e).buf offset:0 atIndex:4];
-                    [e setBuffer:slot(op.f).buf offset:0 atIndex:5];
-                    [e setBuffer:slot(op.g).buf offset:0 atIndex:6];
-                    [e setBuffer:slot(A.has_slopes ? op.h : op.g).buf offset:0 atIndex:7];
-                    [e setBytes:&args length:sizeof args atIndex:8];
-                    [e setBytes:&ns length:sizeof ns atIndex:9];
-                    [e setBuffer:slot(op.kb >= 0 ? op.kb : op.g).buf offset:0 atIndex:10];
-                    const NSUInteger tg = std::min<NSUInteger>(256, g.attn_split_k.maxTotalThreadsPerThreadgroup);
-                    [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H * nsplit)), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                    id<MTLComputeCommandEncoder> e2 = compute();
-                    [e2 setComputePipelineState:g.attn_combine_k];
-                    [e2 setBuffer:split offset:0 atIndex:0];
-                    [e2 setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                    [e2 setBytes:&args length:sizeof args atIndex:2];
-                    [e2 setBytes:&ns length:sizeof ns atIndex:3];
-                    [e2 setBuffer:zh offset:0 atIndex:4];
-                    [e2 setBuffer:flag offset:0 atIndex:5];
-                    const NSUInteger tg2 = std::min<NSUInteger>(128, g.attn_combine_k.maxTotalThreadsPerThreadgroup);
-                    [e2 dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
-                    break;
-                }
-                const bool tiled = A.blocks > 0 && A.D <= 128 && A.D % 8 == 0;
-                if (tiled) need(op.i, 4 * A.blocks);
-                if (tiled && (A.block_rows < 8 || A.block_rows > 128 || A.block_rows % 8))
-                    throw std::invalid_argument(std::format(
-                        "Gpu::Seq: attention blocks hold 8 to 128 rows, a multiple of 8 (got {})", A.block_rows));
-                // fp16 runs take half-precision products, unless lse is wanted (gradients, the pattern): it must
-                // match the scores those recompute in float.
-                const bool half_math = fp16 && op.j < 0;
-                // The neural accelerators where available: in fp16 runs on fp16 copies of q, k, v and the earlier
-                // positions' keys and values (made here, flagging values outside fp16's range); otherwise on the
-                // float32 values, unless those keys and values are fp16 (the tiled kernel then).
-                id<MTLComputePipelineState> tensor_k =
-                    tiled && A.block_rows % 16 == 0 && gpu_attention_tensor_on() && (half_math || !A.half_prefix)
-                        ? g.attn_tensor_kernel(A.D, half_math)
-                        : nil;
-                if (tensor_k) {
-                    const int64_t nq = A.rows * A.H * A.D, nkv = A.rows * A.Hkv * A.D, np = A.Hkv * A.Tp * A.D;
-                    const bool copy_prefix = half_math && !A.half_prefix && A.Tp > 0;
-                    id<MTLComputeCommandEncoder> e = compute();
-                    // Byte offsets of q, k, v and pk, pv in `halves` (16-byte aligned).
-                    auto al = [](int64_t n) { return static_cast<NSUInteger>((n * 2 + 15) / 16 * 16); };
-                    const NSUInteger oq = 0, ok = al(nq), ov = ok + al(nkv), op_k = ov + al(nkv),
-                                     op_v = op_k + (copy_prefix ? al(np) : 0), end = op_v + (copy_prefix ? al(np) : 0);
-                    if (half_math) {
-                        if (halves_bytes < end) {
-                            if (halves) retired.push_back(halves);  // earlier command buffers may still read it
-                            halves = g.acquire(end);
-                            halves_bytes = end;
-                        }
-                        auto to_half = [&](id<MTLBuffer> src, NSUInteger dst_off, int64_t n) {
-                            const uint32_t n32 = u32(n);
-                            [e setComputePipelineState:g.half_k];
-                            [e setBuffer:src offset:0 atIndex:0];
-                            [e setBuffer:halves offset:dst_off atIndex:1];
-                            [e setBuffer:flag offset:0 atIndex:2];
-                            [e setBytes:&n32 length:sizeof n32 atIndex:3];
-                            dispatch(g.half_k, n);
-                        };
-                        to_half(slot(op.a).buf, oq, nq);
-                        to_half(slot(op.b).buf, ok, nkv);
-                        to_half(slot(op.d).buf, ov, nkv);
-                        if (copy_prefix) {
-                            to_half(slot(op.e).buf, op_k, np);
-                            to_half(slot(op.f).buf, op_v, np);
-                        }
-                    }
-                    [e setComputePipelineState:tensor_k];
-                    if (half_math) {
-                        [e setBuffer:halves offset:oq atIndex:0];
-                        [e setBuffer:halves offset:ok atIndex:1];
-                        [e setBuffer:halves offset:ov atIndex:2];
-                    } else {
-                        [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                        [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                        [e setBuffer:slot(op.d).buf offset:0 atIndex:2];
-                    }
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:3];
-                    if (copy_prefix) {
-                        [e setBuffer:halves offset:op_k atIndex:4];
-                        [e setBuffer:halves offset:op_v atIndex:5];
-                    } else {
-                        [e setBuffer:slot(op.e).buf offset:0 atIndex:4];
-                        [e setBuffer:slot(op.f).buf offset:0 atIndex:5];
-                    }
-                    [e setBuffer:slot(op.i).buf offset:0 atIndex:6];
-                    [e setBuffer:slot(A.has_slopes ? op.h : op.g).buf offset:0 atIndex:7];
-                    [e setBytes:&args length:sizeof args atIndex:8];
-                    [e setBuffer:slot(op.j >= 0 ? op.j : op.c).buf offset:0 atIndex:9];
-                    [e setBuffer:slot(op.kb >= 0 ? op.kb : op.g).buf offset:0 atIndex:10];
-                    [e setBuffer:zh offset:0 atIndex:11];
-                    [e setBuffer:flag offset:0 atIndex:12];
-                    const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
-                    [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-                    break;
-                }
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:tiled ? g.attn_mma_kernel(A.D, A.block_rows, half_math, A.half_prefix)
-                                                 : (A.half_prefix ? g.attn_k_h : g.attn_k)];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                [e setBuffer:slot(op.d).buf offset:0 atIndex:2];
-                [e setBuffer:slot(op.c).buf offset:0 atIndex:3];
-                [e setBuffer:slot(op.e).buf offset:0 atIndex:4];
-                [e setBuffer:slot(op.f).buf offset:0 atIndex:5];
-                [e setBuffer:slot(tiled ? op.i : op.g).buf offset:0 atIndex:6];
-                [e setBuffer:slot(A.has_slopes ? op.h : op.g).buf offset:0 atIndex:7];
+                [e setComputePipelineState:pass == 0 ? dq_k : dkv_k];
+                [e setBuffer:slot(o.in.q).buf offset:0 atIndex:0];
+                [e setBuffer:slot(o.in.k).buf offset:0 atIndex:1];
+                [e setBuffer:slot(o.in.v).buf offset:0 atIndex:2];
+                [e setBuffer:slot(o.in.dz).buf offset:0 atIndex:3];
+                [e setBuffer:slot(o.in.lse).buf offset:0 atIndex:4];
+                [e setBuffer:slot(o.delta).buf offset:0 atIndex:5];
+                [e setBuffer:slot(o.in.blk).buf offset:0 atIndex:6];
+                [e setBuffer:slot(A.has_slopes ? o.in.slopes : o.in.meta).buf offset:0 atIndex:7];
                 [e setBytes:&args length:sizeof args atIndex:8];
-                [e setBuffer:slot(op.j >= 0 ? op.j : op.c).buf offset:0 atIndex:9];
-                [e setBuffer:slot(op.kb >= 0 ? op.kb : op.g).buf offset:0 atIndex:10];
-                [e setBuffer:flag offset:0 atIndex:tiled ? 11 : 12];
-                [e setBuffer:zh offset:0 atIndex:tiled ? 12 : 11];
-                if (tiled) {
-                    [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.blocks * A.H)), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(NSUInteger(4 * A.block_rows), 1, 1)];
-                    break;
-                }
-                const NSUInteger tg = std::min<NSUInteger>(128, g.attn_k.maxTotalThreadsPerThreadgroup);
-                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                break;
-            }
-            case Pattern:
-            case Apply: {
-                const Gpu::Seq::AttnShape& A = op.attn;
-                if (A.Hkv <= 0 || A.H % A.Hkv)
-                    throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
-                const int64_t T = A.rows;
-                const AttnArgs args{u32(A.H), u32(A.Hkv), u32(A.D), 0u,   u32(A.window), A.has_slopes ? 1u : 0u,
-                                    0u,       0u,         A.scale,  A.cap};
-                const uint32_t t32 = u32(T);
-                id<MTLComputeCommandEncoder> e = compute();
-                if (op.kind == Op::Pattern) {  // q a, k b, lse f, slopes h, P c
-                    need(op.a, T * A.H * A.D);
-                    need(op.b, T * A.Hkv * A.D);
-                    need(op.f, T * A.H);
-                    if (A.has_slopes) need(op.h, A.H);
-                    need(op.c, A.H * T * T);
-                    if (T == 0) break;
-                    [e setComputePipelineState:g.attn_pattern_k];
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.f).buf offset:0 atIndex:2];
-                    [e setBuffer:slot(A.has_slopes ? op.h : op.f).buf offset:0 atIndex:3];
-                    [e setBytes:&args length:sizeof args atIndex:4];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:5];
-                    [e setBytes:&t32 length:sizeof t32 atIndex:6];
-                    const NSUInteger tiles = NSUInteger((T + 31) / 32);
-                    [e dispatchThreadgroups:MTLSizeMake(tiles, tiles, NSUInteger(A.H))
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {  // P a, v d, z c
-                    need(op.a, A.H * T * T);
-                    need(op.d, T * A.Hkv * A.D);
-                    need(op.c, T * A.H * A.D);
-                    if (T == 0) break;
-                    [e setComputePipelineState:g.attn_apply_k];
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.d).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:2];
-                    [e setBytes:&args length:sizeof args atIndex:3];
-                    [e setBytes:&t32 length:sizeof t32 atIndex:4];
-                    dispatch(g.attn_apply_k, T * A.H * A.D);
-                }
-                break;
-            }
-            case DPattern:
-            case PatternBwd: {
-                const Gpu::Seq::AttnShape& A = op.attn;
-                if (A.Hkv <= 0 || A.H % A.Hkv)
-                    throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
-                const int64_t T = A.rows, nq = T * A.H * A.D, nkv = T * A.Hkv * A.D, np = A.H * T * T;
-                const AttnArgs args{u32(A.H), u32(A.Hkv), u32(A.D), 0u,   u32(A.window), A.has_slopes ? 1u : 0u,
-                                    0u,       0u,         A.scale,  A.cap};
-                const uint32_t t32 = u32(T);
-                // dP = dz v^T: DPattern's dz a, v d, dP c; PatternBwd's dz e, v d, dP g.
-                const int dz = op.kind == Op::DPattern ? op.a : op.e, dP = op.kind == Op::DPattern ? op.c : op.g;
-                need(dz, nq);
-                need(op.d, nkv);
-                need(dP, np);
-                if (op.kind == Op::PatternBwd) {  // q a, k b, z c, P f, dS h; delta, dq, dk, dv in more
-                    need(op.a, nq);
-                    need(op.b, nkv);
-                    need(op.c, nq);
-                    need(op.f, np);
-                    need(op.h, np);
-                    need(op.more[0], T * A.H);
-                    need(op.more[1], nq);
-                    need(op.more[2], nkv);
-                    need(op.more[3], nkv);
-                }
-                if (T == 0) break;
-                id<MTLComputeCommandEncoder> e = compute();
-                auto run_k = [&](id<MTLComputePipelineState> k, std::initializer_list<int> bufs, int64_t n) {
-                    [e setComputePipelineState:k];
-                    NSUInteger i = 0;
-                    for (int b : bufs) [e setBuffer:slot(b).buf offset:0 atIndex:i++];
-                    [e setBytes:&args length:sizeof args atIndex:i++];
-                    [e setBytes:&t32 length:sizeof t32 atIndex:i];
-                    dispatch(k, n);
-                };
-                run_k(g.attn_dpattern_k, {dz, op.d, dP}, np);
-                if (op.kind == Op::DPattern) break;
-                {
-                    const uint32_t a2[2] = {u32(A.D), u32(T * A.H)};
-                    [e setComputePipelineState:g.attn_delta_k];
-                    [e setBuffer:slot(op.e).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.more[0]).buf offset:0 atIndex:2];
-                    [e setBytes:a2 length:sizeof a2 atIndex:3];
-                    dispatch(g.attn_delta_k, T * A.H);
-                }
-                run_k(g.attn_dscore_k, {op.a, op.b, op.f, op.g, op.more[0], op.h}, np);
-                run_k(g.attn_apply_k, {op.h, op.b, op.more[1]}, nq);       // dq = dS k
-                run_k(g.attn_apply_t_k, {op.h, op.a, op.more[2]}, nkv);    // dk = dS^T q
-                run_k(g.attn_apply_t_k, {op.f, op.e, op.more[3]}, nkv);    // dv = P^T dz
-                break;
-            }
-            case AttentionBwd: {
-                const Gpu::Seq::AttnShape& A = op.attn;
-                if (A.D <= 0 || A.D > kMaxHeadDim)
-                    throw std::invalid_argument(
-                        std::format("Gpu::Seq: attention needs a head size of 1 to {}", kMaxHeadDim));
-                if (A.Hkv <= 0 || A.H % A.Hkv)
-                    throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
-                const int64_t nq = A.rows * A.H * A.D, nkv = A.rows * A.Hkv * A.D;
-                need(op.a, nq);
-                need(op.b, nkv);
-                need(op.d, nkv);
-                need(op.c, nq);
-                need(op.e, nq);
-                need(op.f, A.rows * A.H);
-                need(op.g, 4 * A.rows);
-                if (A.has_slopes) need(op.h, A.H);
-                need(op.more[0], A.rows * A.H);
-                need(op.more[1], nq);
-                need(op.more[2], nkv);
-                need(op.more[3], nkv);
-                if (A.rows == 0) break;
-                {
-                    const uint32_t args[2] = {u32(A.D), u32(A.rows * A.H)};
-                    id<MTLComputeCommandEncoder> e = compute();
-                    [e setComputePipelineState:g.attn_delta_k];
-                    [e setBuffer:slot(op.e).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.more[0]).buf offset:0 atIndex:2];
-                    [e setBytes:args length:sizeof args atIndex:3];
-                    dispatch(g.attn_delta_k, A.rows * A.H);
-                }
-                const AttnArgs args{u32(A.H), u32(A.Hkv), u32(A.D), 0u,   u32(A.window), A.has_slopes ? 1u : 0u,
-                                    0u,       0u,         A.scale,  A.cap};
-                // The neural accelerators where available, on the forward pass's blocks of rows.
-                using Pipes = std::pair<id<MTLComputePipelineState>, id<MTLComputePipelineState>>;
-                const auto [dq_k, dkv_k] = op.i >= 0 && A.blocks > 0 && A.block_rows % 16 == 0 && gpu_attention_tensor_on()
-                                               ? g.attn_tensor_bwd(A.D)
-                                               : Pipes{};
-                if (dq_k && dkv_k) {
-                    need(op.i, 4 * A.blocks);
-                    const NSUInteger threads = NSUInteger(2 * A.block_rows);  // a simdgroup per 16 rows
-                    for (int pass = 0; pass < 2; ++pass) {
-                        id<MTLComputeCommandEncoder> e = compute();
-                        [e setComputePipelineState:pass == 0 ? dq_k : dkv_k];
-                        [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                        [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                        [e setBuffer:slot(op.d).buf offset:0 atIndex:2];
-                        [e setBuffer:slot(op.e).buf offset:0 atIndex:3];
-                        [e setBuffer:slot(op.f).buf offset:0 atIndex:4];
-                        [e setBuffer:slot(op.more[0]).buf offset:0 atIndex:5];
-                        [e setBuffer:slot(op.i).buf offset:0 atIndex:6];
-                        [e setBuffer:slot(A.has_slopes ? op.h : op.g).buf offset:0 atIndex:7];
-                        [e setBytes:&args length:sizeof args atIndex:8];
-                        if (pass == 0) {
-                            [e setBuffer:slot(op.more[1]).buf offset:0 atIndex:9];
-                        } else {
-                            [e setBuffer:slot(op.more[2]).buf offset:0 atIndex:9];
-                            [e setBuffer:slot(op.more[3]).buf offset:0 atIndex:10];
-                            [e setBuffer:slot(op.g).buf offset:0 atIndex:11];
-                        }
-                        const NSUInteger groups = NSUInteger(u32(A.blocks * (pass == 0 ? A.H : A.Hkv)));
-                        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-                    }
-                    break;
-                }
-                auto common = [&](id<MTLComputeCommandEncoder> e) {
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.d).buf offset:0 atIndex:2];
-                    [e setBuffer:slot(op.e).buf offset:0 atIndex:3];
-                    [e setBuffer:slot(op.f).buf offset:0 atIndex:4];
-                    [e setBuffer:slot(op.more[0]).buf offset:0 atIndex:5];
-                    [e setBuffer:slot(op.g).buf offset:0 atIndex:6];
-                    [e setBuffer:slot(A.has_slopes ? op.h : op.g).buf offset:0 atIndex:7];
-                    [e setBytes:&args length:sizeof args atIndex:8];
-                };
-                {
-                    id<MTLComputeCommandEncoder> e = compute();
-                    [e setComputePipelineState:g.attn_bwd_dq_k];
-                    common(e);
-                    [e setBuffer:slot(op.more[1]).buf offset:0 atIndex:9];
-                    const NSUInteger tg = std::min<NSUInteger>(128, g.attn_bwd_dq_k.maxTotalThreadsPerThreadgroup);
-                    [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                }
-                {
-                    id<MTLComputeCommandEncoder> e = compute();
-                    [e setComputePipelineState:g.attn_bwd_dkv_k];
-                    common(e);
-                    [e setBuffer:slot(op.more[2]).buf offset:0 atIndex:9];
-                    [e setBuffer:slot(op.more[3]).buf offset:0 atIndex:10];
-                    const NSUInteger tg = std::min<NSUInteger>(128, g.attn_bwd_dkv_k.maxTotalThreadsPerThreadgroup);
-                    [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.Hkv)), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                }
-                break;
-            }
-            case Edit: {
-                need(op.a, op.rows * op.D);
-                const int64_t n_rows = op.rows_listed->empty() ? op.rows : std::ssize(*op.rows_listed);
-                if (n_rows == 0 || op.n == 0) break;
-                const uint32_t args[7] = {u32(op.D),    u32(op.offset), u32(op.n),          u32(n_rows),
-                                          u32(op.heads), u32(op.rot),   u32(!op.rows_listed->empty())};
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:g.edit_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                // Small lists go inline; larger ones in pooled buffers, released once this attempt's command
-                // buffers have finished.
-                auto bind = [&](const void* p, size_t bytes, NSUInteger index) {
-                    static const uint32_t none = 0;
-                    if (bytes == 0) [e setBytes:&none length:sizeof none atIndex:index];
-                    else if (bytes <= 4096) [e setBytes:p length:bytes atIndex:index];
-                    else {
-                        id<MTLBuffer> b = g.acquire(bytes);
-                        std::memcpy(b.contents, p, bytes);
-                        retired.push_back(b);
-                        [e setBuffer:b offset:0 atIndex:index];
-                    }
-                };
-                bind(op.rows_listed->data(), op.rows_listed->size() * sizeof(uint32_t), 1);
-                bind(op.values->data(), op.values->size() * sizeof(float), 2);
-                [e setBytes:args length:sizeof args atIndex:3];
-                const NSUInteger tg = std::min<NSUInteger>(256, g.edit_k.maxTotalThreadsPerThreadgroup);
-                [e dispatchThreads:MTLSizeMake(NSUInteger(op.n), NSUInteger(n_rows), 1)
-                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                break;
-            }
-            case SegSum: {  // x a, y c; S rows, segments of n rows, first offset, last offset_y, width D
-                need(op.a, op.rows * op.n * op.D);
-                need(op.c, op.rows * op.D);
-                if (op.rows == 0 || op.D == 0) break;
-                const uint32_t args[4] = {u32(op.n), u32(op.offset), u32(op.offset_y), u32(op.D)};
-                id<MTLComputeCommandEncoder> e = compute();
-                [e setComputePipelineState:g.segment_sum_k];
-                [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                [e setBuffer:slot(op.c).buf offset:0 atIndex:1];
-                [e setBytes:args length:sizeof args atIndex:2];
-                const NSUInteger tg = std::min<NSUInteger>(256, g.segment_sum_k.maxTotalThreadsPerThreadgroup);
-                [e dispatchThreads:MTLSizeMake(NSUInteger(op.D), NSUInteger(op.rows), 1)
-                    threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-                break;
-            }
-            case Add:
-            case Copy: {
-                need(op.a, op.n + op.offset);
-                need(op.c, op.n + (op.kind == Op::Copy ? op.offset_y : 0));
-                if (op.kind == Op::Add) need(op.b, op.n);
-                if (op.n == 0) break;
-                const uint32_t cnt = u32(op.n);
-                id<MTLComputeCommandEncoder> e = compute();
-                if (op.kind == Op::Add) {
-                    [e setComputePipelineState:g.add_k];
-                    [e setBuffer:slot(op.a).buf offset:0 atIndex:0];
-                    [e setBuffer:slot(op.b).buf offset:0 atIndex:1];
-                    [e setBuffer:slot(op.c).buf offset:0 atIndex:2];
-                    [e setBytes:&cnt length:sizeof cnt atIndex:3];
-                    dispatch(g.add_k, op.n);
+                if (pass == 0) {
+                    [e setBuffer:slot(o.dq).buf offset:0 atIndex:9];
                 } else {
-                    [e setComputePipelineState:g.copy_k];
-                    [e setBuffer:slot(op.a).buf offset:static_cast<NSUInteger>(op.offset) * sizeof(float) atIndex:0];
-                    [e setBuffer:slot(op.c).buf offset:static_cast<NSUInteger>(op.offset_y) * sizeof(float) atIndex:1];
-                    [e setBytes:&cnt length:sizeof cnt atIndex:2];
-                    dispatch(g.copy_k, op.n);
+                    [e setBuffer:slot(o.dk).buf offset:0 atIndex:9];
+                    [e setBuffer:slot(o.dv).buf offset:0 atIndex:10];
+                    [e setBuffer:slot(o.in.meta).buf offset:0 atIndex:11];
                 }
-                break;
+                const NSUInteger groups = NSUInteger(u32(A.blocks * (pass == 0 ? A.H : A.Hkv)));
+                [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             }
+            return;
         }
+        auto common = [&](id<MTLComputeCommandEncoder> e) {
+            [e setBuffer:slot(o.in.q).buf offset:0 atIndex:0];
+            [e setBuffer:slot(o.in.k).buf offset:0 atIndex:1];
+            [e setBuffer:slot(o.in.v).buf offset:0 atIndex:2];
+            [e setBuffer:slot(o.in.dz).buf offset:0 atIndex:3];
+            [e setBuffer:slot(o.in.lse).buf offset:0 atIndex:4];
+            [e setBuffer:slot(o.delta).buf offset:0 atIndex:5];
+            [e setBuffer:slot(o.in.meta).buf offset:0 atIndex:6];
+            [e setBuffer:slot(A.has_slopes ? o.in.slopes : o.in.meta).buf offset:0 atIndex:7];
+            [e setBytes:&args length:sizeof args atIndex:8];
+        };
+        {
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:g.attn_bwd_dq_k];
+            common(e);
+            [e setBuffer:slot(o.dq).buf offset:0 atIndex:9];
+            const NSUInteger tg = std::min<NSUInteger>(128, g.attn_bwd_dq_k.maxTotalThreadsPerThreadgroup);
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.H)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+        {
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:g.attn_bwd_dkv_k];
+            common(e);
+            [e setBuffer:slot(o.dk).buf offset:0 atIndex:9];
+            [e setBuffer:slot(o.dv).buf offset:0 atIndex:10];
+            const NSUInteger tg = std::min<NSUInteger>(128, g.attn_bwd_dkv_k.maxTotalThreadsPerThreadgroup);
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(A.rows * A.Hkv)), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+    }
+
+    // The arguments of the whole-sequence pattern kernels (Pattern, Apply, DPattern, PatternBwd).
+    static AttnArgs pattern_args(const AttnShape& A) {
+        if (A.Hkv <= 0 || A.H % A.Hkv) throw std::invalid_argument("Gpu::Seq: attention heads must group evenly");
+        return AttnArgs{u32(A.H), u32(A.Hkv), u32(A.D), 0u, u32(A.window), A.has_slopes ? 1u : 0u, 0u, 0u, A.scale,
+                        A.cap};
+    }
+    // A pattern kernel over n threads: the slots bound in order, then the arguments and the rows.
+    void pattern_k(id<MTLComputePipelineState> k, std::initializer_list<int> bufs, const AttnArgs& args, int64_t T,
+                   int64_t n) {
+        const uint32_t t32 = u32(T);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:k];
+        NSUInteger i = 0;
+        for (const int b : bufs) [e setBuffer:slot(b).buf offset:0 atIndex:i++];
+        [e setBytes:&args length:sizeof args atIndex:i++];
+        [e setBytes:&t32 length:sizeof t32 atIndex:i];
+        dispatch(k, n);
+    }
+
+    void encode_op(const S::Pattern& o, bool) {
+        const AttnShape& A = o.shape;
+        const AttnArgs args = pattern_args(A);
+        const int64_t T = A.rows;
+        need(o.q, T * A.H * A.D);
+        need(o.k, T * A.Hkv * A.D);
+        need(o.lse, T * A.H);
+        if (A.has_slopes) need(o.slopes, A.H);
+        need(o.P, A.H * T * T);
+        if (T == 0) return;
+        const uint32_t t32 = u32(T);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.attn_pattern_k];
+        [e setBuffer:slot(o.q).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.k).buf offset:0 atIndex:1];
+        [e setBuffer:slot(o.lse).buf offset:0 atIndex:2];
+        [e setBuffer:slot(A.has_slopes ? o.slopes : o.lse).buf offset:0 atIndex:3];
+        [e setBytes:&args length:sizeof args atIndex:4];
+        [e setBuffer:slot(o.P).buf offset:0 atIndex:5];
+        [e setBytes:&t32 length:sizeof t32 atIndex:6];
+        const NSUInteger tiles = NSUInteger((T + 31) / 32);
+        [e dispatchThreadgroups:MTLSizeMake(tiles, tiles, NSUInteger(A.H))
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void encode_op(const S::Apply& o, bool) {
+        const AttnShape& A = o.shape;
+        const AttnArgs args = pattern_args(A);
+        const int64_t T = A.rows;
+        need(o.P, A.H * T * T);
+        need(o.v, T * A.Hkv * A.D);
+        need(o.z, T * A.H * A.D);
+        if (T == 0) return;
+        pattern_k(g.attn_apply_k, {o.P, o.v, o.z}, args, T, T * A.H * A.D);
+    }
+
+    // dP = dz v^T.
+    void encode_op(const S::DPattern& o, bool) {
+        const AttnShape& A = o.shape;
+        const AttnArgs args = pattern_args(A);
+        const int64_t T = A.rows, np = A.H * T * T;
+        need(o.dz, T * A.H * A.D);
+        need(o.v, T * A.Hkv * A.D);
+        need(o.dP, np);
+        if (T == 0) return;
+        pattern_k(g.attn_dpattern_k, {o.dz, o.v, o.dP}, args, T, np);
+    }
+
+    void encode_op(const S::PatternBwd& o, bool) {
+        const AttnShape& A = o.shape;
+        const AttnArgs args = pattern_args(A);
+        const int64_t T = A.rows, nq = T * A.H * A.D, nkv = T * A.Hkv * A.D, np = A.H * T * T;
+        const AttnSlots& in = o.in;
+        need(in.q, nq);
+        need(in.k, nkv);
+        need(in.v, nkv);
+        need(in.z, nq);
+        need(in.dz, nq);
+        need(o.P, np);
+        need(o.dP, np);
+        need(o.dS, np);
+        need(o.delta, T * A.H);
+        need(o.dq, nq);
+        need(o.dk, nkv);
+        need(o.dv, nkv);
+        if (T == 0) return;
+        pattern_k(g.attn_dpattern_k, {in.dz, in.v, o.dP}, args, T, np);  // dP = dz v^T
+        {
+            const uint32_t a2[2] = {u32(A.D), u32(T * A.H)};
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:g.attn_delta_k];
+            [e setBuffer:slot(in.dz).buf offset:0 atIndex:0];
+            [e setBuffer:slot(in.z).buf offset:0 atIndex:1];
+            [e setBuffer:slot(o.delta).buf offset:0 atIndex:2];
+            [e setBytes:a2 length:sizeof a2 atIndex:3];
+            dispatch(g.attn_delta_k, T * A.H);
+        }
+        pattern_k(g.attn_dscore_k, {in.q, in.k, o.P, o.dP, o.delta, o.dS}, args, T, np);
+        pattern_k(g.attn_apply_k, {o.dS, in.k, o.dq}, args, T, nq);    // dq = dS k
+        pattern_k(g.attn_apply_t_k, {o.dS, in.q, o.dk}, args, T, nkv);  // dk = dS^T q
+        pattern_k(g.attn_apply_t_k, {o.P, in.dz, o.dv}, args, T, nkv);  // dv = P^T dz
+    }
+
+    void encode_op(const S::Edit& o, bool) {
+        need(o.x, o.rows * o.width);
+        const int64_t n_rows = o.rows_listed->empty() ? o.rows : std::ssize(*o.rows_listed);
+        if (n_rows == 0 || o.length == 0) return;
+        const uint32_t args[7] = {u32(o.width), u32(o.offset),     u32(o.length),
+                                  u32(n_rows),  u32(o.op),         u32(o.values_per),
+                                  u32(!o.rows_listed->empty())};
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.edit_k];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        // Small lists go inline; larger ones in pooled buffers, released once this attempt's command
+        // buffers have finished.
+        auto bind = [&](const void* p, size_t bytes, NSUInteger index) {
+            static const uint32_t none = 0;
+            if (bytes == 0) [e setBytes:&none length:sizeof none atIndex:index];
+            else if (bytes <= 4096) [e setBytes:p length:bytes atIndex:index];
+            else {
+                id<MTLBuffer> b = g.acquire(bytes);
+                std::memcpy(b.contents, p, bytes);
+                retired.push_back(b);
+                [e setBuffer:b offset:0 atIndex:index];
+            }
+        };
+        bind(o.rows_listed->data(), o.rows_listed->size() * sizeof(uint32_t), 1);
+        bind(o.values->data(), o.values->size() * sizeof(float), 2);
+        [e setBytes:args length:sizeof args atIndex:3];
+        const NSUInteger tg = std::min<NSUInteger>(256, g.edit_k.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreads:MTLSizeMake(NSUInteger(o.length), NSUInteger(n_rows), 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // y (segments, d) = per segment of T rows of x, the sum of its rows first .. last.
+    void encode_op(const S::SegSum& o, bool) {
+        need(o.x, o.segments * o.T * o.d);
+        need(o.y, o.segments * o.d);
+        if (o.segments == 0 || o.d == 0) return;
+        const uint32_t args[4] = {u32(o.T), u32(o.first), u32(o.last), u32(o.d)};
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.segment_sum_k];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.y).buf offset:0 atIndex:1];
+        [e setBytes:args length:sizeof args atIndex:2];
+        const NSUInteger tg = std::min<NSUInteger>(256, g.segment_sum_k.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreads:MTLSizeMake(NSUInteger(o.d), NSUInteger(o.segments), 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    void encode_op(const S::Add& o, bool) {
+        need(o.a, o.n);
+        need(o.b, o.n);
+        need(o.out, o.n);
+        if (o.n == 0) return;
+        const uint32_t cnt = u32(o.n);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.add_k];
+        [e setBuffer:slot(o.a).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.b).buf offset:0 atIndex:1];
+        [e setBuffer:slot(o.out).buf offset:0 atIndex:2];
+        [e setBytes:&cnt length:sizeof cnt atIndex:3];
+        dispatch(g.add_k, o.n);
+    }
+
+    void encode_op(const S::Copy& o, bool) {
+        need(o.x, o.x_offset + o.n);
+        need(o.y, o.y_offset + o.n);
+        if (o.n == 0) return;
+        const uint32_t cnt = u32(o.n);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.copy_k];
+        [e setBuffer:slot(o.x).buf offset:static_cast<NSUInteger>(o.x_offset) * sizeof(float) atIndex:0];
+        [e setBuffer:slot(o.y).buf offset:static_cast<NSUInteger>(o.y_offset) * sizeof(float) atIndex:1];
+        [e setBytes:&cnt length:sizeof cnt atIndex:2];
+        dispatch(g.copy_k, o.n);
+    }
+
+    void encode(const Op& op, bool fp16) {
+        std::visit([&](const auto& o) { encode_op(o, fp16); }, op);
         // Whatever the operation wrote no longer matches its fp16 copy.
-        if (op.kind == Op::GluBwd) {
-            half_valid[op.d] = false;
-            half_valid[op.e] = false;
-        } else if (op.kind == Op::AttentionBwd || op.kind == Op::PatternBwd) {  // delta, dq, dk, dv
-            for (const int i : op.more) half_valid[i] = false;
-        } else {
-            half_valid[op.kind == Op::Act || op.kind == Op::Glu || op.kind == Op::RoundHalf ? op.a : op.c] = false;
-        }
+        for (const int i : S::writes(op)) half_valid[static_cast<size_t>(i)] = false;
         if (out_plan & kHalfOut) {  // it wrote its fp16 copy itself (plan_half_outputs)
-            half_valid[multiply_input(op).first] = true;
+            half_valid[static_cast<size_t>(multiply_input(op).first)] = true;
             count_half_output((out_plan & kSkipF32) != 0);
         }
     }
 
-    // One attempt; true if fp16 was asked for and an input did not fit.
     // One attempt; true if fp16 was asked for and an input did not fit. The work goes to the GPU in
     // several command buffers, one committed every commit_linears() linear layers, so that the GPU runs
     // the first while the CPU encodes the rest (encoding MPS's multiplies costs ~12 us each: a decode pass's
@@ -2612,8 +2618,7 @@ struct MetalSeq final : Gpu::SeqBackend {
                     const Op& op = ops[i];
                     out_plan = plan[i];
                     encode(op, fp16);
-                    if ((op.kind == Op::Linear || op.kind == Op::LinearT) && ++linears % every == 0 &&
-                        &op != &ops.back()) {
+                    if (Gpu::Seq::is_multiply(op) && ++linears % every == 0 && &op != &ops.back()) {
                         end_compute();
                         [cmd commit];
                         sent.push_back(cmd);
@@ -2682,7 +2687,7 @@ void MetalSeq::run(std::vector<Op>& recorded, bool fp16) {
     } clear{s.ops};
     const bool overflow = s.attempt(fp16);
     if (fp16 && std::ranges::any_of(s.ops, [](const Op& op) {
-            return op.kind == Op::Linear || op.kind == Op::LinearT || op.kind == Op::Attention;
+            return Gpu::Seq::is_multiply(op) || std::holds_alternative<Gpu::Seq::Attention>(op);
         }))
         s.g.count_half(overflow);
     if (overflow) s.attempt(false);
