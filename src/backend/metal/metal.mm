@@ -1,4 +1,5 @@
-// GPU matrix multiplies through Metal Performance Shaders (see gpu.h).
+// The Metal backend (backend/backend.h): matrix multiplies through Metal Performance Shaders, and the kernels of
+// Gpu::Seq and Gpu::Batch.
 #include "backend/backend.h"
 
 

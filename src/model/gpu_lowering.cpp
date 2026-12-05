@@ -2,7 +2,7 @@
 // blocks, the residual stream kept on the GPU where placement.h says so; otherwise block by block, linear layers on
 // the GPU only where they are large) and Model::gradients_rows (forward and backward passes on the GPU, for
 // attribution patching and run_with_gradients). GpuBlocks records each block's work, and its backward pass, as
-// Gpu::Seq operations (gpu/gpu.h), from the same weights and config as the CPU's Model::block (model.cpp) and
+// Gpu::Seq operations (backend/backend.h), from the same weights and config as the CPU's Model::block (model.cpp) and
 // Backward::block (grad.cpp), which the tests hold it to.
 #include <algorithm>
 #include <cmath>
@@ -418,11 +418,6 @@ struct GpuBlocks {
         handing = std::async(std::launch::async, std::move(hand_over));
         bank ^= 1;
     }
-    static int64_t numel(const Shape& shape) {
-        int64_t n = 1;
-        for (int64_t x : shape) n *= x;
-        return n;
-    }
 
     // Attention's slots of a gradient pass's layer.
     void use(const AttnLayerSlots& a) {
@@ -483,7 +478,6 @@ struct GpuBlocks {
         }
     }
 
-    static std::string prefix(int64_t layer) { return std::format("blocks.{}.", layer); }
     static bool sandwich_norm(const ModelConfig& c) { return c.norm_position == "sandwich" && c.norm != "none"; }
 
     // norm(prefix, c, x) of slot `src` into `dst`; with norm "none", returns `src` unchanged.
@@ -517,10 +511,10 @@ struct GpuBlocks {
     // Model::mlp (with sandwich's ln2_post) of slot `in`; returns the slot holding the result.
     int mlp(int64_t layer, int in, const LayerSlots& ls) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer) + "mlp.";
+        const std::string p = layer_prefix(layer) + "mlp.";
         const GpuAct act = gpu_act(c.mlp_activation());
         const bool glu = c.mlp != "mlp";
-        in = at(prefix(layer) + "hook_mlp_in", in, d, View::Rows, 0, /*keep=*/in != kMlpIn);  // else the residual
+        in = at(layer_prefix(layer) + "hook_mlp_in", in, d, View::Rows, 0, /*keep=*/in != kMlpIn);  // else the residual
         linear(in, ls.pre, p + (glu ? "gate" : "up"));
         const int64_t width = m.weight(p + (glu ? "gate" : "up") + ".weight").shape[0], n = R * width;
         const int pre = at(p + "hook_pre", ls.pre, width);
@@ -533,15 +527,15 @@ struct GpuBlocks {
             s.activate(kGate, n, act);
         }
         linear(at(p + "hook_post", kGate, width), ls.mlp_raw, p + "down");
-        const int out = sandwich_norm(c) ? norm(prefix(layer) + "ln2_post", c, ls.mlp_raw, ls.mlp_out) : ls.mlp_raw;
-        return par_out = at(prefix(layer) + "hook_mlp_out", out, d);
+        const int out = sandwich_norm(c) ? norm(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, ls.mlp_out) : ls.mlp_raw;
+        return par_out = at(layer_prefix(layer) + "hook_mlp_out", out, d);
     }
     // Block `layer` up to the attention projections (into qs, ks, vs); a parallel-residual MLP also
     // runs here, since it reads the block's input. A hook on hook_resid_pre moves ls.x.
     void before_attention(int64_t layer, LayerSlots&& ls) { before_attention(layer, ls); }  // no hooks to move ls.x
     void before_attention(int64_t layer, LayerSlots& ls) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer);
+        const std::string p = layer_prefix(layer);
         ls.x = at(p + "hook_resid_pre", ls.x, d);
         const int src = c.norm_position == "post" ? ls.x : norm(p + "ln1", c, ls.x, kAttnIn);
         const int in = at(p + "hook_attn_in", src, d, View::Rows, 0, /*keep=*/src == ls.x);
@@ -554,7 +548,7 @@ struct GpuBlocks {
     // hold the results. RoPE needs kMeta and kInvFreq written.
     std::pair<int, int> qk(int64_t layer, int q, int k) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer) + "attn.";
+        const std::string p = layer_prefix(layer) + "attn.";
         const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
         if (c.qk_norm) {
             ModelConfig qc = c;
@@ -636,7 +630,7 @@ struct GpuBlocks {
         } else {
             s.attention_backward(in, kDelta, dq, dk, kDV, shape);
         }
-        const std::string p = prefix(layer) + "attn.";
+        const std::string p = layer_prefix(layer) + "attn.";
         report(p + "hook_q", dq, H * D, View::Heads, D);
         report(p + "hook_k", dk, Hkv * D, View::Heads, D);
         report(p + "hook_v", kDV, Hkv * D, View::Heads, D);
@@ -663,7 +657,7 @@ struct GpuBlocks {
     // MLP. Returns the slot of the block's output (ls.out, unless hook_resid_post moved it).
     int after_attention(int64_t layer, const LayerSlots& ls, int z = -1) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer);
+        const std::string p = layer_prefix(layer);
         const bool post = c.norm_position == "post";
         linear(z < 0 ? zs : z, ls.attn_raw, p + "attn.o_proj");
         const int attn =
@@ -709,10 +703,10 @@ struct GpuBlocks {
     // dL/d(MLP input) into kDMlpIn from dL/d(MLP output, after any sandwich norm) in g_out.
     int mlp_bwd(int64_t layer, int g_out, const LayerSlots& ls) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer) + "mlp.";
+        const std::string p = layer_prefix(layer) + "mlp.";
         const GpuAct act = gpu_act(c.mlp_activation());
         const int g =
-            c.norm_position == "sandwich" ? norm_bwd(prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
+            c.norm_position == "sandwich" ? norm_bwd(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
         linear_t(g, kDPost, p + "down");
         const int64_t width = m.weight(p + "down.weight").shape[1], n = R * width;
         report(p + "hook_post", kDPost, width);
@@ -729,7 +723,7 @@ struct GpuBlocks {
             linear_t(kDUp, kTmpC, p + "up");
             s.add(kDMlpIn, kTmpC, kDMlpIn, R * d);
         }
-        report(prefix(layer) + "hook_mlp_in", kDMlpIn, d);
+        report(layer_prefix(layer) + "hook_mlp_in", kDMlpIn, d);
         return kDMlpIn;
     }
     // Gradient slots of the hook points between the attention and the block's output.
@@ -740,7 +734,7 @@ struct GpuBlocks {
     // Returns the slot that dL/d(hook_resid_pre) adds the attention path to (backward_after).
     int backward_before(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int g_post, Reported& rep) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer);
+        const std::string p = layer_prefix(layer);
         const bool post = c.norm_position == "post";
         int base, gx;
         if (c.parallel_residual) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
@@ -788,7 +782,7 @@ struct GpuBlocks {
     // kDV): dL/d(hook_resid_pre) = base + the attention path, into gs.resid_pre.
     void backward_after(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int base) {
         const ModelConfig& c = m.layer_cfg(layer);
-        const std::string p = prefix(layer);
+        const std::string p = layer_prefix(layer);
         linear_t(kDQ, kDIn, p + "attn.q_proj");
         linear_t(kDK, kTmpB, p + "attn.k_proj");
         s.add(kDIn, kTmpB, kDIn, R * d);
@@ -1080,7 +1074,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         if (last_rows) return lasts(s.data(cur));  // only what the caller reads comes back
         x = Tensor({R, d});
         std::copy_n(s.data(cur), R * d, x.ptr());
-        return last_rows ? lasts(x.ptr()) : x;
+        return x;
     }
     if (!batch.join.empty()) {  // each layer on the segments joined by it, the next ones' rows appended
         Tensor all = std::move(x);
@@ -1286,10 +1280,7 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
         s.linear(fin, lg, R, unembed(), nullptr);
         gb.run();
         float* lp = s.data(lg);
-        if (cfg_.final_logit_softcap) {
-            const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-            for (int64_t i = 0; i < R * V; ++i) lp[i] = cap * vm::tanh(lp[i] / cap);
-        }
+        detail::final_softcap_(cfg_, lp, R * V);
         for (int64_t g = 0; g < S; ++g) {
             const int64_t off = batch.offset[g], n = batch.len[g];
             Tensor logits({n, V}, std::vector<float>(lp + off * V, lp + (off + n) * V));

@@ -100,7 +100,7 @@ struct GradientOptions {
 // Model::pull_back's options.
 struct PullBackOptions {
     float scale = 1.f;  // of what is added
-    // macOS, the backward passes on the GPU: multiply with fp16 inputs (the gradients and the weights rounded to
+    // With the backward passes on the GPU: multiply with fp16 inputs (the gradients and the weights rounded to
     // fp16; sums and outputs float32), faster, with errors around 1e-3 relative. A pass with a gradient beyond fp16's
     // range is repeated in float32 (Model::half_counts).
     bool fp16 = false;
@@ -118,13 +118,13 @@ constexpr int64_t kPullBackRows = 1024;
 struct RowBatch {
     std::vector<int64_t> start, len, offset;
     std::vector<KVRef> prefix_k, prefix_v;  // per layer; unused when every start is 0
-    Gpu* gpu = nullptr;                     // macOS: if set, the blocks run on the GPU (Model::run_rows)
+    Gpu* gpu = nullptr;                     // if set, the blocks run on the GPU (Model::run_rows)
     bool fp16 = false;                      // ... with fp16 multiply inputs (Gpu::linear, Gpu::Seq)
     bool whole = false;  // one whole sequence (a single pass, Model::forward_from): hook_pattern runs as there
     // One segment continuing a cached sequence (Model::forward_cached): hook_pattern runs on its
     // (H, len, start + len) pattern, on the CPU.
     bool cached = false;
-    // macOS, with `cached` and gpu: the cache's copy on the GPU, positions [0, start) in place. Then
+    // With `cached` and gpu: the cache's copy on the GPU, positions [0, start) in place. Then
     // attention runs on the GPU reading them there, the new positions' keys and values are appended to
     // it, and (without fp16) the whole pass is one GPU submission.
     GpuKV* kv = nullptr;

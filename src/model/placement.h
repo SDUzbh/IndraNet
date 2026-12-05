@@ -79,7 +79,7 @@ bool gradient_attention_on_gpu(const Model& m, Gpu& gpu);
 // Whether GPU attention uses the tiled kernels (set_gpu_attention_tiled).
 bool gpu_attention_tiled();
 
-// Whether Model::run_with_gradients of T tokens runs on the GPU (macOS, where a single pass of them would). Its
+// Whether Model::run_with_gradients of T tokens runs on the GPU (where a single pass of them would). Its
 // forward half then multiplies in float32 even with fp16 weights, unlike forward() there.
 bool gradients_go_to_gpu(const Model& m, int64_t T);
 // The GPU for Model::pull_back of `rows` rows in all (directions x tokens), or null: enough work, and the GPU's

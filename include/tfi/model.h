@@ -137,7 +137,7 @@ class Model;
 // both copies below hold them in fp16: half the memory, at an error about that of fp16 weights (keys() and values()
 // give them as float32). Float32 models keep them in float32, exactly.
 //
-// Two places may hold them: the CPU's tensors and (macOS, when steps run on the GPU) the GPU's buffers,
+// Two places may hold them: the CPU's tensors and (when steps run on a GPU) the GPU's buffers,
 // so that a sequence generated on the GPU isn't kept twice. Both are prefixes of the sequence, since a
 // cache only grows at its end or is truncated there: positions [0, cpu_len_) are up to date on the CPU,
 // [0, gpu_len_) on the GPU, and every position on at least one side (max(cpu_len_, gpu_len_) == size()).
@@ -180,7 +180,7 @@ class KVCache {
     mutable std::vector<Store> k_, v_;
     int64_t len_ = 0;
     mutable int64_t cpu_len_ = 0;
-    // macOS: the GPU's copy (its region `region_` of the buffers: a KVBatch keeps every sequence's in one).
+    // The GPU's copy, if any (its region `region_` of the buffers: a KVBatch keeps every sequence's in one).
     std::shared_ptr<detail::GpuKV> gpu_;
     int64_t region_ = 0;
     int64_t gpu_len_ = 0;
@@ -220,7 +220,7 @@ class KVBatch {
   private:
     friend class Model;
     std::vector<KVCache> caches_;
-    std::shared_ptr<detail::GpuKV> gpu_;  // macOS: every sequence's keys and values on the GPU, a region each
+    std::shared_ptr<detail::GpuKV> gpu_;  // every sequence's keys and values on the GPU, a region each
 };
 
 class Model {
@@ -244,7 +244,7 @@ class Model {
     // only the new rows, so hooks see those: activations are (T, ...), hook_pattern is
     // (H, T, cache.size() + T), each new query over every key, and hook_pos_embed is the new positions'.
     // Whatever hook_k and hook_v leave is what later tokens attend to.
-    // macOS: these calls go to the GPU for a prompt (empty cache) whose single pass would, for later
+    // With a GPU: these calls go to it for a prompt (empty cache) whose single pass would, for later
     // chunks of tokens large enough, for single tokens of models of a few hundred million weights or more,
     // and always in GPU-only mode; then the cache keeps a copy of its keys and values on the GPU, appended
     // to there (a prompt's go straight in), and the pass, final norm and unembedding included, is one GPU
@@ -288,7 +288,7 @@ class Model {
     // (rows, d_model), for the caller to unembed (logits_from_final) in pieces.
     Tensor forward_rows_final(int64_t layer, Tensor resid, const detail::RowBatch& batch,
                               const Hooks* hooks = nullptr) const;
-    // Internal, for attribution patching (macOS, needs batch.gpu): forward and backward passes of
+    // Internal, for attribution patching (needs batch.gpu): forward and backward passes of
     // several whole sequences stacked as in forward_rows (every segment starts at position 0), from
     // `x0`, the (rows, d_model) input to block 0, on the GPU: attention too in GPU-only mode, or where it and
     // its backward pass run on the neural accelerators (Apple10 GPUs, e.g. M5); otherwise attention on the CPU.
@@ -323,7 +323,7 @@ class Model {
     // only the path through attention (as PyTorch autograd on indranet's hook points gives).
     // The forward pass is forward()'s. `hooks` may edit activations; the backward pass then treats
     // each edited value as the activation itself (e.g. replacing hook_embed runs the model on other
-    // embeddings). If `acts` is given it receives every activation. Returns the logits. On macOS the
+    // embeddings). If `acts` is given it receives every activation. Returns the logits. With a GPU the
     // whole pass runs on the GPU where a single pass of the tokens would (forward()'s rule), with the same
     // results up to float rounding; the embeddings are made on the CPU. It multiplies in float32 there even
     // with fp16 weights, where forward() on the GPU rounds the multiplies' inputs to fp16: its activations then
@@ -337,7 +337,7 @@ class Model {
     // u . hook_resid_post of the last block at t. Adds to into[i] (N, d_model), row n: opt.scale times the mean over
     // positions p in [first, last) of dF(u_n) / d(hook_resid_post of block layers[i]) at p. With U the identity
     // that is the Jacobian of the last block's output, summed over later positions, averaged over earlier ones.
-    // On macOS the GPU does it where the work repays it; float32 but for opt.fp16.
+    // The GPU, if any, does it where the work repays it; float32 but for opt.fp16.
     void pull_back(const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
                    const std::vector<int64_t>& layers, std::vector<Tensor>& into,
                    const detail::PullBackOptions& opt) const;
@@ -438,7 +438,7 @@ class Model {
     Tensor embed_at(const Tokens& tokens, const std::vector<int64_t>& positions, const Hooks* hooks) const;
     // forward_from, with only the last row unembedded when last_only (hook_final still sees every row).
     Tensor run_from(int64_t layer, Tensor resid, const Hooks* hooks, bool last_only) const;
-    // macOS: whether a cached pass of T new rows goes to the GPU (forward_cached's rules); if so, sets up
+    // Whether a cached pass of T new rows goes to the GPU (forward_cached's rules); if so, sets up
     // the cache's GPU copy with room for `need` positions, uploads what only the CPU holds below
     // `upload_to`, and points rb at it.
     void use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64_t need, int64_t upload_to,

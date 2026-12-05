@@ -1373,10 +1373,7 @@ Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* ba
         logits = batch->gpu->linear(normed, unembed(), nullptr, batch->fp16);
     else
         logits = linear(normed, unembed());
-    if (cfg_.final_logit_softcap) {
-        const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-        for (float& v : logits.data) v = cap * vm::tanh(v / cap);
-    }
+    detail::final_softcap_(cfg_, logits);
     return logits;
 }
 
@@ -1439,10 +1436,7 @@ Tensor Model::run_from(int64_t layer, Tensor x, const Hooks* hooks, bool last_on
         const std::vector<int64_t> last = {T - 1};
         x = run_rows(layer, std::move(x), rb, hooks, false, &logits, last_only ? &last : nullptr);
         if (!logits.shape.empty()) {
-            if (cfg_.final_logit_softcap) {
-                const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-                for (float& v : logits.data) v = cap * vm::tanh(v / cap);
-            }
+            detail::final_softcap_(cfg_, logits);
             return logits;
         }
     }
@@ -1816,10 +1810,7 @@ Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* 
         // Layers, final norm and unembedding in one GPU submission; the keys and values appended there.
         const std::vector<int64_t> last = {T - 1};
         run_rows(0, embed(tokens, &h, start), rb, &h, false, &logits, last_only ? &last : nullptr);
-        if (cfg_.final_logit_softcap) {
-            const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-            for (float& v : logits.data) v = cap * vm::tanh(v / cap);
-        }
+        detail::final_softcap_(cfg_, logits);
     } else {
         Tensor x = run_rows(0, embed(tokens, &h, start), rb, &h);
         Tensor f = final_norm(x);
@@ -1900,10 +1891,7 @@ Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& ca
     if (on_gpu) {
         const std::vector<int64_t> row = {0};  // the one position
         run_rows(layer, std::move(resid), rb, &h, false, &logits, &row);
-        if (cfg_.final_logit_softcap) {
-            const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-            for (float& v : logits.data) v = cap * vm::tanh(v / cap);
-        }
+        detail::final_softcap_(cfg_, logits);
         cache.cpu_len_ = std::min(cache.cpu_len_, pos);  // the GPU's copy has the new values at pos
     } else {
         Tensor f = final_norm(run_rows(layer, std::move(resid), rb, &h));
@@ -2090,10 +2078,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     if (on_gpu) {
         Tensor logits;  // the rows asked for, or every row
         run_rows(0, std::move(x), rb, &h, false, &logits, some_rows ? &logit_rows : nullptr);
-        if (cfg_.final_logit_softcap) {
-            const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-            for (float& v : logits.data) v = cap * vm::tanh(v / cap);
-        }
+        detail::final_softcap_(cfg_, logits);
         for (int64_t sg = 0; sg < S; ++sg) out[seq_of[sg]] = seg_logits(logits, sg);
         std::vector<int64_t> heads, dims;
         for (int64_t l = 0; l < L; ++l) {

@@ -7,6 +7,7 @@
 #include <functional>
 #include <string>
 
+#include "support/vmath.h"
 #include "tfi/model.h"
 
 namespace tfi::detail {
@@ -16,6 +17,15 @@ inline void hook(const Hooks* hooks, const std::string& name, Tensor& act) {
 }
 
 inline std::string layer_prefix(int64_t layer) { return std::format("blocks.{}.", layer); }
+
+// The final logit softcap (ModelConfig::final_logit_softcap), in place: logits = cap * tanh(logits / cap). Nothing
+// without one.
+inline void final_softcap_(const ModelConfig& c, float* logits, int64_t n) {
+    if (!c.final_logit_softcap) return;
+    const float cap = static_cast<float>(*c.final_logit_softcap);
+    for (int64_t i = 0; i < n; ++i) logits[i] = cap * vm::tanh(logits[i] / cap);
+}
+inline void final_softcap_(const ModelConfig& c, Tensor& logits) { final_softcap_(c, logits.ptr(), logits.numel()); }
 
 // An intervention checked against an activation at hook point `name` of `rows` positions of `width` values each:
 // the positions it edits (listed, from 0; or all), the span's length and how its values are laid out. Throws

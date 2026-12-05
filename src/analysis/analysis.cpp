@@ -494,7 +494,8 @@ static void check_patch_inputs(const Model& m, const Tokens& clean, const Tokens
 //   from the cached corrupted residual stream.
 // - Passes that start at the same layer run together through Model::forward_rows: their rows are
 //   stacked, so every linear layer is one large matrix multiply instead of one small one per pass.
-//   On macOS large multiplies run faster on the matrix units, and go to the GPU (gpu.h).
+//   With a BLAS (Accelerate) larger multiplies run faster per row, and they go to the GPU where placement
+//   sends them (model/placement.h).
 // - A residual-stream patch at position t recomputes only positions t..pos: earlier positions are
 //   as in the corrupted run at every layer, and attention reads their keys and values from it. A head
 //   patch likewise starts at the first position where the head's output differs between the runs.
@@ -1022,7 +1023,7 @@ PatchResult mixed_patch_heads(const Model& m, const Tokens& clean, const Tokens&
 // --- ablation -----------------------------------------------------------------------------
 
 // Reference sequences run like patching passes (see exact patching above): stacked into batches
-// of at most the planner's ablation rows (detail::batch_rows), on the GPU on macOS when large enough, batches in parallel.
+// of at most the planner's ablation rows (detail::batch_rows), on the GPU when large enough, batches in parallel.
 // The batches depend only on the references, and the sums run in reference order, so the means are
 // the same for any thread count.
 HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64_t T) {

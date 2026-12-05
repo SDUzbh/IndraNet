@@ -53,7 +53,7 @@ struct JacobianLensOptions {
     std::vector<int64_t> layers;  // blocks to fit; empty: every block but the last
     int64_t max_len = 128;        // prompts are cut to this many tokens
     int64_t skip_first = 16;      // leading positions left out
-    // macOS, a model with fp16 weights on the GPU: the backward passes' multiplies take fp16 inputs, as its forward
+    // A model with fp16 weights on the GPU: the backward passes' multiplies take fp16 inputs, as its forward
     // passes' do (over twice as fast; about 1e-4 relative off, less than a lens saved in fp16 rounds). Otherwise, and
     // with false, float32.
     bool fp16 = true;
