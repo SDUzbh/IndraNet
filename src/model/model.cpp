@@ -1496,6 +1496,40 @@ void upload_rows(detail::GpuKV& kv, int slot, const float* f, const uint16_t* bi
         else std::copy_n(f + src, n, kv.seq->data(slot) + at);
     }
 }
+
+// A cached step's hooks on the CPU (forward_cached, rerun_cached from block `first`): the caller's, then (an fp16
+// cache) the new keys and values rounded to fp16 as they will be stored, then a capture of them as the pass leaves
+// them, layers first.., for the caller to store. On the GPU (on_gpu) only the caller's: the pass rounds and appends
+// them there itself. Not copyable: the capture writes into this object.
+struct StepKV {
+    std::vector<Tensor> k, v;  // per layer: (Hkv, rows, D) as hook_k / hook_v left them (layers first..)
+    int64_t first;
+    Hooks hooks;
+    StepKV(int64_t layers, int64_t first_layer, const Hooks* caller, bool half, bool on_gpu)
+        : k(static_cast<size_t>(layers)), v(static_cast<size_t>(layers)), first(first_layer) {
+        if (caller) hooks.extend(*caller);
+        if (on_gpu) return;
+        if (half) add_kv_rounding(hooks, layers);
+        hooks.add_capture([this](const std::string& n) { return slot(n) != nullptr; },
+                          [this](const std::string& n, Tensor& act) { *slot(n) = act; });
+    }
+    StepKV(const StepKV&) = delete;
+    StepKV& operator=(const StepKV&) = delete;
+    Tensor* slot(const std::string& n) {
+        const KVHook kv = kv_hook(n);
+        if (kv.layer < first || kv.layer >= std::ssize(k)) return nullptr;
+        return kv.value ? &v[static_cast<size_t>(kv.layer)] : &k[static_cast<size_t>(kv.layer)];
+    }
+    // Throws unless every layer's captured keys and values are (Hkv, rows, D) (a hook may have resized them).
+    void check(const std::vector<ModelConfig>& cfgs, int64_t rows, const char* who) const {
+        for (int64_t l = first; l < std::ssize(k); ++l) {
+            const Shape want{cfgs[l].kv_heads(), rows, cfgs[l].head_dim()};
+            if (k[l].shape != want || v[l].shape != want)
+                throw std::runtime_error(std::format("{}: {}attn's keys or values are not {}", who,
+                                                     layer_prefix(l), shape_str(want)));
+        }
+    }
+};
 }  // namespace
 
 KVCache::KVCache(const KVCache& o) {
@@ -1662,12 +1696,12 @@ void KVCache::check() const {
     }
 }
 
-Tensor KVCache::keys(int64_t layer) const {
+Tensor KVCache::read(int64_t layer, bool values) const {
     sync_cpu();
     if (layer < 0 || layer >= std::ssize(k_))
         throw std::out_of_range(
             std::format("KVCache: no layer {}{}", layer, (k_.empty() ? " (the cache is empty)" : "")));
-    const detail::KVRef r = ref(layer, false);
+    const detail::KVRef r = ref(layer, values);
     Tensor out({r.H, len_, r.D});
     for (int64_t h = 0; h < r.H; ++h) {  // positions [0, len_) of each head, as float32 (fp16 values widened exactly)
         if (r.h) detail::halves_to_floats(r.h + h * r.T * r.D, out.ptr() + h * len_ * r.D, len_ * r.D);
@@ -1675,18 +1709,17 @@ Tensor KVCache::keys(int64_t layer) const {
     }
     return out;
 }
-Tensor KVCache::values(int64_t layer) const {
+Tensor KVCache::keys(int64_t layer) const { return read(layer, false); }
+Tensor KVCache::values(int64_t layer) const { return read(layer, true); }
+
+void KVCache::prefix_refs(std::vector<detail::KVRef>& keys, std::vector<detail::KVRef>& values) const {
     sync_cpu();
-    if (layer < 0 || layer >= std::ssize(v_))
-        throw std::out_of_range(
-            std::format("KVCache: no layer {}{}", layer, (v_.empty() ? " (the cache is empty)" : "")));
-    const detail::KVRef r = ref(layer, true);
-    Tensor out({r.H, len_, r.D});
-    for (int64_t h = 0; h < r.H; ++h) {
-        if (r.h) detail::halves_to_floats(r.h + h * r.T * r.D, out.ptr() + h * len_ * r.D, len_ * r.D);
-        else std::copy(r.f + h * r.T * r.D, r.f + (h * r.T + len_) * r.D, out.ptr() + h * len_ * r.D);
+    keys.clear();
+    values.clear();
+    for (int64_t l = 0; l < std::ssize(k_) && len_; ++l) {
+        keys.push_back(ref(l, false));
+        values.push_back(ref(l, true));
     }
-    return out;
 }
 
 void KVCache::append(const std::vector<Tensor>& k, const std::vector<Tensor>& v, int64_t n) {
@@ -1783,25 +1816,10 @@ Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* 
     rb.cached = true;
     use_gpu_cache(cache, rb, T, start + T, start, hooks);
     const bool on_gpu = rb.kv != nullptr;  // the new positions go to the GPU's copy only
-    if (!on_gpu && start) {
-        cache.sync_cpu();
-        for (int64_t l = 0; l < L; ++l) {
-            rb.prefix_k.push_back(cache.ref(l, false));
-            rb.prefix_v.push_back(cache.ref(l, true));
-        }
-    }
+    if (!on_gpu && start) cache.prefix_refs(rb.prefix_k, rb.prefix_v);
     // On the CPU: the new positions' keys and values, as the pass leaves them after any hooks, appended at the end.
-    std::vector<Tensor> new_k(L), new_v(L);
-    auto slot = [&](const std::string& n) -> Tensor* {
-        const KVHook kv = kv_hook(n);
-        return kv.layer < 0 || kv.layer >= L ? nullptr : kv.value ? &new_v[kv.layer] : &new_k[kv.layer];
-    };
-    Hooks h;
-    if (hooks) h.extend(*hooks);
-    if (half && !on_gpu) add_kv_rounding(h, L);  // (the GPU's pass rounds them itself)
-    if (!on_gpu)
-        h.add_capture([&slot](const std::string& n) { return slot(n) != nullptr; },
-                      [&slot](const std::string& n, Tensor& act) { *slot(n) = act; });
+    StepKV step(L, 0, hooks, half, on_gpu);
+    Hooks& h = step.hooks;
 
     Tensor logits;
     if (start == 0 && !on_gpu) {
@@ -1827,13 +1845,8 @@ Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* 
         cache.shapes(heads, dims);
         cache.len_ = cache.gpu_len_ = start + T;  // the CPU side catches up only when something reads it
     } else {
-        for (int64_t l = 0; l < L; ++l) {
-            const Shape want{layer_cfgs_[l].kv_heads(), T, layer_cfgs_[l].head_dim()};
-            if (new_k[l].shape != want || new_v[l].shape != want)
-                throw std::runtime_error(std::format("forward_cached: {}attn's keys or values are not {}",
-                                                     layer_prefix(l), shape_str(want)));
-        }
-        cache.append(new_k, new_v, T);
+        step.check(layer_cfgs_, T, "forward_cached");
+        cache.append(step.k, step.v, T);
     }
     cache.check();
     return logits;
@@ -1869,24 +1882,9 @@ Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& ca
     // Every position on the GPU (the blocks before `layer` read their own at pos there), or every one on the CPU.
     use_gpu_cache(cache, rb, 1, cache.len_, cache.len_, hooks);
     const bool on_gpu = rb.kv != nullptr;
-    if (!on_gpu) {
-        cache.sync_cpu();
-        for (int64_t l = 0; l < L; ++l) {
-            rb.prefix_k.push_back(cache.ref(l, false));
-            rb.prefix_v.push_back(cache.ref(l, true));
-        }
-    }
-    std::vector<Tensor> new_k(L), new_v(L);
-    auto slot = [&](const std::string& n) -> Tensor* {
-        const KVHook kv = kv_hook(n);
-        return kv.layer < layer || kv.layer >= L ? nullptr : kv.value ? &new_v[kv.layer] : &new_k[kv.layer];
-    };
-    Hooks h;
-    if (hooks) h.extend(*hooks);
-    if (half && !on_gpu) add_kv_rounding(h, L);
-    if (!on_gpu)
-        h.add_capture([&slot](const std::string& n) { return slot(n) != nullptr; },
-                      [&slot](const std::string& n, Tensor& act) { *slot(n) = act; });
+    if (!on_gpu) cache.prefix_refs(rb.prefix_k, rb.prefix_v);
+    StepKV step(L, layer, hooks, half, on_gpu);
+    Hooks& h = step.hooks;
     Tensor logits;
     if (on_gpu) {
         const std::vector<int64_t> row = {0};  // the one position
@@ -1897,15 +1895,10 @@ Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& ca
         Tensor f = final_norm(run_rows(layer, std::move(resid), rb, &h));
         hook(&h, "hook_final", f);
         logits = logits_from_final(f);
-        for (int64_t l = layer; l < L; ++l) {
-            const Shape want{layer_cfgs_[l].kv_heads(), 1, layer_cfgs_[l].head_dim()};
-            if (new_k[l].shape != want || new_v[l].shape != want)
-                throw std::runtime_error(std::format("forward_cached: {}attn's keys or values are not {}",
-                                                     layer_prefix(l), shape_str(want)));
-        }
+        step.check(layer_cfgs_, 1, "rerun_cached");
         for (int64_t l = layer; l < L; ++l)
             for (int pass = 0; pass < 2; ++pass)
-                cache.put(pass ? cache.v_[l] : cache.k_[l], (pass ? new_v[l] : new_k[l]).ptr(), 1, pos);
+                cache.put(pass ? cache.v_[l] : cache.k_[l], (pass ? step.v[l] : step.k[l]).ptr(), 1, pos);
         cache.gpu_len_ = std::min(cache.gpu_len_, pos);  // the CPU's copy has the new values at pos
     }
     cache.check();
@@ -2036,29 +2029,16 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     const bool on_gpu = rb.kv != nullptr;  // the new positions go to the GPU's copy only
     if (!on_gpu)
         for (int64_t sg = 0; sg < S; ++sg) {  // each sequence's CPU side, up to date, as its prefix
-            const KVCache& c = kb.caches_[seq_of[sg]];
-            c.sync_cpu();
-            std::vector<detail::KVRef> pk, pv;
-            for (int64_t l = 0; l < L && c.len_; ++l) {
-                pk.push_back(c.ref(l, false));
-                pv.push_back(c.ref(l, true));
-            }
-            rb.seg_prefix_k.push_back(std::move(pk));
-            rb.seg_prefix_v.push_back(std::move(pv));
+            rb.seg_prefix_k.emplace_back();
+            rb.seg_prefix_v.emplace_back();
+            kb.caches_[seq_of[sg]].prefix_refs(rb.seg_prefix_k.back(), rb.seg_prefix_v.back());
         }
     // On the CPU: the new positions' keys and values, (Hkv, R, D) per layer, after any hooks, split per sequence at the
     // end.
-    std::vector<Tensor> new_k(L), new_v(L);
-    auto slot = [&](const std::string& n) -> Tensor* {
-        const KVHook kv = kv_hook(n);
-        return kv.layer < 0 || kv.layer >= L ? nullptr : kv.value ? &new_v[kv.layer] : &new_k[kv.layer];
-    };
-    Hooks h;
-    if (hooks) h.extend(*hooks);
-    if (half && !on_gpu) add_kv_rounding(h, L);  // (the GPU's pass rounds them itself)
-    if (!on_gpu)
-        h.add_capture([&slot](const std::string& n) { return slot(n) != nullptr; },
-                      [&slot](const std::string& n, Tensor& act) { *slot(n) = act; });
+    StepKV step(L, 0, hooks, half, on_gpu);
+    Hooks& h = step.hooks;
+    const std::vector<Tensor>& new_k = step.k;
+    const std::vector<Tensor>& new_v = step.v;
 
     // Segment sg's rows of the logits, or of the final-normed (rows, d_model) residual for them.
     auto seg_logits = [&](const Tensor& t, int64_t sg) {
@@ -2097,12 +2077,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         hook(&h, "hook_final", f);
         for (int64_t sg = 0; sg < S; ++sg)
             out[seq_of[sg]] = logit_n[sg] ? logits_from_final(seg_final(f, sg)) : Tensor({0, cfg_.vocab_size});
-        for (int64_t l = 0; l < L; ++l) {
-            const Shape want{layer_cfgs_[l].kv_heads(), R, layer_cfgs_[l].head_dim()};
-            if (new_k[l].shape != want || new_v[l].shape != want)
-                throw std::runtime_error(std::format("forward_cached: {}attn's keys or values are not {}",
-                                                     layer_prefix(l), shape_str(want)));
-        }
+        step.check(layer_cfgs_, R, "forward_cached");
         for (int64_t sg = 0; sg < S; ++sg) {
             const int64_t i = seq_of[sg], n = rb.len[sg], off = rb.offset[sg];
             std::vector<Tensor> k(L), v(L);

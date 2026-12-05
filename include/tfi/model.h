@@ -189,6 +189,10 @@ class KVCache {
     // other precision can't continue the cache.
     bool half_ = false;
     detail::KVRef ref(int64_t layer, bool values) const;  // layer's CPU copy, for attention on the CPU
+    // Every layer's CPU copy (brought up to date first), as a step on the CPU reads its earlier keys and values;
+    // none for an empty cache.
+    void prefix_refs(std::vector<detail::KVRef>& keys, std::vector<detail::KVRef>& values) const;
+    Tensor read(int64_t layer, bool values) const;  // keys() or values()
     // Rows n of the CPU copy from position `at` (every head), from float32 values (fp16 ones, for an fp16 cache).
     void put(Store& s, const float* src, int64_t n, int64_t at) const;
     void append(const std::vector<Tensor>& k, const std::vector<Tensor>& v,
