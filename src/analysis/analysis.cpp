@@ -221,11 +221,11 @@ std::vector<LensEntry> logit_lens(const Model& m, const Tokens& tokens, int64_t 
 
 namespace {
 void check_dla_model(const Model& m) {
-    if (m.cfg().norm_position == "post")
+    if (m.cfg().post_norm())
         throw std::runtime_error(
             "direct logit attribution needs an additive residual stream; post-norm models have none");
     for (int64_t i = 0; i < m.cfg().n_layers; ++i)  // a single post-norm layer (via layer_overrides) breaks it too
-        if (m.layer_cfg(i).norm_position == "post")
+        if (m.layer_cfg(i).post_norm())
             throw std::runtime_error(
                 std::format("direct logit attribution needs an additive residual stream; layer {} is post-norm", i));
 }
@@ -237,7 +237,7 @@ std::vector<std::string> dla_hook_points(const Model& m) {
     if (m.cfg().embedding_positional()) out.push_back("hook_pos_embed");
     for (int64_t i = 0; i < L; ++i) {
         const ModelConfig& c = m.layer_cfg(i);
-        out.push_back(lp(i) + (c.norm_position == "sandwich" ? "hook_attn_out" : "attn.hook_z"));
+        out.push_back(lp(i) + (c.sandwich_norm() ? "hook_attn_out" : "attn.hook_z"));
         if (c.has_mlp()) out.push_back(lp(i) + "hook_mlp_out");
     }
     return out;
@@ -264,12 +264,12 @@ DLAResult direct_logit_attribution_from(const Model& m, const ActivationCache& c
     std::vector<float> w(u);  // u * gamma / scale
     bool center = false;
     float bias_term = 0;
-    if (cfg.norm != "none") {
+    if (cfg.has_norm()) {
         const Tensor& gamma = m.weight("ln_final.weight").f32();
         double mean = 0, sq = 0;
         for (int64_t j = 0; j < d; ++j) mean += resid[j];
         mean /= d;
-        if (cfg.norm == "layernorm") {
+        if (cfg.layernorm()) {
             for (int64_t j = 0; j < d; ++j) sq += (resid[j] - mean) * (resid[j] - mean);
             center = true;
         } else {
@@ -299,7 +299,7 @@ DLAResult direct_logit_attribution_from(const Model& m, const ActivationCache& c
     const Tensor wrow({1, d}, w);
     for (int64_t i = 0; i < L; ++i) {
         const ModelConfig& c = m.layer_cfg(i);
-        if (c.norm_position == "sandwich") {  // per-head outputs pass through a norm; attribute the layer
+        if (c.sandwich_norm()) {  // per-head outputs pass through a norm; attribute the layer
             push(std::format("L{}.attn", i), contribution(at_row(lp(i) + "hook_attn_out", d)));
         } else {
             // Head h writes o_proj's columns h*D..(h+1)*D times z_h, so its part is (w W_O)[h*D..] . z_h:
@@ -398,7 +398,7 @@ std::vector<DLAResult> direct_logit_attribution_batch(const Model& m, const std:
 
 HeadScores head_scores(const Model& m, int64_t seg, int64_t n_samples, uint64_t seed) {
     const ModelConfig& cfg = m.cfg();
-    if (cfg.positional == "learned") seg = std::min(seg, cfg.max_seq_len / 2);
+    if (cfg.learned_positions()) seg = std::min(seg, cfg.max_seq_len / 2);
     if (seg < 2) throw std::invalid_argument("segment length must be at least 2");
     const int64_t L = cfg.n_layers, H = m.max_heads(), T = 2 * seg;  // H: row stride; layer i has heads(i)
     auto heads = [&m](int64_t layer) { return m.layer_cfg(layer).n_heads; };
@@ -1225,7 +1225,7 @@ HeadWeights head_weights(const Model& m, int64_t layer, int64_t head) {
     w.W_V = m.weight(p + "v_proj.weight").rows(g * D, (g + 1) * D);
     w.W_O = m.weight(p + "o_proj.weight").cols(head * D, (head + 1) * D);
     // The attention input is gamma * normalized(x) for pre/sandwich norm; fold gamma in.
-    if (c.norm != "none" && c.norm_position != "post") {
+    if (c.has_norm() && !c.post_norm()) {
         const Tensor& gamma = m.weight(lp(layer) + "ln1.weight").f32();
         for (Tensor* W : {&w.W_Q, &w.W_K, &w.W_V})
             for (int64_t r = 0; r < D; ++r)
@@ -1458,7 +1458,7 @@ struct OvPaths {
         X = Tensor({n, d});
         for (int64_t i = 0; i < n; ++i) E.read_rows(toks[i], toks[i] + 1, X.ptr() + i * d);
         U = m.unembed().to_tensor();
-        if (cfg.norm != "none" && cfg.norm_position != "post") {
+        if (cfg.has_norm() && !cfg.post_norm()) {
             const Tensor& gamma = m.weight("ln_final.weight").f32();
             for (int64_t v = 0; v < V; ++v)
                 for (int64_t j = 0; j < d; ++j) U.data[v * d + j] *= gamma.data[j];
@@ -1504,10 +1504,10 @@ struct OvInputs {
         const Weight& E = m.weight("embed.weight");
         X = Tensor({n, d});
         for (int64_t i = 0; i < n; ++i) E.read_rows(toks[i], toks[i] + 1, X.ptr() + i * d);
-        if (cfg.norm != "none" && cfg.norm_position != "post") final_gamma = m.weight("ln_final.weight").f32();
+        if (cfg.has_norm() && !cfg.post_norm()) final_gamma = m.weight("ln_final.weight").f32();
         for (int64_t l = 0; l < cfg.n_layers; ++l) {
             const ModelConfig& c = m.layer_cfg(l);
-            gamma.push_back(c.norm != "none" && c.norm_position != "post" ? m.weight(lp(l) + "ln1.weight").f32()
+            gamma.push_back(c.has_norm() && !c.post_norm() ? m.weight(lp(l) + "ln1.weight").f32()
                                                                           : Tensor());
         }
     }
@@ -1777,7 +1777,7 @@ Tensor ov_pair_copying_scores(const Model& m, int64_t max_tokens) {
 }
 
 Tensor positional_qk(const Model& m, int64_t layer, int64_t head, int64_t T) {
-    if (m.cfg().positional != "learned") throw std::runtime_error("positional QK needs learned positional embeddings");
+    if (!m.cfg().learned_positions()) throw std::runtime_error("positional QK needs learned positional embeddings");
     if (T > m.cfg().max_seq_len) throw std::out_of_range("T exceeds max_seq_len");
     const HeadWeights w = head_weights(m, layer, head);
     const Tensor P = m.weight("pos_embed.weight").rows(0, T);

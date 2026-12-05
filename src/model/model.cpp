@@ -541,9 +541,9 @@ void Model::check_shapes() {
                                                  name, c.bias.str(), part));
     };
     auto expect_norm = [&](const std::string& prefix, const ModelConfig& c, int64_t dim) {
-        if (c.norm == "none") return;
+        if (!c.has_norm()) return;
         expect(prefix + ".weight", {dim});
-        expect_bias(prefix + ".bias", dim, c.norm == "layernorm" && c.bias.has("norm"), c, "norm");
+        expect_bias(prefix + ".bias", dim, c.layernorm() && c.bias.has("norm"), c, "norm");
     };
     auto expect_linear = [&](const std::string& prefix, const ModelConfig& c, int64_t out, int64_t in,
                              const char* part) {
@@ -554,7 +554,7 @@ void Model::check_shapes() {
     expect("embed.weight", {cfg_.vocab_size, d});
     if (!cfg_.tie_embeddings) expect("unembed.weight", {cfg_.vocab_size, d});
     else if (weight_or_null("unembed.weight")) expect("unembed.weight", {cfg_.vocab_size, d});
-    if (cfg_.positional == "learned") expect("pos_embed.weight", {cfg_.max_seq_len, d});
+    if (cfg_.learned_positions()) expect("pos_embed.weight", {cfg_.max_seq_len, d});
     for (int64_t i = 0; i < cfg_.n_layers; ++i) {
         const ModelConfig& c = layer_cfgs_[i];
         const std::string p = layer_prefix(i);
@@ -566,13 +566,13 @@ void Model::check_shapes() {
         expect_linear(p + "attn.o_proj", c, d, H * D, "o");
         if (c.qk_norm) {
             ModelConfig qc = c;
-            if (qc.norm == "none") qc.norm = "rmsnorm";
+            if (!qc.has_norm()) qc.norm = "rmsnorm";
             expect_norm(p + "attn.q_norm", qc, D);
             expect_norm(p + "attn.k_norm", qc, D);
         }
-        if (c.norm_position == "sandwich") expect_norm(p + "ln1_post", c, d);
+        if (c.sandwich_norm()) expect_norm(p + "ln1_post", c, d);
         if (c.has_mlp()) {
-            const bool gated = c.mlp != "mlp";
+            const bool gated = !c.plain_mlp();
             int64_t d_mlp = c.d_mlp ? *c.d_mlp : 4 * d;
             if (gated && !c.d_mlp) {  // 8/3 d_model rounded up, as indranet's gated MLPs
                 const int64_t base = static_cast<int64_t>(8.0 * double(d) / 3.0), mult = c.mlp_multiple_of;
@@ -582,10 +582,10 @@ void Model::check_shapes() {
             expect_linear(p + "mlp.up", c, d_mlp, d, "mlp");
             expect_linear(p + "mlp.down", c, d, d_mlp, "mlp");
             expect_norm(p + "ln2", c, d);
-            if (c.norm_position == "sandwich") expect_norm(p + "ln2_post", c, d);
+            if (c.sandwich_norm()) expect_norm(p + "ln2_post", c, d);
         }
     }
-    if (cfg_.norm_position != "post") expect_norm("ln_final", cfg_, d);
+    if (!cfg_.post_norm()) expect_norm("ln_final", cfg_, d);
 }
 
 Model Model::load(const std::string& path, WeightFormat format) {
@@ -817,13 +817,13 @@ const std::string& Model::param_name(int64_t layer, int param, bool bias) const 
 }
 
 Tensor Model::norm(const std::string& prefix, const ModelConfig& c, const Tensor& x) const {
-    if (c.norm == "none") return x;
+    if (!c.has_norm()) return x;
     return norm_named(prefix + ".weight", prefix + ".bias", c, x);
 }
 
 Tensor Model::norm_named(const std::string& weight_name, const std::string& bias_name, const ModelConfig& c,
                          const Tensor& x) const {
-    if (c.norm == "none") return x;
+    if (!c.has_norm()) return x;
     const Tensor& w = weight(weight_name).f32();
     const Weight* b = weight_or_null(bias_name);
     const int64_t d = x.size(-1), n = x.numel() / d;
@@ -831,7 +831,7 @@ Tensor Model::norm_named(const std::string& weight_name, const std::string& bias
     const float eps = static_cast<float>(c.norm_eps);
     Tensor y(x.shape);
     const float* wp = w.ptr();
-    const bool layernorm = c.norm == "layernorm";
+    const bool layernorm = c.layernorm();
     const float* bp = layernorm && b ? b->f32().ptr() : nullptr;  // rmsnorm has no bias
     for (int64_t r = 0; r < n; ++r) {
         const std::span<const float> xi = x.row_view(r);
@@ -856,7 +856,7 @@ Tensor Model::positional_embedding(int64_t start, int64_t T) const {
 Tensor Model::positional_embedding_at(const std::vector<int64_t>& positions) const {
     const int64_t d = cfg_.d_model, T = std::ssize(positions);
     Tensor pe({T, d});
-    if (cfg_.positional == "learned") {
+    if (cfg_.learned_positions()) {
         const Weight& P = weight("pos_embed.weight");
         for (int64_t t = 0; t < T; ++t) {
             if (positions[t] < 0 || positions[t] >= cfg_.max_seq_len)
@@ -1146,11 +1146,11 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
     Tensor v = split_heads(v2, T, Hkv, D);
     if (c.qk_norm) {
         ModelConfig qc = c;
-        if (qc.norm == "none") qc.norm = "rmsnorm";
+        if (!qc.has_norm()) qc.norm = "rmsnorm";
         q = norm_named(param_name(layer, kParamQNorm), param_name(layer, kParamQNorm, true), qc, q);
         k = norm_named(param_name(layer, kParamKNorm), param_name(layer, kParamKNorm, true), qc, k);
     }
-    if (c.positional == "rope") {
+    if (c.rope()) {
         std::vector<int64_t> positions;
         if (batch)
             for (size_t s = 0; s < batch->start.size(); ++s)
@@ -1166,7 +1166,7 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
         throw std::runtime_error(layer_prefix(layer) +
                                  "attn.hook_q / hook_k / hook_v: a hook changed the activation's shape");
 
-    const std::vector<float> slopes = c.positional == "alibi" ? alibi_slopes(H) : std::vector<float>();
+    const std::vector<float> slopes = c.alibi() ? alibi_slopes(H) : std::vector<float>();
     HeadAttention ha{D, static_cast<float>(c.attn_scale ? *c.attn_scale : 1.0 / std::sqrt(double(D))),
                      c.attn_logit_softcap ? static_cast<float>(*c.attn_logit_softcap) : 0.f, 0.f,
                      c.sliding_window ? *c.sliding_window : 0};
@@ -1298,7 +1298,7 @@ Tensor Model::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const deta
     const ModelConfig& c = layer_cfgs_[layer];
     const std::string act = c.mlp_activation();
     Tensor post;
-    if (c.mlp == "mlp") {
+    if (c.plain_mlp()) {
         Tensor pre = project(*this, x, param_name(layer, kParamUp), param_name(layer, kParamUp, true), batch);
         hook(hooks, hook_name(layer, kHookPre), pre);
         post = std::move(pre);
@@ -1323,7 +1323,7 @@ Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::R
     auto norm_ = [&](int param, const Tensor& t) {
         return norm_named(param_name(layer, param), param_name(layer, param, true), c, t);
     };
-    const bool post = c.norm_position == "post", sandwich = c.norm_position == "sandwich";
+    const bool post = c.post_norm(), sandwich = c.sandwich_norm();
     hook(hooks, hook_name(layer, kHookResidPre), x);
 
     Tensor attn_in = post ? x : norm_(kParamLn1, x);
@@ -1361,7 +1361,7 @@ Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::R
 }
 
 Tensor Model::final_norm(const Tensor& resid) const {
-    if (cfg_.norm_position == "post") return resid;  // post-norm blocks already end in a norm
+    if (cfg_.post_norm()) return resid;  // post-norm blocks already end in a norm
     return norm("ln_final", cfg_, resid);
 }
 

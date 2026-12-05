@@ -406,7 +406,7 @@ int cmd_info(const Args&, const Model& m) {
                 (long long)c.kv_heads(), (long long)c.head_dim(), (long long)c.max_seq_len);
     std::printf("norm          %s (%s)%s\n", c.norm.c_str(), c.norm_position.c_str(), c.qk_norm ? ", qk-norm" : "");
     std::printf("positional    %s", c.positional.c_str());
-    if (c.positional == "rope") {
+    if (c.rope()) {
         std::printf(" (theta %g, fraction %g", c.rope_theta, c.rope_fraction);
         if (c.rope_scaling) {
             const RopeScaling& r = *c.rope_scaling;
@@ -849,7 +849,7 @@ int cmd_circuits(const Args& a, const Model& m) {
         }
     std::ranges::sort(all, std::ranges::greater{}, &Entry::score);
     std::printf("composition scores (weights only; random-head baseline %.3f)\n", base);
-    if (m.cfg().positional == "rope")
+    if (m.cfg().rope())
         std::printf("note: RoPE rotates q/k by position, so Q/K scores ignore the rotation\n");
     for (size_t n = 0; n < std::min<size_t>(all.size(), static_cast<size_t>(top)); ++n)
         std::printf("  %s-composition  %s -> %s   %.3f  (%.1fx baseline)\n", all[n].kind.c_str(),
@@ -971,7 +971,7 @@ int cmd_generate(const Args& a, const Model& m) {
     // was the top prediction, and the largest parts of its logit (direct logit attribution).
     const bool tracing = a.has("trace");
     bool additive = true;  // DLA needs an additive residual stream
-    for (int64_t l = 0; l < m.cfg().n_layers; ++l) additive = additive && m.layer_cfg(l).norm_position != "post";
+    for (int64_t l = 0; l < m.cfg().n_layers; ++l) additive = additive && !m.layer_cfg(l).post_norm();
     o.trace.top_k = 3;
     o.trace.dla = additive;
     std::vector<TraceStep> steps;

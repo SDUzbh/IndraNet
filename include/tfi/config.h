@@ -78,6 +78,17 @@ struct ModelConfig {
     int64_t head_dim() const { return d_head ? *d_head : d_model / n_heads; }
     int64_t kv_heads() const { return n_kv_heads ? *n_kv_heads : n_heads; }
     bool has_mlp() const { return mlp != "none"; }
+    // The string options above by meaning (validate() allows only the values these name), so that the passes don't
+    // spell the strings out.
+    bool has_norm() const { return norm != "none"; }
+    bool layernorm() const { return norm == "layernorm"; }  // else rmsnorm (or none)
+    bool pre_norm() const { return norm_position == "pre"; }
+    bool post_norm() const { return norm_position == "post"; }
+    bool sandwich_norm() const { return norm_position == "sandwich"; }
+    bool rope() const { return positional == "rope"; }
+    bool alibi() const { return positional == "alibi"; }
+    bool learned_positions() const { return positional == "learned"; }
+    bool plain_mlp() const { return mlp == "mlp"; }  // up, activation, down (no gate)
     bool embedding_positional() const { return positional == "learned" || positional == "sinusoidal"; }
     // The activation the MLP actually uses ("swiglu" forces silu, "geglu" a GELU variant).
     std::string mlp_activation() const;

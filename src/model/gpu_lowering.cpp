@@ -137,7 +137,7 @@ struct LayerSlots {
 // Inference: block `layer` reads slot `cur` and writes `next`, everything else in scratch slots.
 LayerSlots inference_slots(const ModelConfig& c, int64_t layer, int cur, int next) {
     const int par = kPar0 + static_cast<int>(layer & 1);  // must survive from before to after attention
-    const bool sandwich = c.norm_position == "sandwich";
+    const bool sandwich = c.sandwich_norm();
     return {cur,
             next,
             kAttnOut,
@@ -192,7 +192,7 @@ struct PassSlots {
     }
     LayerSlots layer(int64_t l) const {
         LayerSlots ls = saved_slots(l);
-        if (m.layer_cfg(l).norm_position == "pre") {
+        if (m.layer_cfg(l).pre_norm()) {
             ls.attn_raw = raw;
             ls.mlp_raw = mlp_raw;
         }
@@ -201,7 +201,7 @@ struct PassSlots {
     AttnLayerSlots attn(int64_t l) const {
         const ModelConfig& c = m.layer_cfg(l);
         AttnLayerSlots a = attn_slots(l);
-        if (c.positional == "rope") {
+        if (c.rope()) {
             if (!c.qk_norm) a.q0 = q, a.k0 = k;
             a.qn = qn;
             a.kn = kn;
@@ -467,25 +467,25 @@ struct GpuBlocks {
     // frequencies (inv_freq) and ALiBi slopes (slopes). Written between runs.
     void write_layer_inputs(int64_t layer) {
         const ModelConfig& c = m.layer_cfg(layer);
-        if (c.positional == "rope") {  // as apply_rope_
+        if (c.rope()) {  // as apply_rope_
             const detail::RopeTable t = detail::rope_table(c);
             detail::check_rope_length(c, t, n_positions);
             std::ranges::copy(t.inv_freq, s.reserve(inv_freq, t.rot / 2));
         }
-        if (c.positional == "alibi") {
+        if (c.alibi()) {
             const std::vector<float> sl = alibi_slopes(c.n_heads);
             std::ranges::copy(sl, s.reserve(slopes, c.n_heads));
         }
     }
 
-    static bool sandwich_norm(const ModelConfig& c) { return c.norm_position == "sandwich" && c.norm != "none"; }
+    static bool normed_sandwich(const ModelConfig& c) { return c.sandwich_norm() && c.has_norm(); }
 
     // norm(prefix, c, x) of slot `src` into `dst`; with norm "none", returns `src` unchanged.
     int norm(const std::string& name, const ModelConfig& c, int src, int dst) {
-        if (c.norm == "none") return src;
+        if (!c.has_norm()) return src;
         const Tensor& w = m.weight(name + ".weight").f32();
         if (w.numel() != d) throw std::runtime_error(name + ".weight does not match the normalized size");
-        const bool layernorm = c.norm == "layernorm";
+        const bool layernorm = c.layernorm();
         const Weight* b = layernorm ? m.weight_or_null(name + ".bias") : nullptr;
         s.reserve(dst, R * d);
         s.norm(src, dst, R, w, b ? &b->f32() : nullptr, layernorm, static_cast<float>(c.norm_eps));
@@ -494,7 +494,7 @@ struct GpuBlocks {
     // out = norm(name, a + b)
     void add_norm(const std::string& name, const ModelConfig& c, int a, int b, int out) {
         s.reserve(out, R * d);
-        if (c.norm == "none") {
+        if (!c.has_norm()) {
             s.add(a, b, out, R * d);
             return;
         }
@@ -513,7 +513,7 @@ struct GpuBlocks {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer) + "mlp.";
         const GpuAct act = gpu_act(c.mlp_activation());
-        const bool glu = c.mlp != "mlp";
+        const bool glu = !c.plain_mlp();
         in = at(layer_prefix(layer) + "hook_mlp_in", in, d, View::Rows, 0, /*keep=*/in != kMlpIn);  // else the residual
         linear(in, ls.pre, p + (glu ? "gate" : "up"));
         const int64_t width = m.weight(p + (glu ? "gate" : "up") + ".weight").shape[0], n = R * width;
@@ -527,7 +527,8 @@ struct GpuBlocks {
             s.activate(kGate, n, act);
         }
         linear(at(p + "hook_post", kGate, width), ls.mlp_raw, p + "down");
-        const int out = sandwich_norm(c) ? norm(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, ls.mlp_out) : ls.mlp_raw;
+        const int out =
+            normed_sandwich(c) ? norm(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, ls.mlp_out) : ls.mlp_raw;
         return par_out = at(layer_prefix(layer) + "hook_mlp_out", out, d);
     }
     // Block `layer` up to the attention projections (into qs, ks, vs); a parallel-residual MLP also
@@ -537,7 +538,7 @@ struct GpuBlocks {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer);
         ls.x = at(p + "hook_resid_pre", ls.x, d);
-        const int src = c.norm_position == "post" ? ls.x : norm(p + "ln1", c, ls.x, kAttnIn);
+        const int src = c.post_norm() ? ls.x : norm(p + "ln1", c, ls.x, kAttnIn);
         const int in = at(p + "hook_attn_in", src, d, View::Rows, 0, /*keep=*/src == ls.x);
         linear(in, qs, p + "attn.q_proj");
         linear(in, ks, p + "attn.k_proj");
@@ -552,8 +553,8 @@ struct GpuBlocks {
         const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim();
         if (c.qk_norm) {
             ModelConfig qc = c;
-            if (qc.norm == "none") qc.norm = "rmsnorm";
-            const bool layernorm = qc.norm == "layernorm";
+            if (!qc.has_norm()) qc.norm = "rmsnorm";
+            const bool layernorm = qc.layernorm();
             auto norm_heads = [&](const std::string& name, int src, int dst, int64_t heads) {
                 const Tensor& w = m.weight(p + name + ".weight").f32();
                 if (w.numel() != D) throw std::runtime_error(p + name + ".weight does not match the head size");
@@ -566,7 +567,7 @@ struct GpuBlocks {
             q = qn;
             k = kn;
         }
-        if (c.positional == "rope") {
+        if (c.rope()) {
             const detail::RopeTable t = detail::rope_table(c);
             s.reserve(qr, R * H * D);
             s.reserve(kr, R * Hkv * D);
@@ -588,7 +589,7 @@ struct GpuBlocks {
                 c.sliding_window ? *c.sliding_window : 0,
                 static_cast<float>(c.attn_scale ? *c.attn_scale : 1.0 / std::sqrt(double(D))),
                 c.attn_logit_softcap ? static_cast<float>(*c.attn_logit_softcap) : 0.f,
-                c.positional == "alibi",
+                c.alibi(),
                 blocks,
                 half_prefix && Tp > 0,
                 block_rows};
@@ -613,7 +614,7 @@ struct GpuBlocks {
         const ModelConfig& c = m.layer_cfg(layer);
         const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, 0);
         const int64_t H = shape.H, Hkv = shape.Hkv, D = shape.D;
-        const bool rope = c.positional == "rope";
+        const bool rope = c.rope();
         // Each step writes the next slot; the last writes kDQ / kDK.
         int dq = c.qk_norm && rope ? kDQ2 : c.qk_norm || rope ? kDQ1 : kDQ;
         int dk = c.qk_norm && rope ? kDK2 : c.qk_norm || rope ? kDK1 : kDK;
@@ -645,7 +646,7 @@ struct GpuBlocks {
             dk = nk;
         }
         if (c.qk_norm) {
-            const bool layernorm = c.norm == "layernorm";
+            const bool layernorm = c.layernorm();
             const float eps = static_cast<float>(c.norm_eps);
             s.reserve(kDQ, R * H * D);
             s.reserve(kDK, R * Hkv * D);
@@ -658,11 +659,11 @@ struct GpuBlocks {
     int after_attention(int64_t layer, const LayerSlots& ls, int z = -1) {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer);
-        const bool post = c.norm_position == "post";
+        const bool post = c.post_norm();
         linear(z < 0 ? zs : z, ls.attn_raw, p + "attn.o_proj");
         const int attn =
             at(p + "hook_attn_out",
-               c.norm_position == "sandwich" ? norm(p + "ln1_post", c, ls.attn_raw, kAttnNormed) : ls.attn_raw, d);
+               c.sandwich_norm() ? norm(p + "ln1_post", c, ls.attn_raw, kAttnNormed) : ls.attn_raw, d);
         s.reserve(ls.out, R * d);
         if (c.parallel_residual) {
             s.add(ls.x, attn, ls.out, R * d);
@@ -688,11 +689,11 @@ struct GpuBlocks {
     // --- backward ---
     // norm_backward(name, c, x, dy) into `dst`; with norm "none", returns `dy`.
     int norm_bwd(const std::string& name, const ModelConfig& c, int x, int dy, int dst) {
-        if (c.norm == "none") return dy;
+        if (!c.has_norm()) return dy;
         const Tensor& w = m.weight(name + ".weight").f32();
         if (w.numel() != d) throw std::runtime_error(name + ".weight does not match the normalized size");
         s.reserve(dst, R * d);
-        s.norm_backward(x, dy, dst, R, w, c.norm == "layernorm", static_cast<float>(c.norm_eps));
+        s.norm_backward(x, dy, dst, R, w, c.layernorm(), static_cast<float>(c.norm_eps));
         return dst;
     }
     void linear_t(int dy, int dx, const std::string& name) {
@@ -706,12 +707,12 @@ struct GpuBlocks {
         const std::string p = layer_prefix(layer) + "mlp.";
         const GpuAct act = gpu_act(c.mlp_activation());
         const int g =
-            c.norm_position == "sandwich" ? norm_bwd(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
+            c.sandwich_norm() ? norm_bwd(layer_prefix(layer) + "ln2_post", c, ls.mlp_raw, g_out, kTmpD) : g_out;
         linear_t(g, kDPost, p + "down");
         const int64_t width = m.weight(p + "down.weight").shape[1], n = R * width;
         report(p + "hook_post", kDPost, width);
         s.reserve(kDPre, n);
-        if (c.mlp == "mlp") {
+        if (c.plain_mlp()) {
             s.act_backward(kDPost, ls.pre, kDPre, n, act);
             report(p + "hook_pre", kDPre, width);
             linear_t(kDPre, kDMlpIn, p + "up");
@@ -735,7 +736,7 @@ struct GpuBlocks {
     int backward_before(int64_t layer, const LayerSlots& ls, const GradSlots& gs, int g_post, Reported& rep) {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer);
-        const bool post = c.norm_position == "post";
+        const bool post = c.post_norm();
         int base, gx;
         if (c.parallel_residual) {  // mid = x + attn(ln1 x); out = mid + mlp(ln2 x)
             rep.mid = rep.attn_out = g_post;
@@ -773,7 +774,7 @@ struct GpuBlocks {
             rep.attn_out = gx;
             base = gx;
         }
-        const int g = c.norm_position == "sandwich" ? norm_bwd(p + "ln1_post", c, ls.attn_raw, gx, kTmpD) : gx;
+        const int g = c.sandwich_norm() ? norm_bwd(p + "ln1_post", c, ls.attn_raw, gx, kTmpD) : gx;
         linear_t(g, dzs, p + "attn.o_proj");
         report(p + "attn.hook_z", dzs, c.n_heads * c.head_dim(), View::RowsHeads, c.head_dim());
         return base;
@@ -789,7 +790,7 @@ struct GpuBlocks {
         linear_t(kDV, kTmpB, p + "attn.v_proj");
         s.add(kDIn, kTmpB, kDIn, R * d);
         report(p + "hook_attn_in", kDIn, d);
-        const int t = c.norm_position == "post" ? kDIn : norm_bwd(p + "ln1", c, ls.x, kDIn, kTmpC);
+        const int t = c.post_norm() ? kDIn : norm_bwd(p + "ln1", c, ls.x, kDIn, kTmpC);
         s.reserve(gs.resid_pre, R * d);
         s.add(base, t, gs.resid_pre, R * d);
     }
@@ -900,12 +901,12 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         if (single_run) {  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
             for (int64_t l = layer; l < L; ++l) {
                 const ModelConfig& c = layer_cfgs_[l];
-                if (c.positional == "rope") {
+                if (c.rope()) {
                     const detail::RopeTable t = detail::rope_table(c);
                     detail::check_rope_length(c, t, gb.n_positions);
                     std::ranges::copy(t.inv_freq, s.reserve(detail::GpuKV::inv_freq(l), t.rot / 2));
                 }
-                if (c.positional == "alibi") {
+                if (c.alibi()) {
                     const std::vector<float> sl = alibi_slopes(c.n_heads);
                     std::ranges::copy(sl, s.reserve(detail::GpuKV::slopes(l), c.n_heads));
                 }
@@ -1043,7 +1044,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         if (single_run && logits) {  // the final norm (every row, for hook_final) and the unembedding, in the same run
             const int fin =
                 gb.at("hook_final",
-                      cfg_.norm_position == "post" ? cur : gb.norm("ln_final", cfg_, cur, detail::GpuKV::kFinal), d);
+                      cfg_.post_norm() ? cur : gb.norm("ln_final", cfg_, cur, detail::GpuKV::kFinal), d);
             int src = fin;
             n_logits = logit_rows ? std::ssize(*logit_rows) : R;  // the rows asked for, or every row
             bool every = n_logits == R;  // the rows in order (e.g. one row each): unembed `fin` itself
@@ -1271,7 +1272,7 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
     if (opt.all_rows) {
         // Every row: the final norm (hook_final among the hook points) and the unembedding on the GPU, the
         // gradient on the logits back through them there.
-        const bool post = cfg_.norm_position == "post";
+        const bool post = cfg_.post_norm();
         const int fin_slot = next_slot++, fgrad = next_slot++;
         int fin = post ? final_resid : gb.norm("ln_final", cfg_, final_resid, fin_slot);
         fin = gb.at("hook_final", fin, d, GpuBlocks::View::Rows, 0, /*keep=*/fin == final_resid);
@@ -1303,7 +1304,7 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
             Tensor dl = dmetric(g, logits);
             softcap_grad(logits, dl);
             Tensor gr = matmul(dl, unembed());
-            if (cfg_.norm_position != "post") gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
+            if (!cfg_.post_norm()) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
             std::copy_n(gr.ptr(), d, top + r * d);
             if (opt.logits) (*opt.logits)[static_cast<size_t>(g)] = std::move(logits);
         }

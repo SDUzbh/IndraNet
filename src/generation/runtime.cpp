@@ -21,10 +21,10 @@ namespace {
 // The positions `m` can run (0: no limit): learned positional embeddings' max_seq_len, or a RoPE scaling's
 // original_max_position_embeddings, beyond which "dynamic" and "longrope" frequencies change.
 int64_t position_limit(const Model& m) {
-    int64_t lim = m.cfg().positional == "learned" ? m.cfg().max_seq_len : 0;
+    int64_t lim = m.cfg().learned_positions() ? m.cfg().max_seq_len : 0;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
         const ModelConfig& c = m.layer_cfg(l);
-        if (c.positional != "rope") continue;
+        if (!c.rope()) continue;
         const int64_t r = detail::rope_table(c).max_len;
         if (r > 0) lim = lim > 0 ? std::min(lim, r) : r;
     }

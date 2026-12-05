@@ -39,7 +39,7 @@ struct TraceRecorder {
     }
     void direct_logit_attribution_from_check() const {
         for (int64_t i = 0; i < m.cfg().n_layers; ++i)
-            if (m.cfg().norm_position == "post" || m.layer_cfg(i).norm_position == "post")
+            if (m.cfg().post_norm() || m.layer_cfg(i).post_norm())
                 throw std::invalid_argument(
                     "trace: direct logit attribution needs an additive residual stream; post-norm "
                     "models have none (set trace.dla = false)");

@@ -39,7 +39,7 @@ namespace detail {
 
 Tensor norm_backward(const Model& m, const std::string& prefix, const ModelConfig& c, const Tensor& x,
                      const Tensor& dy) {
-    if (c.norm == "none") return dy;
+    if (!c.has_norm()) return dy;
     const Tensor& w = m.weight(prefix + ".weight").f32();
     const int64_t d = x.size(-1), n = x.numel() / d;
     const float eps = static_cast<float>(c.norm_eps);
@@ -50,7 +50,7 @@ Tensor norm_backward(const Model& m, const std::string& prefix, const ModelConfi
         const float* dyi = dy.ptr() + r * d;
         float* dxi = dx.ptr() + r * d;
         for (int64_t j = 0; j < d; ++j) g[j] = dyi[j] * w.data[j];
-        if (c.norm == "layernorm") {
+        if (c.layernorm()) {
             // y = xhat * w + b, xhat = (x - mean) * inv:  dx = inv * (g - mean(g) - xhat * mean(g * xhat))
             double mean = 0, var = 0;
             for (int64_t j = 0; j < d; ++j) mean += xi[j];
@@ -140,14 +140,14 @@ AttentionGrads attention_backward(const Model& m, int64_t layer, const Tensor& d
     r.q = dq;
     r.k = dk;
     r.v = dv;
-    if (c.positional == "rope") {
+    if (c.rope()) {
         apply_rope_(dq, c, /*inverse=*/true);
         apply_rope_(dk, c, /*inverse=*/true);
     }
     if (c.qk_norm) {
         if (!q0 || !k0) throw std::logic_error("attention_backward: qk_norm needs the projections before the norm");
         ModelConfig qc = c;
-        if (qc.norm == "none") qc.norm = "rmsnorm";
+        if (!qc.has_norm()) qc.norm = "rmsnorm";
         dq = norm_backward(m, p + "q_norm", qc, *q0, dq);
         dk = norm_backward(m, p + "k_norm", qc, *k0, dk);
     }
@@ -184,7 +184,7 @@ struct Backward {
         return out;
     }
     Tensor norm_bwd(const std::string& prefix, const ModelConfig& c, const Tensor& x, const Tensor& dy) const {
-        if (c.norm == "none") return dy;
+        if (!c.has_norm()) return dy;
         return copies == 1 ? norm_backward(m, prefix, c, x, dy) : norm_backward(m, prefix, c, stacked(x), dy);
     }
 
@@ -243,7 +243,7 @@ struct Backward {
         Tensor dact = pre;
         detail::activation_grad_(dact, fn);
         dact = stacked(std::move(dact));
-        if (c.mlp == "mlp") {
+        if (c.plain_mlp()) {
             Tensor dpre = mul(dpost, dact);
             report(p + "hook_pre", dpre);
             return linear_backward(dpre, m.weight(p + "up.weight"));
@@ -264,7 +264,7 @@ struct Backward {
     // Sandwich norms sit after each sublayer: map dL/d(normed output) back to the raw output.
     Tensor sandwich_attn(int64_t layer, const Tensor& g) const {
         const ModelConfig& c = m.layer_cfg(layer);
-        if (c.norm_position != "sandwich") return g;
+        if (!c.sandwich_norm()) return g;
         const std::string p = layer_prefix(layer) + "attn.";
         const Tensor& z = act(p + "hook_z");
         const int64_t T = z.shape[0];
@@ -274,7 +274,7 @@ struct Backward {
     }
     Tensor sandwich_mlp(int64_t layer, const Tensor& g) const {
         const ModelConfig& c = m.layer_cfg(layer);
-        if (c.norm_position != "sandwich") return g;
+        if (!c.sandwich_norm()) return g;
         const std::string p = layer_prefix(layer) + "mlp.";
         const Tensor raw = linear(act(p + "hook_post"), m.weight(p + "down.weight"), m.weight_or_null(p + "down.bias"));
         return norm_bwd(layer_prefix(layer) + "ln2_post", c, raw, g);
@@ -284,7 +284,7 @@ struct Backward {
     Tensor block(int64_t layer, const Tensor& g_post) const {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer);
-        const bool post = c.norm_position == "post";
+        const bool post = c.post_norm();
         const Tensor& x = act(p + "hook_resid_pre");
         report(p + "hook_resid_post", g_post);
 
@@ -355,7 +355,7 @@ Tensor Model::run_with_gradients(const Tokens& tokens, const std::function<Tenso
     Tensor g = matmul(dl, unembed());  // d hook_final
     bw.report("hook_final", g);
     const int64_t L = cfg_.n_layers;
-    if (cfg_.norm_position != "post")
+    if (!cfg_.post_norm())
         g = norm_backward(*this, "ln_final", cfg_, cache.at(layer_prefix(L - 1) + "hook_resid_post"), g);
     for (int64_t i = L - 1; i >= 0; --i) g = bw.block(i, g);
     bw.report("hook_embed", g);  // resid_pre of block 0 = embed (+ pos_embed)
