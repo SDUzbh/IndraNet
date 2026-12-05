@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 #include "support/vmath.h"
@@ -26,6 +27,19 @@ inline void final_softcap_(const ModelConfig& c, float* logits, int64_t n) {
     for (int64_t i = 0; i < n; ++i) logits[i] = cap * vm::tanh(logits[i] / cap);
 }
 inline void final_softcap_(const ModelConfig& c, Tensor& logits) { final_softcap_(c, logits.ptr(), logits.numel()); }
+// The gradient dl on softcapped logits taken back through the cap: logits = cap * tanh(raw / cap), so
+// d/draw = 1 - (logits / cap)^2. dl must have the logits' shape.
+inline void final_softcap_grad_(const ModelConfig& c, const Tensor& logits, Tensor& dl) {
+    if (dl.shape != logits.shape)
+        throw std::invalid_argument(std::format("dlogits must have the logits' shape {}, got {}",
+                                                shape_str(logits.shape), shape_str(dl.shape)));
+    if (!c.final_logit_softcap) return;
+    const float cap = static_cast<float>(*c.final_logit_softcap);
+    for (int64_t i = 0; i < dl.numel(); ++i) {
+        const float th = logits.data[i] / cap;
+        dl.data[i] *= 1.f - th * th;
+    }
+}
 
 // An intervention checked against an activation at hook point `name` of `rows` positions of `width` values each:
 // the positions it edits (listed, from 0; or all), the span's length and how its values are laid out. Throws

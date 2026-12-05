@@ -464,18 +464,45 @@ struct GpuBlocks {
         if (blocks) std::ranges::copy(blk, reinterpret_cast<uint32_t*>(s.reserve(kBlocks, blk.size())));
     }
     // What block `layer`'s attention (and its backward pass) reads besides q, k, v and kMeta: RoPE
-    // frequencies (inv_freq) and ALiBi slopes (slopes). Written between runs.
-    void write_layer_inputs(int64_t layer) {
+    // frequencies (into inv_freq, or `freq_slot`) and ALiBi slopes (into slopes, or `slopes_slot`). Written between
+    // runs.
+    void write_layer_inputs(int64_t layer) { write_layer_inputs(layer, inv_freq, slopes); }
+    void write_layer_inputs(int64_t layer, int freq_slot, int slopes_slot) {
         const ModelConfig& c = m.layer_cfg(layer);
         if (c.rope()) {  // as apply_rope_
             const detail::RopeTable t = detail::rope_table(c);
             detail::check_rope_length(c, t, n_positions);
-            std::ranges::copy(t.inv_freq, s.reserve(inv_freq, t.rot / 2));
+            std::ranges::copy(t.inv_freq, s.reserve(freq_slot, t.rot / 2));
         }
         if (c.alibi()) {
             const std::vector<float> sl = alibi_slopes(c.n_heads);
-            std::ranges::copy(sl, s.reserve(slopes, c.n_heads));
+            std::ranges::copy(sl, s.reserve(slopes_slot, c.n_heads));
         }
+    }
+
+    // Layer l's hook_pattern with attention on the GPU, from q, k and the lse attention wrote (all R rows: a whole
+    // sequence). Only captured: the pattern is made on the GPU and handed over after the run. Otherwise it is made
+    // in slot P and handed to the hook, and z = P v is made from what the hook leaves there.
+    void pattern_hook(int64_t l, int q, int k, int lse_slot, int v, int z, int P) {
+        const std::string name = layer_prefix(l) + "attn.hook_pattern";
+        const detail::Gpu::Seq::AttnShape shape = attn_shape(l, 0);
+        const int64_t H = m.layer_cfg(l).n_heads, n = H * R * R;
+        const int sl = shape.has_slopes ? slopes : lse_slot;
+        if (!hooks->changes(name)) {
+            const int dst = capture_slot(n);
+            s.attention_pattern(q, k, lse_slot, sl, dst, shape);
+            defer(name, dst, Shape{H, R, R}, View::Whole, 0, 0);
+            return;
+        }
+        s.reserve(P, n);
+        s.attention_pattern(q, k, lse_slot, sl, P, shape);
+        run();
+        finish();  // earlier captures first, as at()
+        Tensor t({H, R, R}, std::vector<float>(s.data(P), s.data(P) + n));
+        hook(hooks, name, t);
+        if (t.numel() != n) throw std::runtime_error(name + ": a hook changed the activation's size");
+        std::copy_n(t.ptr(), n, s.data(P));
+        s.attention_apply(P, v, z, shape);
     }
 
     static bool normed_sandwich(const ModelConfig& c) { return c.sandwich_norm() && c.has_norm(); }
@@ -898,20 +925,9 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                     kb[batch.offset[sg] + r] = static_cast<uint32_t>(batch.kbase.at(sg));
             gb.kbase = detail::GpuKV::kKBase;
         }
-        if (single_run) {  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
-            for (int64_t l = layer; l < L; ++l) {
-                const ModelConfig& c = layer_cfgs_[l];
-                if (c.rope()) {
-                    const detail::RopeTable t = detail::rope_table(c);
-                    detail::check_rope_length(c, t, gb.n_positions);
-                    std::ranges::copy(t.inv_freq, s.reserve(detail::GpuKV::inv_freq(l), t.rot / 2));
-                }
-                if (c.alibi()) {
-                    const std::vector<float> sl = alibi_slopes(c.n_heads);
-                    std::ranges::copy(sl, s.reserve(detail::GpuKV::slopes(l), c.n_heads));
-                }
-            }
-        }
+        if (single_run)  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
+            for (int64_t l = layer; l < L; ++l)
+                gb.write_layer_inputs(l, detail::GpuKV::inv_freq(l), detail::GpuKV::slopes(l));
         auto other = [](int slot) { return slot == kResid0 ? static_cast<int>(kResid1) : static_cast<int>(kResid0); };
         // Where layer l writes the residual stream: alternating slots, kResid1 and kResid2 (one run for a whole
         // sequence), or (KV cache) a slot of its own.
@@ -973,7 +989,6 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 const int64_t rows_now = gb.R;
                 gb.R = R;  // every row, as write_rows described them: a segment not joined yet reads only its own rows
                 gb.attention(l, q, k, v, Tp);
-                gb.R = rows_now;
                 gb.lse = -1;
                 if (batch.kv) {  // the new positions' keys and values (as the hooks left them) join the cache
                     const int64_t Tp_all = batch.kv->cap * batch.kv->regions;
@@ -983,24 +998,8 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                         s.kv_append(v, gb.pv, batch.len[sg], Hkv, D, Tp_all, at, batch.offset[sg], batch.kv->half);
                     }
                 }
-                const detail::Gpu::Seq::AttnShape shape = gb.attn_shape(l, 0);
-                if (pattern &&
-                    !hooks->changes(p + "hook_pattern")) {  // only captured: computed and handed over after the run
-                    const int dst = gb.capture_slot(H * R * R);
-                    s.attention_pattern(q, k, kLse, shape.has_slopes ? gb.slopes : kLse, dst, shape);
-                    gb.defer(p + "hook_pattern", dst, Shape{H, R, R}, GpuBlocks::View::Whole, 0, 0);
-                } else if (pattern) {  // the pattern itself, handed to the hook, then z from what it leaves
-                    s.reserve(kPattern, H * R * R);
-                    s.attention_pattern(q, k, kLse, shape.has_slopes ? gb.slopes : kLse, kPattern, shape);
-                    gb.run();
-                    gb.finish();  // earlier captures first, as GpuBlocks::at
-                    Tensor P({H, R, R}, std::vector<float>(s.data(kPattern), s.data(kPattern) + H * R * R));
-                    hook(hooks, hook_name(l, kHookPattern), P);
-                    if (P.numel() != H * R * R)
-                        throw std::runtime_error(p + "hook_pattern: a hook changed the activation's size");
-                    std::copy_n(P.ptr(), P.numel(), s.data(kPattern));
-                    s.attention_apply(kPattern, v, kZ, shape);
-                }
+                if (pattern) gb.pattern_hook(l, q, k, kLse, v, kZ, kPattern);
+                gb.R = rows_now;
                 z = gb.at(p + "hook_z", kZ, H * D, GpuBlocks::View::RowsHeads, D);
             } else {  // attention on the CPU, reading q, k, v and writing z in the GPU's slots
                 float* zp = s.reserve(kZ, R * H * D);
@@ -1197,25 +1196,9 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
             gb.at(p + "hook_v", a.v, Hkv * D, GpuBlocks::View::Heads, D);
             qk_slots[l] = {q, k};
             gb.attention(l, q, k, a.v, 0);
-            if (hooks && hooks->matches(p + "hook_pattern")) {  // from q, k and the lse the attention just wrote
-                const detail::Gpu::Seq::AttnShape shape = gb.attn_shape(l, 0);
-                const int slopes = shape.has_slopes ? static_cast<int>(kSlopes) : a.lse;
-                if (!hooks->changes(p + "hook_pattern")) {  // only captured: handed over after the run
-                    const int dst = gb.capture_slot(H * R * R);
-                    s.attention_pattern(q, k, a.lse, slopes, dst, shape);
-                    gb.defer(p + "hook_pattern", dst, Shape{H, R, R}, GpuBlocks::View::Whole, 0, 0);
-                } else {  // the hook's pattern, kept for the backward pass, makes z
-                    const int P = pattern_slot[l] = next_slot++;
-                    s.reserve(P, H * R * R);
-                    s.attention_pattern(q, k, a.lse, slopes, P, shape);
-                    gb.run();
-                    Tensor pt({H, R, R}, std::vector<float>(s.data(P), s.data(P) + H * R * R));
-                    hook(hooks, p + "hook_pattern", pt);
-                    if (pt.numel() != H * R * R)
-                        throw std::runtime_error(p + "hook_pattern: a hook changed the activation's size");
-                    std::copy_n(pt.ptr(), pt.numel(), s.data(P));
-                    s.attention_apply(P, a.v, a.z, shape);
-                }
+            if (hooks && hooks->matches(p + "hook_pattern")) {  // an edited pattern is kept for the backward pass
+                if (hooks->changes(p + "hook_pattern")) pattern_slot[l] = next_slot++;
+                gb.pattern_hook(l, q, k, a.lse, a.v, a.z, pattern_slot[l]);
             }
             // An edited z goes to a slot of its own: the backward pass reads z = P v.
             const int z = gb.at(p + "hook_z", a.z, H * D, GpuBlocks::View::RowsHeads, D, /*keep=*/true);
@@ -1257,17 +1240,6 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
     const int final_resid = layer_slots(L - 1).out;
     float* top = s.reserve(kTop, R * d);
     std::fill_n(top, R * d, 0.f);
-    auto softcap_grad = [&](const Tensor& logits, Tensor& dl) {
-        if (dl.shape != logits.shape)
-            throw std::invalid_argument(std::format("dlogits must have the logits' shape {}, got {}",
-                                                    shape_str(logits.shape), shape_str(dl.shape)));
-        if (!cfg_.final_logit_softcap) return;
-        const float cap = static_cast<float>(*cfg_.final_logit_softcap);
-        for (int64_t i = 0; i < dl.numel(); ++i) {
-            const float th = logits.data[i] / cap;
-            dl.data[i] *= 1.f - th * th;
-        }
-    };
     if (opt.logits) opt.logits->assign(static_cast<size_t>(S), Tensor());
     if (opt.all_rows) {
         // Every row: the final norm (hook_final among the hook points) and the unembedding on the GPU, the
@@ -1286,7 +1258,7 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
             const int64_t off = batch.offset[g], n = batch.len[g];
             Tensor logits({n, V}, std::vector<float>(lp + off * V, lp + (off + n) * V));
             Tensor dl = dmetric(g, logits);
-            softcap_grad(logits, dl);
+            detail::final_softcap_grad_(cfg_, logits, dl);
             std::copy_n(dl.ptr(), n * V, lp + off * V);  // the gradient takes the logits' place
             if (opt.logits) (*opt.logits)[static_cast<size_t>(g)] = std::move(logits);
         }
@@ -1302,7 +1274,7 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
             std::copy(s.data(final_resid) + r * d, s.data(final_resid) + (r + 1) * d, x.ptr());
             Tensor logits = logits_from_final(final_norm(x));
             Tensor dl = dmetric(g, logits);
-            softcap_grad(logits, dl);
+            detail::final_softcap_grad_(cfg_, logits, dl);
             Tensor gr = matmul(dl, unembed());
             if (!cfg_.post_norm()) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
             std::copy_n(gr.ptr(), d, top + r * d);
@@ -1392,14 +1364,9 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
         for (int64_t g = 0; g < S; ++g) {
             const int64_t off = batch.offset[g], n = batch.len[g];
             const float* a = src + off * k.width;
-            Tensor t;
-            if (k.view == GpuBlocks::View::Whole)
-                t = Tensor(k.whole, std::vector<float>(src, src + shape_numel(k.whole)));
-            else if (k.view == GpuBlocks::View::Heads) t = detail::split_heads(a, n, k.width / k.D, k.D);
-            else if (k.view == GpuBlocks::View::RowsHeads)
-                t = Tensor({n, k.width / k.D, k.D}, std::vector<float>(a, a + n * k.width));
-            else t = Tensor({n, k.width}, std::vector<float>(a, a + n * k.width));
-            out[g][k.name] = std::move(t);
+            out[g][k.name] = k.view == GpuBlocks::View::Whole
+                                 ? Tensor(k.whole, std::vector<float>(src, src + shape_numel(k.whole)))
+                                 : GpuBlocks::view_of(a, n, k.width, k.view, k.D);
         }
     }
     return out;
