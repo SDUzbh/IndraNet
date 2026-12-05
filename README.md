@@ -29,7 +29,8 @@ python -m indranet_hf path/to/checkpoint model.safetensors    # or a Hub repo id
 build/indra generate model.safetensors --text "The capital of France is" --max-new 30
 ```
 
-macOS builds use Accelerate and the GPU (macOS 26 or newer, built with Xcode 26); elsewhere a portable CPU path is used.
+macOS builds use Accelerate and the GPU (macOS 26 or newer, built with the macOS 26 SDK from Xcode 26 or its Command Line
+Tools); elsewhere a portable CPU path is used.
 `--fp16` keeps the weights in half precision, and `--device cpu|both|gpu` picks where work runs.
 
 ## Commands
@@ -157,6 +158,7 @@ hook names.
 |---|---|
 | [include/tfi/](include/tfi/), [src/](src/) | The tfi engine: its API, and its layers `support/`, `text/`, `core/`, `backend/`, `model/`, `analysis/`, `generation/` |
 | [tools/indra.cpp](tools/indra.cpp) | The `indra` command line |
+| [tools/bench/](tools/bench/README.md) | The benchmark (`tfi_bench`) and the settings tuner (`tfi_tune`) |
 | [python/](python/) | `indranet` (PyTorch models), [`indranet_hf`](python/indranet_hf/) (converter), [`tfi`](python/tfi/) (bindings) |
 | [examples/](examples/) | Two circuits trained in Python and reverse-engineered with `indra` |
 | [tests/](tests/) | C++ unit tests (`unit/`, a file per group) and the golden-test runner |

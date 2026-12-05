@@ -51,7 +51,9 @@ The model and the analyses reach a GPU only through `src/backend/backend.h`:
   kernels a head size can use);
 - `Gpu::Seq`: an op program of whole layers (linear, norm, activation, RoPE, attention and their backward passes,
   KV appends), recorded backend-neutrally and handed to the backend to run as one submission, the residual
-  stream staying on the device in slots the CPU reads and writes between runs;
+  stream staying on the device in slots the CPU reads and writes between runs. Each operation is a struct of its
+  own with named slots (`Gpu::Seq::Op`, a `std::variant`), and `Gpu::Seq::reads` / `writes` give the slots it
+  reads and writes, for a backend's scheduling (Metal plans its fp16 outputs from them);
 - `Gpu::Batch`: independent multiplies and reductions, run in chunks (`chunks.h`);
 - `GpuKV`: a KV cache's copy on the device.
 
