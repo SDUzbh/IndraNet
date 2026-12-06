@@ -15,7 +15,7 @@ and a config, written by `indranet.export` or the Hugging Face converter (`pytho
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
-| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); many prompts per pass (`batch.cpp`); the planner, which cuts a job of many passes (prompt lists, patching, ablation, attribution's steps) into row batches (`planner.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
+| model | `src/model/` | `Model` and its hooks; the CPU forward pass and KV caches (`model.cpp`); the backward pass (`grad.cpp`); the GPU lowering of batched and gradient passes (`gpu_lowering.cpp`); many prompts per pass (`batch.cpp`); the planner, which cuts a job of many passes (prompt lists, patching, ablation, attribution's steps) into row batches (`planner.cpp`), and the job executor that runs them for the analyses (`jobs.cpp`); where each pass runs (`placement.cpp`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -70,7 +70,7 @@ may test the platform macros (`TFI_WITH_METAL`, `TFI_USE_ACCELERATE`): the rest 
 `Gpu::any_built`). The CPU is the reference every backend is tested against: a backend passes the `gpu` group
 (`TFI_BACKEND=<name> build/tfi_tests --group gpu`), which skips its GPU tests in a build without one.
 
-## The planner
+## The planner and the job executor
 
 Jobs of many passes go through one planner, `src/model/planner.h`: a list of prompts (`run_batch`), exact
 patching of the residual stream or of heads, head ablation and reference means, and attribution patching's steps.
@@ -78,9 +78,16 @@ A job is a set of items, each a run of rows from a layer to the last (a prompt, 
 The planner packs them into row batches of at most the job's setting (`batching.max_rows`, `patching.*_batch_rows`),
 most expensive first, and asks placement once per job whether the batches go to the GPU. Patching's batches take
 sites of several layers when one layer's leave room (short prompts, chosen sites): each pass's rows join the
-batched pass at their own layer (`RowBatch::join`; the layers before run without them). The analyses run the
-batches it returns; they don't size or place them. Analyses with no row batches (composition scores) ask it for
-their multiplies' work alone (`plan_work`).
+batched pass at their own layer (`RowBatch::join`; the layers before run without them).
+
+The analyses don't run those batches themselves: the job executor (`src/model/jobs.h`) does. An analysis describes
+each pass in its own terms (the layer and position it starts at, its input rows, its interventions on its own rows,
+the run it branches from) and what it wants back (the last row's logits, the rows after the final norm, captured
+activations, gradients); `run_job` plans the batches, chooses the device and fp16 multiplies, stacks the rows,
+moves the interventions to them, runs the batches in parallel and hands each pass its output
+(`run_gradient_batches` for attribution patching's steps). Analyses with no row batches (composition scores) give
+`run_weights_job` their multiply-adds: it chooses the GPU and repeats a run in float32 when fp16 overflows.
+`src/analysis/` names no row batch or row pass (`tools/check_layers.py` checks it).
 
 ## CPU or GPU
 

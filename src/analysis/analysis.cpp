@@ -24,6 +24,7 @@
 #include "tfi/batch.h"
 #include "backend/chunks.h"
 #include "core/gemm.h"
+#include "model/jobs.h"
 #include "model/ops.h"
 #include "model/placement.h"
 #include "model/planner.h"
@@ -492,15 +493,16 @@ static void check_patch_inputs(const Model& m, const Tokens& clean, const Tokens
 //   after the last layer's attention (nothing carries them to `pos`).
 // - A patch at layer i leaves layers 0..i-1 as in the corrupted run, so its pass starts at layer i
 //   from the cached corrupted residual stream.
-// - Passes that start at the same layer run together through Model::forward_rows: their rows are
-//   stacked, so every linear layer is one large matrix multiply instead of one small one per pass.
+// - Passes run together as a job (model/jobs.h): the executor stacks their rows into batches (passes of
+//   several layers share a batch, each joining at its own layer), so every linear layer is one large matrix
+//   multiply instead of one small one per pass.
 //   With a BLAS (Accelerate) larger multiplies run faster per row, and they go to the GPU where placement
 //   sends them (model/placement.h).
 // - A residual-stream patch at position t recomputes only positions t..pos: earlier positions are
 //   as in the corrupted run at every layer, and attention reads their keys and values from it. A head
 //   patch likewise starts at the first position where the head's output differs between the runs.
 // - Only `pos` is read at the end, so the last layer runs the other positions only as far as
-//   attention's keys and values (Model::run_rows).
+//   attention's keys and values.
 // - The batches run in parallel (set_num_threads). They are fixed by the sites alone.
 namespace {
 
@@ -526,7 +528,6 @@ PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corru
 }
 
 using detail::JobKind;
-using detail::PlanBatch;
 
 bool same_floats(std::span<const float> a, const float* b) { return std::memcmp(a.data(), b, a.size_bytes()) == 0; }
 
@@ -580,37 +581,24 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
             if (s.first >= 0 && s.first < L && src[s.first] && s.second >= 0 && s.second < P)
                 consider(s.first, s.second);
 
-    const detail::Plan plan = detail::plan_job(m, JobKind::patch_residual, std::move(todo),
-                                               [P](int64_t, int64_t t) { return P - t; });
-    const std::vector<PlanBatch>& batches = plan.batches;
-    detail::Gpu* const gpu = plan.gpu;
-    const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
-    parallel_for(std::ssize(batches), [&](int64_t j) {
-        const PlanBatch& b = batches[j];
-        detail::RowBatch rb;
-        rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
-        rb.prefix_v.assign(prefix_v.begin(), prefix_v.end());
-        rb.gpu = gpu;
-        rb.fp16 = fp16;
-        for (int64_t t : b.items) rb.add(t, P - t);
-        if (b.shared()) rb.join = b.item_layers;  // each pass joins at its site's layer
-        // The corrupted residual stream, positions t..pos of each pass, where it joins; each pass's first row patched
-        // there to the clean activation at its position (one intervention per layer).
-        Tensor x({rb.rows(), d});
-        std::map<int64_t, Intervention> patch;
-        for (size_t s = 0; s < b.items.size(); ++s) {
-            const int64_t i = b.item_layers[s], t = b.items[s];
-            std::copy(start[i]->ptr() + t * d, start[i]->ptr() + P * d, x.ptr() + rb.offset[s] * d);
-            Intervention& e = patch[i];
-            e.rows.push_back(rb.offset[s]);
-            e.values.insert(e.values.end(), src[i]->ptr() + t * d, src[i]->ptr() + (t + 1) * d);
-        }
-        Hooks hooks;
-        for (auto& [i, e] : patch) hooks.add_intervention(hook_name(i), std::move(e));
-        const Tensor logits = m.forward_rows(b.layer, std::move(x), rb, &hooks);
-        for (size_t s = 0; s < b.items.size(); ++s)
-            r.effect.data[b.item_layers[s] * T + b.items[s]] =
-                logit_metric(logits, static_cast<int64_t>(s), target, other) - r.corrupt_metric;
+    detail::Job job{
+        .kind = JobKind::patch_residual, .items = std::move(todo), .rows = [P](int64_t, int64_t t) { return P - t; }};
+    // A pass per site (layer i, position t): the corrupted residual stream at layer i, positions t..pos, its first row
+    // patched there to the clean activation at t.
+    job.pass = [&](int64_t i, int64_t t) {
+        detail::JobPass p{.start = t, .len = P - t, .input = start[i]->ptr() + t * d};
+        Intervention e;
+        e.rows = {0};
+        e.length = d;
+        e.values.assign(src[i]->ptr() + t * d, src[i]->ptr() + (t + 1) * d);
+        p.edits.emplace_back(hook_name(i), std::move(e));
+        return p;
+    };
+    job.prefix_k = prefix_k;  // the corrupted run's keys and values before each pass's start
+    job.prefix_v = prefix_v;
+    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
+        for (int64_t s = 0; s < b.size(); ++s)
+            r.effect.data[b.layer(s) * T + b.item(s)] = logit_metric(logits, s, target, other) - r.corrupt_metric;
     });
     normalize_patch(r);
     return r;
@@ -665,43 +653,25 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
             if (s.first >= 0 && s.first < L && s.second >= 0 && s.second < m.layer_cfg(s.first).n_heads)
                 consider(s.first, s.second);
 
-    const detail::Plan plan = detail::plan_job(m, JobKind::patch_heads, std::move(todo),
-                                               [&](int64_t i, int64_t h) { return P - first[i][h]; });
-    const std::vector<PlanBatch>& batches = plan.batches;
-    detail::Gpu* const gpu = plan.gpu;
-    const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
-    parallel_for(std::ssize(batches), [&](int64_t j) {
-        const PlanBatch& b = batches[j];
-        detail::RowBatch rb;
-        rb.prefix_k.assign(prefix_k.begin(), prefix_k.end());
-        rb.prefix_v.assign(prefix_v.begin(), prefix_v.end());
-        rb.gpu = gpu;
-        rb.fp16 = fp16;
-        for (size_t s = 0; s < b.items.size(); ++s) {
-            const int64_t t0 = first[b.item_layers[s]][b.items[s]];
-            rb.add(t0, P - t0);
-        }
-        if (b.shared()) rb.join = b.item_layers;  // each pass joins at its head's layer
-        Tensor x({rb.rows(), d});  // the corrupted residual stream, positions first..pos of each pass, where it joins
-        for (size_t s = 0; s < b.items.size(); ++s)
-            std::copy(start[b.item_layers[s]]->ptr() + rb.start[s] * d, start[b.item_layers[s]]->ptr() + P * d,
-                      x.ptr() + rb.offset[s] * d);
-        Hooks hooks;
-        for (size_t s = 0; s < b.items.size(); ++s) {  // each pass's head at its positions: the clean output
-            const int64_t i = b.item_layers[s], Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim();
-            const int64_t h = b.items[s], off = rb.offset[s], t0 = rb.start[s];
-            std::vector<float> values;
-            std::vector<int64_t> rows;
-            for (int64_t t = t0; t < P; ++t) {
-                values.insert(values.end(), src[i]->ptr() + (t * Hl + h) * D, src[i]->ptr() + (t * Hl + h + 1) * D);
-                rows.push_back(off + t - t0);
-            }
-            hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values), std::move(rows)));
-        }
-        const Tensor logits = m.forward_rows(b.layer, std::move(x), rb, &hooks);
-        for (size_t s = 0; s < b.items.size(); ++s)
-            r.effect.data[b.item_layers[s] * H + b.items[s]] =
-                logit_metric(logits, static_cast<int64_t>(s), target, other) - r.corrupt_metric;
+    detail::Job job{.kind = JobKind::patch_heads,
+                    .items = std::move(todo),
+                    .rows = [&](int64_t i, int64_t h) { return P - first[i][h]; }};
+    // A pass per head (layer i, head h): the corrupted residual stream at layer i, positions first..pos, the head's
+    // output at each of them set to the clean run's.
+    job.pass = [&](int64_t i, int64_t h) {
+        const int64_t Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim(), t0 = first[i][h];
+        detail::JobPass p{.start = t0, .len = P - t0, .input = start[i]->ptr() + t0 * d};
+        std::vector<float> values;
+        for (int64_t t = t0; t < P; ++t)
+            values.insert(values.end(), src[i]->ptr() + (t * Hl + h) * D, src[i]->ptr() + (t * Hl + h + 1) * D);
+        p.edits.emplace_back(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
+        return p;
+    };
+    job.prefix_k = prefix_k;  // the corrupted run's keys and values before each pass's start
+    job.prefix_v = prefix_v;
+    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
+        for (int64_t s = 0; s < b.size(); ++s)
+            r.effect.data[b.layer(s) * H + b.item(s)] = logit_metric(logits, s, target, other) - r.corrupt_metric;
     });
     normalize_patch(r);
     return r;
@@ -802,13 +772,11 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
         return hooks;
     };
     // On the GPU, the steps' gradient runs go in batches of stacked sequences
-    // (Model::gradients_rows); batches too small for the GPU, and other systems, run one sequence
+    // (detail::run_gradient_batches); batches too small for the GPU, and other systems, run one sequence
     // at a time on the CPU. The batches depend only on the number of steps and the length.
     const int64_t P = pos + 1;
     detail::GradientPlan plan = detail::plan_gradient_steps(m, steps, P);
-    const std::vector<PlanBatch>& gpu_batches = plan.gpu_batches;
     const std::vector<int64_t>& cpu_steps = plan.cpu_steps;
-    detail::Gpu* const gpu = plan.gpu;
     const bool corrupt_on_cpu = std::ranges::find(cpu_steps, 0) != cpu_steps.end();
     // The corrupted run's activations come from a forward pass like the clean run's, so that what the
     // corruption can't reach is the same in both, bit for bit: so from step 0's gradient pass only where its
@@ -821,7 +789,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     // holds every layer's activations: M5 Pro, 0.9B model, 4 steps of 2048 tokens took 8.7 s and 37 GB side by
     // side, 7.7 s and 14.5 GB in turn), then the other CPU steps.
     const int64_t n_cpu_jobs = std::ssize(cpu_steps) - (corrupt_on_cpu ? 1 : 0);
-    const int64_t n_gpu = std::ssize(gpu_batches);
+    const int64_t n_gpu = std::ssize(plan.gpu_batches);
     std::vector<int64_t> later_cpu;
     for (int64_t k : cpu_steps)
         if (k != 0) later_cpu.push_back(k);
@@ -843,21 +811,14 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
                 if (corrupt_on_cpu) metric_gradients(m, x, pos, target, other, step_grads[0], only(names));
             }
         } else if (j < 2 + gpu_job) {
-            for (const PlanBatch& b : gpu_batches) {
-                detail::RowBatch rb;
-                rb.gpu = gpu;
-                Tensor x0({b.rows, m.cfg().d_model});
-                for (int64_t k : b.items) {
+            detail::run_gradient_batches(
+                m, plan,
+                [&](int64_t k) {  // step k: the interpolated embedding, the whole sequence
                     const Hooks h = interpolate(k);
-                    const Tensor e = m.embed(x, &h);
-                    std::copy_n(e.ptr(), e.numel(), x0.ptr() + rb.rows() * m.cfg().d_model);
-                    rb.add(0, P);
-                }
-                std::vector<ActivationCache> g = m.gradients_rows(
-                    x0, rb, [&](int64_t, const Tensor& logits) { return metric_dlogits(logits, 0, target, other); },
-                    only(names));
-                for (size_t i = 0; i < b.items.size(); ++i) step_grads[b.items[i]] = std::move(g[i]);
-            }
+                    return detail::JobPass{.start = 0, .len = P, .own = m.embed(x, &h)};
+                },
+                [&](int64_t, const Tensor& logits) { return metric_dlogits(logits, 0, target, other); }, only(names),
+                [&](int64_t k, ActivationCache&& g) { step_grads[k] = std::move(g); });
         } else {
             const int64_t k = later_cpu[j - 2 - gpu_job];
             const Hooks hooks = interpolate(k);
@@ -1036,38 +997,18 @@ HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64
         means.layers.emplace_back(Shape{per_position ? T : 1, m.layer_cfg(i).n_heads, m.layer_cfg(i).head_dim()});
     std::vector<int64_t> all(R);
     for (int64_t n = 0; n < R; ++n) all[n] = n;
-    const detail::Plan plan =
-        detail::plan_job(m, JobKind::ablation, {all}, [&](int64_t, int64_t n) { return std::ssize(reference[n]); });
-    const std::vector<PlanBatch>& batches = plan.batches;
-    detail::Gpu* const gpu = plan.gpu;
-    const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
+    detail::Job job{.kind = JobKind::ablation,
+                    .items = {all},
+                    .rows = [&](int64_t, int64_t n) { return std::ssize(reference[n]); }};
+    job.pass = [&](int64_t, int64_t n) {  // reference n, embedded
+        return detail::JobPass{.start = 0, .len = std::ssize(reference[n]), .own = m.embed(reference[n])};
+    };
+    job.output = detail::JobOutput::none;
+    for (int64_t i = 0; i < L; ++i) job.captures.insert(lp(i) + "attn.hook_z");
     std::vector<std::vector<Tensor>> zs(R, std::vector<Tensor>(L));  // reference n, layer i: (len, H, D)
-    parallel_for(std::ssize(batches), [&](int64_t j) {
-        const PlanBatch& b = batches[j];
-        detail::RowBatch rb;
-        rb.gpu = gpu;
-        rb.fp16 = fp16;
-        std::vector<Tensor> inputs;
-        for (int64_t n : b.items) {
-            inputs.push_back(m.embed(reference[n]));
-            rb.add(0, std::ssize(reference[n]));
-        }
-        Tensor x({rb.rows(), m.cfg().d_model});
-        for (size_t s = 0; s < inputs.size(); ++s)
-            std::ranges::copy(inputs[s].data, x.ptr() + rb.offset[s] * m.cfg().d_model);
-        Hooks hooks;  // captures: they only read, so a GPU pass need not stop for them
-        for (int64_t i = 0; i < L; ++i) {
-            auto keep_z = [&, i](const std::string&, Tensor& z) {  // (rows, H, D)
-                const int64_t row = z.numel() / z.shape[0];
-                for (size_t s = 0; s < b.items.size(); ++s) {
-                    Tensor& dst = zs[b.items[s]][i];
-                    dst = Tensor({rb.len[s], z.shape[1], z.shape[2]});
-                    std::copy(z.ptr() + rb.offset[s] * row, z.ptr() + (rb.offset[s] + rb.len[s]) * row, dst.ptr());
-                }
-            };
-            hooks.add_capture([name = lp(i) + "attn.hook_z"](const std::string& n) { return n == name; }, keep_z);
-        }
-        m.forward_rows(0, std::move(x), rb, &hooks);
+    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor&) {
+        for (int64_t s = 0; s < b.size(); ++s)
+            for (int64_t i = 0; i < L; ++i) zs[b.item(s)][i] = std::move(b.captured(s).at(lp(i) + "attn.hook_z"));
     });
     for (int64_t n = 0; n < R; ++n) {  // reduce in reference order: deterministic sums
         for (int64_t i = 0; i < L; ++i) {
@@ -1163,49 +1104,39 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
         }
     }
 
-    const detail::Plan plan = detail::plan_job(m, JobKind::ablation, std::move(todo), [T](int64_t, int64_t) { return T; });
-    const std::vector<PlanBatch>& batches = plan.batches;
-    detail::Gpu* const gpu = plan.gpu;
-    const bool fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
+    detail::Job job{
+        .kind = JobKind::ablation, .items = std::move(todo), .rows = [T](int64_t, int64_t) { return T; }};
+    // A pass per head (layer i, head h): the cached residual stream at layer i, every position, the head's output at
+    // each set to its replacement.
+    job.pass = [&](int64_t i, int64_t h) {
+        const int64_t D = m.layer_cfg(i).head_dim();
+        detail::JobPass p{.start = 0, .len = T, .input = start[i]->ptr()};
+        std::vector<float> values;
+        for (int64_t t = 0; t < T; ++t) {
+            const float* src = replacement(i, h, t);
+            values.insert(values.end(), src, src + D);
+        }
+        p.edits.emplace_back(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
+        return p;
+    };
+    job.output = detail::JobOutput::final_rows;
     // Logits are unembedded a few passes at a time: at most this many floats at once.
     constexpr int64_t kMaxLogits = int64_t(1) << 23;
-    parallel_for(std::ssize(batches), [&](int64_t j) {
-        const PlanBatch& b = batches[j];
-        const int64_t i = b.layer, D = m.layer_cfg(i).head_dim();
-        const int64_t S = std::ssize(b.items);
-        detail::RowBatch rb;
-        rb.gpu = gpu;
-        rb.fp16 = fp16;
-        for (int64_t s = 0; s < S; ++s) rb.add(0, T);
-        Tensor x({rb.rows(), d});
-        for (int64_t s = 0; s < S; ++s) std::copy_n(start[i]->ptr(), T * d, x.ptr() + rb.offset[s] * d);
-        Hooks hooks;
-        for (int64_t s = 0; s < S; ++s) {  // each pass's head, every position: its replacement
-            const int64_t h = b.items[s];
-            std::vector<float> values;
-            std::vector<int64_t> rows;
-            for (int64_t t = 0; t < T; ++t) {
-                const float* src = replacement(i, h, t);
-                values.insert(values.end(), src, src + D);
-                rows.push_back(rb.offset[s] + t);
-            }
-            hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values), std::move(rows)));
-        }
-        const Tensor fin = m.forward_rows_final(i, std::move(x), rb, &hooks);
+    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& fin) {
         // Next-token loss of each pass: rows 0..T-2 predict tokens 1..T-1.
-        const int64_t per = std::max<int64_t>(1, kMaxLogits / ((T - 1) * V));
+        const int64_t S = b.size(), per = std::max<int64_t>(1, kMaxLogits / ((T - 1) * V));
         for (int64_t s0 = 0; s0 < S; s0 += per) {
             const int64_t n = std::min(per, S - s0);
             Tensor rows_in({n * (T - 1), d});
             for (int64_t s = 0; s < n; ++s)
-                std::copy(fin.ptr() + rb.offset[s0 + s] * d, fin.ptr() + (rb.offset[s0 + s] + T - 1) * d,
+                std::copy(fin.ptr() + b.first(s0 + s) * d, fin.ptr() + (b.first(s0 + s) + T - 1) * d,
                           rows_in.ptr() + s * (T - 1) * d);
-            const Tensor logits = m.logits_from_final(rows_in, &rb);
+            const Tensor logits = b.logits_from_final(rows_in);
             for (int64_t s = 0; s < n; ++s) {
                 double loss = 0;
                 for (int64_t t = 0; t + 1 < T; ++t)
                     loss -= log_softmax_at(logits.row_view(s * (T - 1) + t), tokens[t + 1]);
-                out.data[i * H + b.items[s0 + s]] = static_cast<float>(loss / (T - 1)) - base;
+                out.data[b.layer(s0 + s) * H + b.item(s0 + s)] = static_cast<float>(loss / (T - 1)) - base;
             }
         }
     });
@@ -1247,19 +1178,40 @@ namespace {
 int64_t circuits_run_bytes() { return detail::knob_int(detail::Knob::circuits_run_bytes); }  // gpu.circuits_run_bytes
 
 
-// How a GPU circuits computation went: too little work (the CPU does it), done, or a value too
-// large for fp16 inputs (it runs again in float32).
-enum class GpuRun { NotWorth, Done, Overflow };
+// The circuits computations on the GPU below run through detail::run_weights_job, which chooses the GPU from their
+// multiply-adds (the *_work functions) and runs them again in float32 when one returns true: a value too large for
+// fp16 inputs.
 
-// run(fp16): with fp16 inputs for a model with fp16 weights, then again in float32 if a value is too large for them
-// (counted, as the GPU's own fallbacks: Gpu::half_counts). Whether the GPU did it.
-template <std::invocable<bool> F>
-bool done_on_gpu(const Model& m, F&& run) {
-    const bool half = m.weight_format() == WeightFormat::fp16;
-    GpuRun r = run(half);
-    if (half && r != GpuRun::NotWorth) m.gpu()->count_half(r == GpuRun::Overflow);
-    if (r == GpuRun::Overflow) r = run(false);
-    return r == GpuRun::Done;
+// Multiply-adds of composition_gpu: the three compositions of every pair of layers.
+double composition_work(const Model& m) {
+    double work = 0;
+    for (int64_t lb = 1; lb < m.cfg().n_layers; ++lb)
+        for (int64_t la = 0; la < lb; ++la)
+            work += 3.0 * double(m.layer_cfg(lb).n_heads * m.layer_cfg(lb).head_dim()) * double(m.cfg().d_model) *
+                    double(m.layer_cfg(la).n_heads * m.layer_cfg(la).head_dim());
+    return work;
+}
+// ... of ov_copying_gpu: per layer, W_U W_O, the tokens' logits and their values.
+double ov_copying_work(const Model& m, int64_t max_tokens) {
+    const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size, n = std::min(V, max_tokens);
+    double work = 0;
+    for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
+        const ModelConfig& c = m.layer_cfg(l);
+        const int64_t HD = c.n_heads * c.head_dim(), KV = c.kv_heads() * c.head_dim();
+        work += double(HD) * d * V + double(n) * HD * V + double(n) * d * KV;
+    }
+    return work;
+}
+// ... of ov_pair_copying_gpu: per pair of layers.
+double ov_pair_copying_work(const Model& m, int64_t max_tokens) {
+    const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size, n = std::min(V, max_tokens);
+    double work = 0;
+    for (int64_t lb = 0; lb < m.cfg().n_layers; ++lb) {
+        const int64_t Hb = m.layer_cfg(lb).n_heads, Db = m.layer_cfg(lb).head_dim();
+        for (int64_t la = 0; la < lb; ++la)
+            work += double(m.layer_cfg(la).n_heads * Hb) * n * Db * V + double(Hb * Db) * d * V;
+    }
+    return work;
 }
 
 // Writes n float32 values into a batch buffer at `offset`: as they are, or into an fp16 buffer
@@ -1290,23 +1242,19 @@ Tensor gram_factor(const Tensor& G) {
 // head, one multiply per pair of layers gives every head pair's block, and the GPU sums each block's
 // squares. With fp16 the factored weights go to the GPU as fp16 (its fast multiplies), the sums
 // staying float32.
-GpuRun composition_gpu(const Model& m, const std::vector<std::pair<int64_t, int64_t>>& ids,
+bool composition_gpu(detail::Gpu& gpu, const Model& m, const std::vector<std::pair<int64_t, int64_t>>& ids,
                        const std::vector<HeadCache>& heads, Composition& c, bool fp16) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, N = std::ssize(ids);
     auto H = [&](int64_t l) { return m.layer_cfg(l).n_heads; };
     auto D = [&](int64_t l) { return m.layer_cfg(l).head_dim(); };
     std::vector<int64_t> first(L + 1, 0);  // layer l's heads are ids[first[l] .. first[l + 1])
     for (int64_t l = 0; l < L; ++l) first[l + 1] = first[l] + H(l);
-    double work = 0;
     int64_t scratch = 0;
     for (int64_t lb = 1; lb < L; ++lb)
         for (int64_t la = 0; la < lb; ++la) {
-            work += 3.0 * double(H(lb) * D(lb)) * double(d) * double(H(la) * D(la));
             scratch = std::max(scratch, 3 * H(lb) * D(lb) * H(la) * D(la));
         }
-    detail::Gpu* gpu = detail::plan_work(m, work);
-    if (!gpu) return GpuRun::NotWorth;
-    detail::Gpu::Batch batch(*gpu);
+    detail::Gpu::Batch batch(gpu);
     using Mat = detail::Gpu::Batch::Mat;
     std::atomic<int64_t> bad{0};  // values that don't fit fp16
     // Writer side of every layer: W_O F(G_V) per head, side by side: (d, H D).
@@ -1317,7 +1265,7 @@ GpuRun composition_gpu(const Model& m, const std::vector<std::pair<int64_t, int6
         const Tensor B = matmul(heads[a].w.W_O, gram_factor(heads[a].GV));  // (d, D)
         for (int64_t r = 0; r < d; ++r) put(batch, wb[l], r * cols + h * Dl, B.ptr() + r * Dl, Dl, bad);
     });
-    if (bad) return GpuRun::Overflow;
+    if (bad) return true;
     const int prod = batch.buffer(scratch);
     // Reader side, as many layers per run as fit circuits_run_bytes(): rows [Q, K, V][head][D] of
     // F^T W for F of G_K, G_Q and G_OV^T, (3 H D, d).
@@ -1342,7 +1290,7 @@ GpuRun composition_gpu(const Model& m, const std::vector<std::pair<int64_t, int6
                 put(batch, rb[l], ((kind * H(l) + h) * Dl) * d, A.ptr(), A.numel(), bad);
             }
         });
-        if (bad) return GpuRun::Overflow;
+        if (bad) return true;
         for (int64_t l = lb; l < end; ++l)
             for (int64_t la = 0; la < l; ++la) {
                 const int64_t R = 3 * H(l) * D(l), C = H(la) * D(la);
@@ -1370,7 +1318,7 @@ GpuRun composition_gpu(const Model& m, const std::vector<std::pair<int64_t, int6
         }
         lb = end;
     }
-    return GpuRun::Done;
+    return false;
 }
 
 }  // namespace
@@ -1396,7 +1344,10 @@ Composition composition_scores(const Model& m) {
         for (int64_t b = 0; b < N; ++b)
             if (ids[a].first < ids[b].first) pairs.emplace_back(a, b);
     try {
-        if (done_on_gpu(m, [&](bool half) { return composition_gpu(m, ids, heads, c, half); })) return c;
+        if (detail::run_weights_job(m, composition_work(m), [&](detail::Gpu& gpu, bool half) {
+                return composition_gpu(gpu, m, ids, heads, c, half);
+            }))
+            return c;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
@@ -1538,25 +1489,21 @@ using Mat = detail::Gpu::Batch::Mat;
 // likewise, then each head's logits (n, V) and their largest entries. With fp16 every multiply takes
 // fp16 inputs: the products that feed another multiply are converted on the GPU, which reports a
 // value too large (Overflow).
-GpuRun ov_copying_gpu(const Model& m, int64_t max_tokens, Tensor& out, bool fp16) {
+bool ov_copying_gpu(detail::Gpu& gpu, const Model& m, int64_t max_tokens, Tensor& out, bool fp16) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, V = m.cfg().vocab_size, H = m.max_heads();
     const int64_t n = std::min(V, max_tokens);
-    double work = 0;
     int64_t max_hd = 0, max_kv = 0;
     for (int64_t l = 0; l < L; ++l) {
         const ModelConfig& c = m.layer_cfg(l);
         const int64_t HD = c.n_heads * c.head_dim(), KV = c.kv_heads() * c.head_dim();
-        work += double(HD) * d * V + double(n) * HD * V + double(n) * d * KV;
         max_hd = std::max(max_hd, HD);
         max_kv = std::max(max_kv, KV);
     }
-    detail::Gpu* gpu = detail::plan_work(m, work);
-    if (!gpu) return GpuRun::NotWorth;
     const OvInputs in(m, max_tokens);
-    detail::Gpu::Batch batch(*gpu);
+    detail::Gpu::Batch batch(gpu);
     std::atomic<int64_t> bad{0};
     const int U = batch.weight(m.unembed(), fp16);
-    if (fp16 && !batch.is_fp16(U)) return GpuRun::Overflow;
+    if (fp16 && !batch.is_fp16(U)) return true;
     const int uo_t = batch.buffer(max_hd * V), xv = batch.buffer(n * max_kv), logits = batch.buffer(n * V);
     // fp16 copies of the products that feed the next multiply (the float32 ones without fp16).
     const int uo_h = fp16 ? batch.buffer(max_hd * V, true) : uo_t, xv_h = fp16 ? batch.buffer(n * max_kv, true) : xv;
@@ -1578,7 +1525,7 @@ GpuRun ov_copying_gpu(const Model& m, int64_t max_tokens, Tensor& out, bool fp16
             put(batch, wo[l], 0, wo_t.ptr(), wo_t.numel(), bad);
             put(batch, x[l], 0, xl.ptr(), xl.numel(), bad);
             const int Wv = batch.weight(m.weight(lp(l) + "attn.v_proj.weight"), fp16);
-            if (bad || (fp16 && !batch.is_fp16(Wv))) return GpuRun::Overflow;
+            if (bad || (fp16 && !batch.is_fp16(Wv))) return true;
             batch.matmul(Mat{wo[l], 0, d}, Mat{U, 0, d}, Mat{uo_t, 0, V}, HD, V, d, true);  // (H D, V)
             batch.matmul(Mat{x[l], 0, d}, Mat{Wv, 0, d}, Mat{xv, 0, KV}, n, KV, d, true);   // (n, Hkv D)
             if (fp16) {
@@ -1592,7 +1539,7 @@ GpuRun ov_copying_gpu(const Model& m, int64_t max_tokens, Tensor& out, bool fp16
             batch.end_group();
         }
         batch.run();
-        if (batch.overflowed()) return GpuRun::Overflow;
+        if (batch.overflowed()) return true;
         for (int64_t l = l0; l < l1; ++l) {
             const uint32_t* top = batch.uints(idx[l]);
             for (int64_t h = 0; h < m.layer_cfg(l).n_heads; ++h) {
@@ -1606,13 +1553,13 @@ GpuRun ov_copying_gpu(const Model& m, int64_t max_tokens, Tensor& out, bool fp16
         }
         l0 = l1;
     }
-    return GpuRun::Done;
+    return false;
 }
 
 // ov_pair_copying_scores on the GPU: a group per (reader layer, writer layer), each recomputing what
 // it needs, so groups share no scratch. fp16 as in ov_copying_gpu.
-GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector<std::pair<int64_t, int64_t>>& ids,
-                           Tensor& out, bool fp16) {
+bool ov_pair_copying_gpu(detail::Gpu& gpu, const Model& m, int64_t max_tokens,
+                         const std::vector<std::pair<int64_t, int64_t>>& ids, Tensor& out, bool fp16) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, V = m.cfg().vocab_size, N = std::ssize(ids);
     const int64_t n = std::min(V, max_tokens);
     auto H = [&](int64_t l) { return m.layer_cfg(l).n_heads; };
@@ -1620,21 +1567,17 @@ GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector
     auto KV = [&](int64_t l) { return m.layer_cfg(l).kv_heads() * D(l); };
     std::vector<int64_t> first(L + 1, 0);
     for (int64_t l = 0; l < L; ++l) first[l + 1] = first[l] + H(l);
-    double work = 0;
     int64_t max_hd = 0, max_kv = 0, max_m = 0, max_d = 0;
     for (int64_t lb = 0; lb < L; ++lb) {
         max_hd = std::max(max_hd, H(lb) * D(lb));
         max_kv = std::max(max_kv, KV(lb));
         max_d = std::max(max_d, D(lb));
         for (int64_t la = 0; la < lb; ++la) {
-            work += double(H(la) * H(lb)) * n * D(lb) * V + double(H(lb) * D(lb)) * d * V;
             max_m = std::max(max_m, KV(lb) * H(la) * D(la));
         }
     }
-    detail::Gpu* gpu = detail::plan_work(m, work);
-    if (!gpu) return GpuRun::NotWorth;
     const OvInputs in(m, max_tokens);
-    detail::Gpu::Batch batch(*gpu);
+    detail::Gpu::Batch batch(gpu);
     std::atomic<int64_t> bad{0};
     const int U = batch.weight(m.unembed(), fp16);
     const int uo_t = batch.buffer(max_hd * V), xv = batch.buffer(n * max_kv),
@@ -1659,9 +1602,9 @@ GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector
         put(batch, vs[l], 0, Wv.ptr(), Wv.numel(), bad);
         wv[l] = batch.weight(m.weight(lp(l) + "attn.v_proj.weight"), fp16);
         o[l] = batch.weight(m.weight(lp(l) + "attn.o_proj.weight"), fp16);
-        if (fp16 && !(batch.is_fp16(wv[l]) && batch.is_fp16(o[l]))) return GpuRun::Overflow;
+        if (fp16 && !(batch.is_fp16(wv[l]) && batch.is_fp16(o[l]))) return true;
     }
-    if (bad || (fp16 && !batch.is_fp16(U))) return GpuRun::Overflow;
+    if (bad || (fp16 && !batch.is_fp16(U))) return true;
     // Each (writer, reader) pair's top tokens, at pair_index * n.
     std::vector<int64_t> slot(static_cast<size_t>(N * N), -1);
     int64_t pairs = 0;
@@ -1697,7 +1640,7 @@ GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector
             batch.end_group();
         }
     batch.run();
-    if (batch.overflowed()) return GpuRun::Overflow;
+    if (batch.overflowed()) return true;
     const uint32_t* top = batch.uints(idx);
     for (int64_t a = 0; a < N; ++a)
         for (int64_t b = 0; b < N; ++b) {
@@ -1706,7 +1649,7 @@ GpuRun ov_pair_copying_gpu(const Model& m, int64_t max_tokens, const std::vector
             for (int64_t r = 0; r < n; ++r) hit += static_cast<int64_t>(top[slot[a * N + b] * n + r]) == in.toks[r];
             out.data[a * N + b] = float(hit) / float(n);
         }
-    return GpuRun::Done;
+    return false;
 }
 
 }  // namespace
@@ -1728,7 +1671,10 @@ Tensor ov_copying_scores(const Model& m, int64_t max_tokens) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads();
     try {
         Tensor out({L, H}, kNaN);
-        if (done_on_gpu(m, [&](bool half) { return ov_copying_gpu(m, max_tokens, out, half); })) return out;
+        if (detail::run_weights_job(m, ov_copying_work(m, max_tokens), [&](detail::Gpu& gpu, bool half) {
+                return ov_copying_gpu(gpu, m, max_tokens, out, half);
+            }))
+            return out;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
@@ -1752,7 +1698,10 @@ Tensor ov_pair_copying_scores(const Model& m, int64_t max_tokens) {
     const int64_t N = std::ssize(ids);
     try {
         Tensor out({N, N}, kNaN);
-        if (done_on_gpu(m, [&](bool half) { return ov_pair_copying_gpu(m, max_tokens, ids, out, half); })) return out;
+        if (detail::run_weights_job(m, ov_pair_copying_work(m, max_tokens), [&](detail::Gpu& gpu, bool half) {
+                return ov_pair_copying_gpu(gpu, m, max_tokens, ids, out, half);
+            }))
+            return out;
     } catch (const detail::GpuFailure&) {  // still failing after retries: the CPU computes it below
         if (detail::gpu_only()) throw;     // ... except in GPU-only mode
     }
