@@ -142,6 +142,24 @@ def test_hooks(tfi, tmp_path):
         m.forward(TOKENS, hooks={"hook_embed": tfi.Intervention("set", [1.0, 2.0, 3.0])})
     with pytest.raises(ValueError, match="hook_pattern"):
         m.forward(TOKENS, hooks={"blocks.0.attn.hook_pattern": tfi.Intervention.scale(2.0)})
+    # Projections: a subspace removed; another run's component off the subspace swapped in at some positions.
+    resid = cache["blocks.0.hook_resid_post"]
+    d = resid.shape[1]
+    Q, _ = np.linalg.qr(np.random.default_rng(0).standard_normal((d, 3)))  # float64: taken as float32
+    P = (Q @ Q.T).astype(np.float32)  # (float64 matmuls warn spuriously with numpy 2.0 on Accelerate)
+    def remove(a, name):
+        a -= a @ P
+    np.testing.assert_allclose(m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": tfi.Intervention.project(Q)}),
+                               m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": remove}), atol=1e-4)
+    donor = (resid[::-1] * 0.5 + 0.1)[[0, -1]].astype(np.float32)
+    e = tfi.Intervention.project(Q, targets=donor, complement=True, rows=[0, -1])
+    assert e.op == "project" and e.complement and e.basis.shape == (d, 3) and e.rows == [0, -1]
+    def swap(a, name):
+        a[[0, -1]] = a[[0, -1]] @ P + donor - donor @ P
+    np.testing.assert_allclose(m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": e}),
+                               m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": swap}), atol=1e-4)
+    with pytest.raises(ValueError, match="targets for spans"):
+        m.forward(TOKENS, hooks={"hook_embed": tfi.Intervention.project(Q, targets=donor)})
 
     with pytest.raises(ValueError, match="boom"):
         m.forward(TOKENS, hooks={"hook_embed": lambda a, n: (_ for _ in ()).throw(ValueError("boom"))})

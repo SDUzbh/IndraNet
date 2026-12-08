@@ -77,6 +77,21 @@ Intervention Intervention::set_head(int64_t head, int64_t head_dim, std::vector<
     return e;
 }
 
+Intervention Intervention::project(std::vector<float> basis, int64_t k, std::vector<float> targets, bool complement,
+                                   std::vector<int64_t> rows) {
+    if (k <= 0 || basis.empty() || std::ssize(basis) % k != 0)
+        throw std::invalid_argument(
+            std::format("Intervention::project: {} basis values for {} columns", basis.size(), k));
+    Intervention e;
+    e.op = Op::project;
+    e.length = std::ssize(basis) / k;
+    e.values = std::move(targets);
+    e.rows = std::move(rows);
+    e.basis = std::make_shared<const std::vector<float>>(std::move(basis));
+    e.complement = complement;
+    return e;
+}
+
 Hooks& Hooks::add_intervention(const std::string& name, Intervention edit) {
     return add_intervention([name](const std::string& n) { return n == name; }, std::move(edit));
 }
@@ -125,13 +140,22 @@ detail::ResolvedEdit detail::resolve_edit(const Intervention& e, const std::stri
         seen[static_cast<size_t>(row)] = true;
         r.rows.push_back(row);
     }
-    const int64_t n = std::ssize(e.values);
+    const int64_t n = std::ssize(e.values), edited = e.rows.empty() ? rows : std::ssize(e.rows);
+    if (e.op == Intervention::Op::project) {
+        const int64_t nb = e.basis ? std::ssize(*e.basis) : 0;
+        if (nb == 0 || r.length == 0 || nb % r.length != 0)
+            throw fail(std::format("a basis of {} values for spans of {}", nb, r.length));
+        r.k = nb / r.length;
+        if (n == 0) r.values = ResolvedEdit::none;
+        else if (n == r.length) r.values = ResolvedEdit::span;
+        else if (n == edited * r.length) r.values = ResolvedEdit::per_row;
+        else throw fail(std::format("{} targets for spans of {} at {} positions", n, r.length, edited));
+        return r;
+    }
     if (n == 1) r.values = ResolvedEdit::one;
     else if (n == r.length) r.values = ResolvedEdit::span;
-    else if (n == (e.rows.empty() ? rows : std::ssize(e.rows)) * r.length) r.values = ResolvedEdit::per_row;
-    else
-        throw fail(std::format("{} values for spans of {} at {} positions", n, r.length,
-                               e.rows.empty() ? rows : std::ssize(e.rows)));
+    else if (n == edited * r.length) r.values = ResolvedEdit::per_row;
+    else throw fail(std::format("{} values for spans of {} at {} positions", n, r.length, edited));
     return r;
 }
 
@@ -144,11 +168,39 @@ void apply_edit(const Intervention& e, const std::string& name, Tensor& act) {
     const int64_t W = R ? act.numel() / R : 0, D = heads ? act.shape[2] : 0;
     const detail::ResolvedEdit r = detail::resolve_edit(e, name, R, W);
     const int64_t n = r.rows.empty() ? R : std::ssize(r.rows);
+    auto at = [&](int64_t row, int64_t j) -> float& {
+        const int64_t p = e.offset + j;  // the value's place in the position's values
+        return act.data[heads ? ((p / D) * R + row) * D + p % D : row * W + p];
+    };
+    if (e.op == Intervention::Op::project) {  // c = Q^T (x - t); x - Q c, or with complement t + Q c
+        const float* Q = e.basis->data();
+        detail::side_by_side(n, [&](int64_t i) {  // positions apart
+            std::vector<double> c(static_cast<size_t>(r.k));
+            std::vector<float> x(static_cast<size_t>(r.length));
+            const int64_t row = r.rows.empty() ? i : r.rows[static_cast<size_t>(i)];
+            const float* t = r.values == detail::ResolvedEdit::none   ? nullptr
+                             : r.values == detail::ResolvedEdit::span ? e.values.data()
+                                                                      : e.values.data() + i * r.length;
+            for (int64_t j = 0; j < r.length; ++j) x[static_cast<size_t>(j)] = at(row, j) - (t ? t[j] : 0.f);
+            for (int64_t j = 0; j < r.length; ++j) {
+                const double xj = x[static_cast<size_t>(j)];
+                const float* q = Q + j * r.k;
+                for (int64_t a = 0; a < r.k; ++a) c[static_cast<size_t>(a)] += q[a] * xj;
+            }
+            for (int64_t j = 0; j < r.length; ++j) {
+                const float* q = Q + j * r.k;
+                double u = 0;
+                for (int64_t a = 0; a < r.k; ++a) u += q[a] * c[static_cast<size_t>(a)];
+                float& v = at(row, j);
+                v = e.complement ? (t ? t[j] : 0.f) + static_cast<float>(u) : v - static_cast<float>(u);
+            }
+        });
+        return;
+    }
     for (int64_t i = 0; i < n; ++i) {
         const int64_t row = r.rows.empty() ? i : r.rows[static_cast<size_t>(i)];
         for (int64_t j = 0; j < r.length; ++j) {
-            const int64_t p = e.offset + j;  // the value's place in the position's values
-            float& x = act.data[heads ? ((p / D) * R + row) * D + p % D : row * W + p];
+            float& x = at(row, j);
             const float v = e.values[r.values == detail::ResolvedEdit::one    ? 0
                                      : r.values == detail::ResolvedEdit::span ? j
                                                                              : i * r.length + j];

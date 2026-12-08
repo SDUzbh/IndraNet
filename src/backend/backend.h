@@ -119,6 +119,13 @@ class Gpu::Seq {
     // values[j] (1: one span for every row) or values[i * length + j] (2: a span per row edited).
     void edit(int x, int64_t rows, int64_t width, int op, int64_t offset, int64_t length,
               std::vector<uint32_t> rows_listed, std::vector<float> values, int values_per);
+    // A projection of x (rows, width) in place: in each row listed (every row when rows_listed is empty), the span
+    // x of values offset .. offset + length - 1 becomes x - Q c, or with complement t + Q c, where c = Q^T (x - t),
+    // Q = basis (length, k) and t is 0 (targets empty), targets (one span for every row: targets_per 1) or the
+    // row's span of them (2: a span per row edited). Intervention::Op::project.
+    void project(int x, int64_t rows, int64_t width, int64_t offset, int64_t length, std::vector<uint32_t> rows_listed,
+                 std::shared_ptr<const std::vector<float>> basis, std::vector<float> targets, int targets_per,
+                 bool complement);
     // A KV cache's new positions: rows src_row.. of `src` (rows, heads * D) into `dst` (heads, cap, D), as
     // positions start .. start + rows - 1 (start + rows <= cap).
     // With half, dst holds fp16 values (2 per float of the slot), each rounded as it is written.
@@ -297,6 +304,14 @@ class Gpu::Seq {
         std::shared_ptr<const std::vector<uint32_t>> rows_listed;
         std::shared_ptr<const std::vector<float>> values;
     };
+    struct Project {  // project()'s, in place; k = basis->size() / length
+        int x;
+        int64_t rows, width, offset, length, k;
+        int targets_per;
+        bool complement;
+        std::shared_ptr<const std::vector<uint32_t>> rows_listed;
+        std::shared_ptr<const std::vector<float>> basis, targets;
+    };
     struct KvAppend {  // kv_append()'s; src_offset = src_row * heads * D floats
         int src, dst;
         int64_t rows, heads, D, cap, start, src_offset;
@@ -342,8 +357,9 @@ class Gpu::Seq {
         int P, dP, dS, delta, dq, dk, dv;
         AttnShape shape;
     };
-    using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Edit, KvAppend,
-                            RoundHalf, SegSum, Rope, Attention, AttentionBwd, Pattern, Apply, DPattern, PatternBwd>;
+    using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Edit, Project,
+                            KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionBwd, Pattern, Apply, DPattern,
+                            PatternBwd>;
     // The slots an operation reads and those it writes (an in-place one's in both), for backends' scheduling.
     static std::vector<int> reads(const Op& op);
     static std::vector<int> writes(const Op& op);

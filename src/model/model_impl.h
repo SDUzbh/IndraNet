@@ -42,12 +42,15 @@ inline void final_softcap_grad_(const ModelConfig& c, const Tensor& logits, Tens
 }
 
 // An intervention checked against an activation at hook point `name` of `rows` positions of `width` values each:
-// the positions it edits (listed, from 0; or all), the span's length and how its values are laid out. Throws
-// std::invalid_argument when it does not fit (or the hook point is hook_pattern).
+// the positions it edits (listed, from 0; or all), the span's length, how its values are laid out and, for a
+// projection, its basis's columns. Throws std::invalid_argument when it does not fit (or the hook point is
+// hook_pattern).
 struct ResolvedEdit {
     std::vector<int64_t> rows;  // empty: every position
     int64_t length = 0;
-    enum Values { one, span, per_row } values = one;
+    // none: a projection's targets, 0 (Gpu::Seq::edit takes the others, numbered as here)
+    enum Values { one, span, per_row, none } values = one;
+    int64_t k = 0;                                          // Op::project: the basis's columns
 };
 ResolvedEdit resolve_edit(const Intervention& e, const std::string& name, int64_t rows, int64_t width);
 

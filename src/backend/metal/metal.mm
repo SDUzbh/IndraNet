@@ -195,6 +195,30 @@ kernel void edit_k(device float* x [[buffer(0)]], device const uint* rows [[buff
     *p = a.op == 0 ? *p + val : a.op == 1 ? *p * val : val;
 }
 
+// A projection (Gpu::Seq::project), one thread per (span value j, listed row i). Before the multiplies,
+// d (rows edited, length) = the rows' spans of x - t; after them, with u = Q Q^T d, each span becomes x - u, or with
+// complement t + u.
+struct ProjectArgs { uint width, offset, length, n_rows, targets_per, listed, complement; };
+static inline float project_target(device const float* t, constant ProjectArgs& a, uint2 at) {
+    return a.targets_per == 0 ? 0.f : a.targets_per == 1 ? t[at.x] : t[ulong(at.y) * a.length + at.x];
+}
+kernel void project_gather_k(device const float* x [[buffer(0)]], device const uint* rows [[buffer(1)]],
+                             device const float* t [[buffer(2)]], device float* d [[buffer(3)]],
+                             constant ProjectArgs& a [[buffer(4)]], uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= a.length || at.y >= a.n_rows) return;
+    const uint row = a.listed != 0 ? rows[at.y] : at.y;
+    d[ulong(at.y) * a.length + at.x] = x[ulong(row) * a.width + a.offset + at.x] - project_target(t, a, at);
+}
+kernel void project_apply_k(device float* x [[buffer(0)]], device const uint* rows [[buffer(1)]],
+                            device const float* t [[buffer(2)]], device const float* u [[buffer(3)]],
+                            constant ProjectArgs& a [[buffer(4)]], uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= a.length || at.y >= a.n_rows) return;
+    const uint row = a.listed != 0 ? rows[at.y] : at.y;
+    device float* p = x + ulong(row) * a.width + a.offset + at.x;
+    const float v = u[ulong(at.y) * a.length + at.x];
+    *p = a.complement != 0 ? project_target(t, a, at) + v : *p - v;
+}
+
 // y (S, d): for each segment of T consecutive rows of x, the sum of its rows first .. last - 1.
 struct SegSumArgs { uint T, first, last, d; };
 kernel void segment_sum_k(device const float* x [[buffer(0)]], device float* y [[buffer(1)]],
@@ -1439,7 +1463,7 @@ struct MetalImpl {
     id<MTLComputePipelineState> kv_append_k, attn_split_k, attn_combine_k;
     // ... with earlier positions' keys and values in fp16 (a KV cache kept in fp16), and the rounding to it
     id<MTLComputePipelineState> kv_append_k_h, attn_k_h, attn_split_k_h, round_half_k;
-    id<MTLComputePipelineState> segment_sum_k, edit_k;
+    id<MTLComputePipelineState> segment_sum_k, edit_k, project_gather_k, project_apply_k;
     id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
         block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_delta_k, attn_bwd_dq_k, attn_bwd_dkv_k,
         attn_pattern_k, attn_apply_k, attn_dpattern_k, attn_dscore_k, attn_apply_t_k;
@@ -1538,6 +1562,8 @@ struct MetalImpl {
                 copy_k = make("copy_k");
                 segment_sum_k = make("segment_sum_k");
                 edit_k = make("edit_k");
+                project_gather_k = make("project_gather_k");
+                project_apply_k = make("project_apply_k");
                 kv_append_k = make("kv_append_k");
                 kv_append_k_h = make("kv_append_k_h");
                 round_half_k = make("round_half_k");
@@ -2532,6 +2558,57 @@ struct MetalSeq final : Gpu::SeqBackend {
         const NSUInteger tg = std::min<NSUInteger>(256, g.edit_k.maxTotalThreadsPerThreadgroup);
         [e dispatchThreads:MTLSizeMake(NSUInteger(o.length), NSUInteger(n_rows), 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // c = Q^T (x - t) for each row edited (two multiplies between gathering the spans and writing them back).
+    void encode_op(const S::Project& o, bool) {
+        need(o.x, o.rows * o.width);
+        const int64_t n_rows = o.rows_listed->empty() ? o.rows : std::ssize(*o.rows_listed);
+        if (n_rows == 0) return;
+        const int64_t L = o.length, k = o.k;
+        const uint32_t args[7] = {u32(o.width),        u32(o.offset),
+                                  u32(L),              u32(n_rows),
+                                  u32(o.targets_per),  u32(!o.rows_listed->empty()),
+                                  u32(o.complement)};
+        // Pooled buffers, released once this attempt's command buffers have finished.
+        auto pooled = [&](const void* p, size_t bytes) {
+            id<MTLBuffer> b = g.acquire(std::max<size_t>(bytes, sizeof(float)));
+            if (p && bytes) std::memcpy(b.contents, p, bytes);
+            retired.push_back(b);
+            return b;
+        };
+        id<MTLBuffer> rows = pooled(o.rows_listed->data(), o.rows_listed->size() * sizeof(uint32_t));
+        id<MTLBuffer> t = pooled(o.targets->data(), o.targets->size() * sizeof(float));
+        id<MTLBuffer> Q = pooled(o.basis->data(), o.basis->size() * sizeof(float));
+        id<MTLBuffer> d = pooled(nullptr, static_cast<size_t>(n_rows * L) * sizeof(float));  // then u
+        id<MTLBuffer> c = pooled(nullptr, static_cast<size_t>(n_rows * k) * sizeof(float));
+        auto kernel = [&](id<MTLComputePipelineState> p, id<MTLBuffer> b0, id<MTLBuffer> b3) {
+            id<MTLComputeCommandEncoder> e = compute();
+            [e setComputePipelineState:p];
+            [e setBuffer:b0 offset:0 atIndex:0];
+            [e setBuffer:rows offset:0 atIndex:1];
+            [e setBuffer:t offset:0 atIndex:2];
+            [e setBuffer:b3 offset:0 atIndex:3];
+            [e setBytes:args length:sizeof args atIndex:4];
+            const NSUInteger tg = std::min<NSUInteger>(256, p.maxTotalThreadsPerThreadgroup);
+            [e dispatchThreads:MTLSizeMake(NSUInteger(L), NSUInteger(n_rows), 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        };
+        auto matrix = [](id<MTLBuffer> b, int64_t r, int64_t cols) {
+            MPSMatrixDescriptor* desc = [MPSMatrixDescriptor matrixDescriptorWithRows:r
+                                                                              columns:cols
+                                                                             rowBytes:cols * sizeof(float)
+                                                                             dataType:MPSDataTypeFloat32];
+            return [[MPSMatrix alloc] initWithBuffer:b descriptor:desc];
+        };
+        kernel(g.project_gather_k, slot(o.x).buf, d);
+        end_compute();
+        MPSMatrix* md = matrix(d, n_rows, L);
+        MPSMatrix* mq = matrix(Q, L, k);
+        MPSMatrix* mc = matrix(c, n_rows, k);
+        [mm(n_rows, k, L, false) encodeToCommandBuffer:cmd leftMatrix:md rightMatrix:mq resultMatrix:mc];  // c = d Q
+        [mm(n_rows, L, k, true) encodeToCommandBuffer:cmd leftMatrix:mc rightMatrix:mq resultMatrix:md];   // u = c Q^T
+        kernel(g.project_apply_k, slot(o.x).buf, d);
     }
 
     // y (segments, d) = per segment of T rows of x, the sum of its rows first .. last.

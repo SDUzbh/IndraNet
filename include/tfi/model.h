@@ -58,14 +58,23 @@ using NameFilter = std::function<bool(const std::string& name)>;
 // position, the span offset .. offset + length - 1 of its values in order is edited: hook_z's (H, D), say, has head h
 // at offset h * D, length D (and hook_q, hook_k, hook_v the same). Not for attn.hook_pattern.
 struct Intervention {
-    enum class Op { add, multiply, set };  // value + v, value * v, v
+    // value + v, value * v, v; or project: each position's span x becomes x - P x + P t, P the orthogonal projection
+    // onto the span of `basis`'s columns (or, with `complement`, onto its orthogonal complement) and t the position's
+    // values (none: 0). So with no values the subspace's component is removed (or, with complement, only it is
+    // kept), and with another run's activations as values that component is swapped in from there.
+    enum class Op { add, multiply, set, project };
     Op op = Op::set;
     std::vector<int64_t> rows;  // the positions (negative: from the end), in any order, none twice; empty: every one
     int64_t offset = 0;         // the span's start in each position's values
     int64_t length = 0;         // the span's length; 0: to the end of the position's values
     // v: one value for every entry; or one span's values (length of them) for every position; or a span's for each
-    // position edited, in order (those listed in rows, or every one: positions x length).
+    // position edited, in order (those listed in rows, or every one: positions x length). For project: none, or
+    // one span's, or a span's for each position edited.
     std::vector<float> values;
+    // project: the subspace, (span length, k) row-major with orthonormal columns (as from a QR or SVD; not checked).
+    // Shared, so copies of the intervention (one per pass of a job, say) don't copy it.
+    std::shared_ptr<const std::vector<float>> basis;
+    bool complement = false;  // project: onto the basis's orthogonal complement
 
     static Intervention add(std::vector<float> v);  // every position's values (from the first) + v
     static Intervention scale(float s);             // every value x s
@@ -73,6 +82,11 @@ struct Intervention {
     // for each position edited), or to 0 when values is empty: zero ablation of a head at hook_z.
     static Intervention set_head(int64_t head, int64_t head_dim, std::vector<float> values = {},
                                  std::vector<int64_t> rows = {});
+    // The span from the first value, of basis.size() / k values, of every position (or of `rows`) projected
+    // (Op::project) with `basis` (that many rows, k orthonormal columns) and `targets`: none, one span's, or a span's
+    // for each position edited.
+    static Intervention project(std::vector<float> basis, int64_t k, std::vector<float> targets = {},
+                                bool complement = false, std::vector<int64_t> rows = {});
 };
 
 class Hooks {

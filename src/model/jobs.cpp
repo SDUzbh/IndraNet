@@ -28,11 +28,15 @@ class BatchEdits {
                 throw std::logic_error(std::format("run_job: an intervention at {} outside its pass's rows", name));
             r += offset;
         }
-        const bool per_row = e.length > 0 && std::ssize(e.values) == std::ssize(e.rows) * e.length;
-        if (per_row)
+        // Values for each row edited (or a projection's none) move with its rows.
+        auto row_local = [](const Intervention& i) {
+            return i.length > 0 && (std::ssize(i.values) == std::ssize(i.rows) * i.length ||
+                                    (i.op == Intervention::Op::project && i.values.empty()));
+        };
+        if (row_local(e))
             for (auto& [n, f] : edits_)
-                if (n == name && f.op == e.op && f.offset == e.offset && f.length == e.length &&
-                    std::ssize(f.values) == std::ssize(f.rows) * f.length) {
+                if (n == name && f.op == e.op && f.offset == e.offset && f.length == e.length && row_local(f) &&
+                    f.values.empty() == e.values.empty() && f.basis == e.basis && f.complement == e.complement) {
                     f.rows.insert(f.rows.end(), e.rows.begin(), e.rows.end());
                     f.values.insert(f.values.end(), e.values.begin(), e.values.end());
                     return;

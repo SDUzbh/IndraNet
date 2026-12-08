@@ -136,6 +136,24 @@ void Gpu::Seq::edit(int x, int64_t rows, int64_t width, int op_kind, int64_t off
                         std::make_shared<const std::vector<float>>(std::move(values))});
 }
 
+void Gpu::Seq::project(int x, int64_t rows, int64_t width, int64_t offset, int64_t length,
+                       std::vector<uint32_t> rows_listed, std::shared_ptr<const std::vector<float>> basis,
+                       std::vector<float> targets, int targets_per, bool complement) {
+    if (offset < 0 || length <= 0 || offset + length > width || !basis || basis->empty() ||
+        std::ssize(*basis) % length != 0 || targets_per < 0 || targets_per > 2)
+        throw std::invalid_argument("Gpu::Seq: a bad projection");
+    const int64_t n_rows = rows_listed.empty() ? rows : std::ssize(rows_listed);
+    const int64_t want = targets_per == 0 ? 0 : targets_per == 1 ? length : n_rows * length;
+    if (std::ssize(targets) != want)
+        throw std::invalid_argument("Gpu::Seq: a projection's targets don't match its span");
+    for (uint32_t r : rows_listed)
+        if (r >= rows) throw std::invalid_argument("Gpu::Seq: a projection's row outside the slot");
+    const int64_t k = std::ssize(*basis) / length;
+    ops_.push_back(Project{x, rows, width, offset, length, k, targets_per, complement,
+                           std::make_shared<const std::vector<uint32_t>>(std::move(rows_listed)), std::move(basis),
+                           std::make_shared<const std::vector<float>>(std::move(targets))});
+}
+
 void Gpu::Seq::segment_sum(int x, int y, int64_t segments, int64_t T, int64_t first, int64_t last, int64_t d) {
     if (first < 0 || first > last || last > T) throw std::invalid_argument("Gpu::Seq: segment_sum rows out of range");
     ops_.push_back(SegSum{x, y, segments, T, first, last, d});
@@ -250,6 +268,7 @@ std::vector<int> Gpu::Seq::reads(const Op& op) {
             [](const S::Add& o) { return slots_of({o.a, o.b}); },
             [](const S::Copy& o) { return slots_of({o.x}); },
             [](const S::Edit& o) { return slots_of({o.x}); },
+            [](const S::Project& o) { return slots_of({o.x}); },
             [](const S::KvAppend& o) { return slots_of({o.src}); },
             [](const S::RoundHalf& o) { return slots_of({o.x}); },
             [](const S::SegSum& o) { return slots_of({o.x}); },
@@ -282,6 +301,7 @@ std::vector<int> Gpu::Seq::writes(const Op& op) {
                           [](const S::Add& o) { return slots_of({o.out}); },
                           [](const S::Copy& o) { return slots_of({o.y}); },
                           [](const S::Edit& o) { return slots_of({o.x}); },
+                          [](const S::Project& o) { return slots_of({o.x}); },
                           [](const S::KvAppend& o) { return slots_of({o.dst}); },
                           [](const S::RoundHalf& o) { return slots_of({o.x}); },
                           [](const S::SegSum& o) { return slots_of({o.y}); },

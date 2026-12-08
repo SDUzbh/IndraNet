@@ -1,6 +1,10 @@
 // Unit tests, group "analysis": the analysis tools: lens, attribution, patching, ablation, circuits.
 #include "tests.h"
 
+#include <mutex>
+
+#include "model/jobs.h"  // internal: the job executor
+
 void test_cache_and_hooks(const std::string& name, const Model& m) {
     const Tokens t = seq(10, 3);
     ActivationCache cache;
@@ -1837,6 +1841,177 @@ void test_runtime_interface() {
         CHECK(Sampler(g).greedy());
     }
 }
+// Projections (Intervention::project) = the same made by hook functions: removing a subspace, keeping it, swapping
+// another run's component in (per-row targets of listed rows), a head's span at hook_z; on the CPU and the GPU (one
+// pass, a KV cache, stacked passes of a job whose projections merge); bad ones refused.
+void test_projections(const Model& m) {
+    const HalfTolerance half_tolerance(m);
+    const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, T = 9, k = std::min<int64_t>(5, d);
+    const int64_t H0 = m.layer_cfg(0).n_heads, D0 = m.layer_cfg(0).head_dim(), kh = std::min<int64_t>(3, D0);
+    const Tokens t = seq(T, 83), other = seq(T, 84);
+    // Orthonormal columns (n, k) by Gram-Schmidt of fixed pseudo-random ones.
+    auto basis = [](int64_t n, int64_t cols, uint64_t seed) {
+        std::mt19937_64 rng(seed);
+        std::normal_distribution<double> nd;
+        std::vector<double> Q(static_cast<size_t>(n * cols));
+        for (double& v : Q) v = nd(rng);
+        auto q = [&](int64_t i, int64_t a) -> double& { return Q[static_cast<size_t>(i * cols + a)]; };
+        for (int64_t a = 0; a < cols; ++a) {
+            for (int pass = 0; pass < 2; ++pass)
+                for (int64_t b = 0; b < a; ++b) {
+                    double dot = 0;
+                    for (int64_t i = 0; i < n; ++i) dot += q(i, a) * q(i, b);
+                    for (int64_t i = 0; i < n; ++i) q(i, a) -= dot * q(i, b);
+                }
+            double norm = 0;
+            for (int64_t i = 0; i < n; ++i) norm += q(i, a) * q(i, a);
+            for (int64_t i = 0; i < n; ++i) q(i, a) /= std::sqrt(norm);
+        }
+        return std::vector<float>(Q.begin(), Q.end());
+    };
+    const std::vector<float> Q = basis(d, k, 7), Qh = basis(D0, kh, 8);
+    // x - P x + P t at values offset .. offset + n - 1 of a row (P onto Q's span, or its complement).
+    auto project = [](float* x, const float* tv, const std::vector<float>& B, int64_t n, bool complement) {
+        const int64_t cols = std::ssize(B) / n;
+        auto b = [&](int64_t i, int64_t a) { return double(B[static_cast<size_t>(i * cols + a)]); };
+        std::vector<double> c(static_cast<size_t>(cols), 0.0);
+        for (int64_t i = 0; i < n; ++i)
+            for (int64_t a = 0; a < cols; ++a) c[static_cast<size_t>(a)] += b(i, a) * (x[i] - (tv ? tv[i] : 0.f));
+        for (int64_t i = 0; i < n; ++i) {
+            double u = 0;
+            for (int64_t a = 0; a < cols; ++a) u += b(i, a) * c[static_cast<size_t>(a)];
+            x[i] = complement ? float((tv ? tv[i] : 0.f) + u) : float(x[i] - u);
+        }
+    };
+    const Device dev = device();
+    set_device(Device::Cpu);
+    ActivationCache donor;
+    m.run_with_cache(other, donor);
+    set_device(dev);
+    const std::string mid = std::format("blocks.{}.hook_resid_post", L / 2);
+    const std::vector<int64_t> swapped = {T - 1, 2};  // listed out of order
+    std::vector<float> targets;
+    for (int64_t r : swapped) {
+        const float* from = donor.at(mid).ptr() + r * d;
+        targets.insert(targets.end(), from, from + d);
+    }
+    Hooks edits, fns;
+    edits.add_intervention("blocks.0.hook_resid_post", Intervention::project(Q, k));  // remove
+    fns.add("blocks.0.hook_resid_post", [&](const std::string&, Tensor& a) {
+        for (int64_t r = 0; r < T; ++r) project(a.ptr() + r * d, nullptr, Q, d, false);
+    });
+    edits.add_intervention(mid, Intervention::project(Q, k, targets, true, swapped));  // swap the complement in
+    fns.add(mid, [&](const std::string&, Tensor& a) {
+        for (size_t i = 0; i < swapped.size(); ++i)
+            project(a.ptr() + swapped[i] * d, targets.data() + i * static_cast<size_t>(d), Q, d, true);
+    });
+    Intervention head = Intervention::project(Qh, kh, {}, true, {1, 3});  // keep a subspace of the last head
+    head.offset = (H0 - 1) * D0;
+    edits.add_intervention("blocks.0.attn.hook_z", head);
+    fns.add("blocks.0.attn.hook_z", [&](const std::string&, Tensor& z) {  // (T, H, D)
+        for (int64_t r : {1, 3}) project(z.ptr() + (r * H0 + H0 - 1) * D0, nullptr, Qh, D0, true);
+    });
+
+    set_device(Device::Cpu);
+    const Tensor want = m.forward(t, &fns);
+    check_close(m.forward(t, &edits), want);
+    CHECK(max_abs_diff(m.forward(t), want) > 0.f);
+    {  // after removal, Q^T x = 0 at that hook
+        ActivationCache after;
+        Hooks h;
+        h.add_intervention("blocks.0.hook_resid_post", Intervention::project(Q, k));
+        h.add_store([](const std::string& n) { return n == "blocks.0.hook_resid_post"; }, after);
+        m.forward(t, &h);
+        const Tensor& a = after.at("blocks.0.hook_resid_post");
+        double worst = 0, scale = 0;
+        for (int64_t r = 0; r < T; ++r)
+            for (int64_t c = 0; c < k; ++c) {
+                double dot = 0;
+                for (int64_t i = 0; i < d; ++i) {
+                    dot += double(Q[static_cast<size_t>(i * k + c)]) * a.data[static_cast<size_t>(r * d + i)];
+                    scale = std::max(scale, std::fabs(double(a.data[static_cast<size_t>(r * d + i)])));
+                }
+                worst = std::max(worst, std::fabs(dot));
+            }
+        CHECK(worst <= 1e-5 * std::max(1.0, scale));
+    }
+    {  // a KV cache: the same as one pass
+        KVCache c1, c2;
+        check_close(m.forward_cached(t, c1, &edits), m.forward_cached(t, c2, &fns));
+    }
+    // Refused: a basis that doesn't fill whole rows of the span, targets that fit no layout.
+    auto refused = [&](Intervention e) {
+        Hooks h;
+        h.add_intervention("blocks.0.hook_resid_pre", std::move(e));
+        CHECK_THROWS(m.forward(t, &h));
+    };
+    Intervention bad = Intervention::project(Q, k);
+    bad.length = d - 1;
+    refused(bad);
+    refused(Intervention::project(Q, k, std::vector<float>(static_cast<size_t>(d + 1), 0.f)));
+    refused(Intervention::project(Q, k, std::vector<float>(static_cast<size_t>(2 * d), 0.f), false, {0, 1, 2}));
+    CHECK_THROWS(Intervention::project(Q, k + 1));
+    set_device(dev);
+
+    if (!m.gpu()) return;
+    detail::set_gpu_min_rows(1);
+    detail::set_gpu_min_work(1);
+    for (bool resident : {true, false}) {
+        detail::set_gpu_resident(resident);
+        check_close(m.forward(t, &edits), want);
+    }
+    detail::set_gpu_resident(true);
+    {
+        KVCache c1;
+        check_close(m.forward_cached(t, c1, &edits), want);
+    }
+    // A job of three passes of the prompt from layer 0, each with its own per-row swap (one basis), which merge:
+    // their last logits = each pass alone on the CPU.
+    {
+        ActivationCache cache;
+        m.run_with_cache(t, cache);
+        const Intervention one = Intervention::project(Q, k, targets, true, swapped);
+        detail::Job job;
+        job.items = {{0, 1, 2}};
+        job.rows = [&](int64_t, int64_t) { return T; };
+        job.pass = [&](int64_t, int64_t item) {
+            detail::JobPass p;
+            p.len = T;
+            p.input = cache.at("blocks.0.hook_resid_pre").ptr();
+            if (item != 1) {  // the middle one unedited
+                Intervention e = one;  // shares the basis
+                p.edits.emplace_back(mid, std::move(e));
+            }
+            return p;
+        };
+        std::vector<Tensor> got(3);
+        std::mutex mu;
+        job.output = detail::JobOutput::last_logits;
+        detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
+            std::scoped_lock lock(mu);
+            for (int64_t s = 0; s < b.size(); ++s) {
+                const int64_t V = out.shape[1];
+                got[static_cast<size_t>(b.item(s))] =
+                    Tensor({1, V}, std::vector<float>(out.ptr() + s * V, out.ptr() + (s + 1) * V));
+            }
+        });
+        Hooks single;
+        single.add_intervention(mid, one);
+        set_device(Device::Cpu);
+        const Tensor plain = m.forward(t), edited = m.forward(t, &single);
+        set_device(dev);
+        const int64_t V = plain.shape[1];
+        auto last = [&](const Tensor& x) {
+            return Tensor({1, V}, std::vector<float>(x.ptr() + (T - 1) * V, x.ptr() + T * V));
+        };
+        check_close(got[0], last(edited));
+        check_close(got[1], last(plain));
+        check_close(got[2], last(edited));
+    }
+    detail::set_gpu_min_rows(0);
+    detail::set_gpu_min_work(0);
+}
+
 // Interventions (Hooks::add_intervention) = the same edits made by hook functions, on the CPU exactly, on the GPU
 // (one pass, stacked passes, a KV cache) to rounding; captures before and after an edit at the same hook point see
 // it before and after; bad interventions are refused.

@@ -40,6 +40,8 @@ Tensor edited = m.forward(t, &hooks);
 Hooks steer;                                                 // declarative interventions: add, multiply or set a span
 steer.add_intervention("blocks.6.hook_resid_post", Intervention::add(direction));   // of each position's values
 steer.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(3, d_head)); // (zero ablation of head 3)
+steer.add_intervention("blocks.9.hook_resid_post", Intervention::project(Q, k));  // or project it: x - Q Q^T x, Q
+// (d, k) orthonormal; with targets t, x - P x + P t (another run's component swapped in), complement: P = I - Q Q^T
 Tensor steered = m.forward(t, &steer);                       // on the GPU these run as ops: no copy to the host
 ActivationCache store;                                       // captures with no hook function: also kept on the
 steer.add_store([](const std::string& n) { return n.ends_with("hook_z"); }, store);  // GPU until handed over
@@ -129,6 +131,10 @@ def knock_out(z, name):                    # a hook gets a copy of the activatio
 logits = m.forward(t, hooks={"blocks.15.attn.hook_z": knock_out})
 logits = m.forward(t, hooks={"blocks.15.attn.hook_z": tfi.Intervention.set_head(7, d_head),  # the same as ops,
                              "blocks.6.hook_resid_post": tfi.Intervention.add(direction)})    # faster on the GPU
+Q, _ = np.linalg.qr(directions)            # (d_model, k): a subspace's orthonormal basis
+logits = m.forward(t, hooks={"blocks.9.hook_resid_post": tfi.Intervention.project(Q)})   # its component removed
+swap = tfi.Intervention.project(Q, targets=other[[-1]], complement=True, rows=[-1])  # the last position's part off
+logits = m.forward(t, hooks={"blocks.9.hook_resid_post": swap})   # the subspace from another run's (other: its cache)
 
 mary, john = m.tokenize(" Mary", False)[0], m.tokenize(" John", False)[0]
 dla = tfi.direct_logit_attribution(m, t, pos=-1, target=mary, other=john)     # labels, values, sum, actual

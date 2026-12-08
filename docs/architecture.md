@@ -121,7 +121,8 @@ backward pass. The unit tests hold the two to each other (see [testing.md](testi
 Hooks reach a GPU pass in two ways. Captures with no hook function (`Hooks::add_store`, `run_with_cache`) and
 declarative interventions (`Hooks::add_intervention`) become ops of the pass (`Hooks::device_steps`): a capture is
 a copy into a capture slot, handed to the store after the run on another thread while the next layer runs; an
-intervention is the backend's `edit` op. The store's memory is reused (core/buffers.h): a cache passed again is
+intervention is the backend's `edit` op, or its `project` op for a projection (`Intervention::Op::project`: the
+rows' spans gathered, c = Qᵀ(x − t) and Q c by two fp32 multiplies, written back). The store's memory is reused (core/buffers.h): a cache passed again is
 refilled in its entries' memory, and memory given back (`tfi::recycle`; the Python bindings give back the arrays of
 activations once dropped) is kept mapped, up to `memory.capture_pool_bytes`, for the next captures of its size. A hook function instead ends the run at its hook point, reads the
 activation to the host and uploads what the function leaves, which costs a round trip per hook point (and on a

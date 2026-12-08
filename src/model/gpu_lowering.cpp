@@ -310,8 +310,16 @@ struct GpuBlocks {
                 }
                 const Intervention& e = *st.edit;
                 const detail::ResolvedEdit r = detail::resolve_edit(e, name, R, width);
-                s.edit(cur, R, width, static_cast<int>(e.op), e.offset, r.length,
-                       std::vector<uint32_t>(r.rows.begin(), r.rows.end()), e.values, static_cast<int>(r.values));
+                std::vector<uint32_t> listed(r.rows.begin(), r.rows.end());
+                if (e.op == Intervention::Op::project) {
+                    using V = detail::ResolvedEdit;
+                    const int per = r.values == V::none ? 0 : r.values == V::span ? 1 : 2;
+                    s.project(cur, R, width, e.offset, r.length, std::move(listed), e.basis, e.values, per,
+                              e.complement);
+                }
+                else
+                    s.edit(cur, R, width, static_cast<int>(e.op), e.offset, r.length, std::move(listed), e.values,
+                           static_cast<int>(r.values));
                 ++k;
             }
             return cur;

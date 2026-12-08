@@ -98,6 +98,8 @@ int main(int argc, char** argv) {
             [&] { test_run_batch(m); });
         run("analysis", "interventions = hook functions, CPU and GPU; captures around them; bad ones refused: " + name,
             [&] { test_interventions(m); });
+        run("analysis", "projections = hook functions, CPU and GPU, merged in a job; bad ones refused: " + name,
+            [&] { test_projections(m); });
         run("analysis", "generate_batch = generate on each, per-sequence hooks, traces: " + name,
             [&] { test_generate_batch(m); });
         run("analysis", "generate: greedy = argmax, stops, hooks, sampling: " + name, [&] { test_generate(m); });

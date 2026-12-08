@@ -30,7 +30,8 @@ struct JobPass {
     Tensor own{};
     // Its interventions, by hook name, rows counted from its own first row (none negative; empty: every row of the
     // pass). Those of a batch's passes at one hook point with the same op and span (offset, and a length > 0) and a
-    // span's values for each row edited merge into one.
+    // span's values for each row edited (or projections with no values) merge into one; projections when they
+    // share their basis too (the same Intervention::basis).
     std::vector<std::pair<std::string, Intervention>> edits{};
 };
 

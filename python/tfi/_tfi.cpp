@@ -392,10 +392,11 @@ NB_MODULE(_tfi, mod) {
     nb::class_<Intervention>(
         mod, "Intervention",
         "An edit the pass makes itself, given in hooks= in place of a function: on the GPU it runs there without "
-        "stopping the pass. op: 'add', 'multiply' or 'set'. Positions are the activation's rows (hook_q, hook_k, "
-        "hook_v: its second dimension); rows lists some (negative from the end), or all when None. In each, the "
-        "values offset .. offset + length - 1 (length 0: to the end; hook_z's head h is offset h * d_head) are "
-        "edited with values: one number, one span's values, or a span's for each position edited (flattened).")
+        "stopping the pass. op: 'add', 'multiply' or 'set' ('project': Intervention.project). Positions are the "
+        "activation's rows (hook_q, hook_k, hook_v: its second dimension); rows lists some (negative from the end), "
+        "or all when None. In each, the values offset .. offset + length - 1 (length 0: to the end; hook_z's head h "
+        "is offset h * d_head) are edited with values: one number, one span's values, or a span's for each position "
+        "edited (flattened).")
         .def(
             "__init__",
             [float_values](Intervention* e, const std::string& op, nb::handle values,
@@ -425,11 +426,39 @@ NB_MODULE(_tfi, mod) {
             },
             "head"_a, "head_dim"_a, "values"_a = nb::none(), "rows"_a = nb::none(),
             "Head `head` of every position (or of rows) set to values, or to 0 without: zero ablation at hook_z.")
+        .def_static(
+            "project",
+            [float_values](nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> basis,
+                           std::optional<nb::handle> targets, bool complement, std::optional<std::vector<int64_t>> rows,
+                           int64_t offset) {
+                const int64_t n = static_cast<int64_t>(basis.shape(0)), k = static_cast<int64_t>(basis.shape(1));
+                if (n == 0 || k == 0) throw std::invalid_argument("Intervention.project: an empty basis");
+                Intervention e = Intervention::project(
+                    std::vector<float>(basis.data(), basis.data() + n * k), k,
+                    targets && !targets->is_none() ? float_values(*targets) : std::vector<float>{}, complement,
+                    rows.value_or(std::vector<int64_t>{}));
+                e.offset = offset;
+                return e;
+            },
+            "basis"_a, "targets"_a = nb::none(), "complement"_a = false, "rows"_a = nb::none(), "offset"_a = 0,
+            "Each position's span x (from offset, basis.shape[0] values) becomes x - P x + P t: P projects onto the "
+            "span of basis's columns ((n, k), orthonormal, e.g. from np.linalg.qr or svd; not checked), or with "
+            "complement onto its orthogonal complement. t (targets): none (0), one span, or a span for each position "
+            "edited ((positions, n), e.g. another run's activations). Without targets the subspace is removed (with "
+            "complement: only it is kept); with another run's activations its component is swapped in.")
         .def_prop_ro("op",
                      [](const Intervention& e) {
                          return e.op == Intervention::Op::add        ? "add"
                                 : e.op == Intervention::Op::multiply ? "multiply"
+                                : e.op == Intervention::Op::project  ? "project"
                                                                      : "set";
+                     })
+        .def_ro("complement", &Intervention::complement)
+        .def_prop_ro("basis",
+                     [](const Intervention& e) -> nb::object {
+                         if (!e.basis || e.length <= 0) return nb::none();
+                         const size_t k = e.basis->size() / static_cast<size_t>(e.length);
+                         return to_numpy(std::vector<float>(*e.basis), {static_cast<size_t>(e.length), k});
                      })
         .def_ro("rows", &Intervention::rows)
         .def_ro("offset", &Intervention::offset)
