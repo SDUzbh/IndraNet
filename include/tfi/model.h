@@ -337,7 +337,22 @@ class Model {
     // tokens[i], in the order given; none: no logits, (0, vocab)), or as last_only says when pick is null.
     std::vector<Tensor> forward_cached(const std::vector<Tokens>& tokens, KVBatch& batch, const Hooks* hooks,
                                        bool last_only, const std::vector<std::vector<int64_t>>* pick,
-                                       const std::vector<const Hooks*>* per_sequence = nullptr) const;
+                                       const std::vector<const Hooks*>* per_sequence = nullptr,
+                                       const std::vector<int64_t>* prefix_of = nullptr) const;
+    // Suffixes run after sequences of `batch`, in one stacked pass, the batch left as it was: suffixes[j] continues
+    // sequence prefix_of[j] (several suffixes may continue one sequence), its rows at that sequence's positions on,
+    // attention reading the sequence's keys and values and the suffix's own. Each suffix's logits are what
+    // forward_cached would give continuing the sequence alone (empty suffix: an empty tensor), rows as last_only or
+    // pick (per suffix) say; hooks, and per_suffix's own (one per suffix, or empty), see only the suffixes' rows, at
+    // their positions (masks and Hooks::add_pattern_rows take positions in the sequence, prefix included). The
+    // prefix's work is done once (forward_cached, e.g. with no logits), the suffixes many times: patches, cuts and
+    // captures at the last rows, each costing its own rows only. On the GPU as forward_cached, reading the batch's
+    // copy there (one is made if none, held with the batch, as are the pass's working buffers). Not from two
+    // threads at once on one batch.
+    std::vector<Tensor> forward_after(const std::vector<Tokens>& suffixes, const std::vector<int64_t>& prefix_of,
+                                      KVBatch& batch, const Hooks* hooks = nullptr, bool last_only = false,
+                                      const std::vector<std::vector<int64_t>>* pick = nullptr,
+                                      const std::vector<const Hooks*>* per_suffix = nullptr) const;
     // Internal, for speculative decoding: position `pos` (< cache.size()) computed again from block `layer`
     // on, `resid` (1, d_model) being its input to that block (what blocks.<layer>.hook_resid_pre sees).
     // Blocks before `layer` keep the keys and values the cache has at `pos`; later blocks get new ones

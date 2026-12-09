@@ -643,6 +643,34 @@ def test_run_batch_patterns(tfi, tmp_path):
     assert np.all(acts[0][names[0]][:, 1, 0:2] == 0)  # the mask: the last query to keys 0, 1
 
 
+def test_run_batch_suffixes(tfi, tmp_path):
+    """prefill + run_batch(prefix=): each suffix's results = its whole prompt's, its own hooks too; the batch kept."""
+    _, path = exported(tmp_path, n_kv_heads=2)
+    m = tfi.Model.load(str(path))
+    prefixes = [TOKENS, [3, 8, 1, 5, 2]]
+    pc = m.prefill(prefixes)
+    assert len(pc) == 2 and pc.lengths == [len(TOKENS), 5]
+    keys = pc.keys(1, 0).copy()
+    suffixes, of = [[6], [9, 4], [7]], [0, 0, 1]
+    whole = [prefixes[i] + s for s, i in zip(suffixes, of)]
+    names = ["blocks.1.attn.hook_pattern", "blocks.1.hook_resid_post"]
+    hooks = [{"blocks.1.attn.hook_pattern": tfi.Intervention.mask([(len(whole[0]) - 1, len(whole[0]), 0, 2)])},
+             None, {"blocks.0.hook_resid_post": tfi.Intervention("add", [0.5] * m.d_model, rows=[-1])}]
+    want_l, want_a = m.run_batch(whole, names=names, rows="last", hooks=hooks)
+    got_l, got_a = m.run_batch(suffixes, names=names, rows="last", hooks=hooks, prefix=pc, prefix_of=of)
+    for w, g, wa, ga in zip(want_l, got_l, want_a, got_a):
+        np.testing.assert_allclose(g, w, rtol=1e-4, atol=1e-5)
+        for n in names:
+            assert ga[n].shape == wa[n].shape
+            np.testing.assert_allclose(ga[n], wa[n], rtol=1e-4, atol=1e-6)
+    assert pc.lengths == [len(TOKENS), 5]
+    np.testing.assert_array_equal(pc.keys(1, 0), keys)
+    one = m.run_batch([[6], [7]], prefix=pc)  # prefix_of defaults to one prefix per prompt
+    np.testing.assert_allclose(one[0][1], m.run_batch([prefixes[1] + [7]])[0][0], rtol=1e-4, atol=1e-5)
+    with pytest.raises(ValueError):
+        m.run_batch(suffixes, prefix=pc)  # three suffixes, two prefixes, no prefix_of
+
+
 def test_generate_batch(tfi, tmp_path):
     """generate_batch: sequence i = generate() with seed + i; hooks per sequence or for all; captures see each
     sequence's own rows; traces per sequence."""

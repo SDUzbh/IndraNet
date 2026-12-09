@@ -41,6 +41,11 @@ struct BatchOptions {
     // Rows per pass; 0: the setting batching.max_rows (with every row's logits, fewer: batching.logits_bytes). A
     // longer prompt runs alone.
     int64_t max_rows = 0;
+    // Prompts as suffixes (Model::forward_after): prompt i continues sequence prefix_of[i] of `prefix` (e.g. from
+    // prefill), at its positions on, the batch left as it was. Positions and rows count in the suffix; hook_pattern's
+    // keys and the positions of masks and other hooks are the sequence's, prefix included.
+    KVBatch* prefix = nullptr;
+    std::vector<int64_t> prefix_of;
 };
 
 struct BatchResult {
@@ -48,8 +53,13 @@ struct BatchResult {
     std::vector<ActivationCache> activations;  // per prompt: each captured hook point at the rows kept
 };
 
-// The prompts' logits and activations, each prompt in its own position 0.., stacked into as few passes as
-// max_rows allows (in order). A prompt may not be empty.
+// The prompts' logits and activations, each prompt in its own position 0.. (or after its prefix), stacked into as
+// few passes as max_rows allows (in order). A prompt may not be empty.
 BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const BatchOptions& opt = {});
+
+// Every prompt's keys and values, run in as few stacked passes as max_rows allows (0: the setting batching.max_rows),
+// no logits: prefixes for run_batch's suffixes (BatchOptions::prefix). On the GPU, the batch keeps its copy there,
+// each prompt's region its own size.
+KVBatch prefill(const Model& m, const std::vector<Tokens>& prompts, int64_t max_rows = 0);
 
 }  // namespace tfi

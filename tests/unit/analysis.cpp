@@ -2091,6 +2091,89 @@ void test_pattern_rows(const Model& m) {
     CHECK_THROWS(bad.add_pattern_rows(is_pattern, {-1}, [](const std::string&, Tensor&) {}));
 }
 
+// Suffixes after prefixes (prefill, run_batch with a prefix, Model::forward_after) = the whole prompts' passes: several
+// suffixes of 1-3 tokens after each of three prefixes, each with its own interventions (a set at its last row, a mask
+// of prefix keys) and captures at its last row (hook_resid_post, hook_pattern over every key); on the CPU and the
+// GPU, the prefixes there or not. The batch is left as it was; bad ones refused.
+void test_suffixes(const Model& m) {
+    const HalfTolerance half_tolerance(m);
+    const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, V = m.cfg().vocab_size;
+    const std::vector<Tokens> prefixes = {seq(9, 91, V), seq(4, 92, V), seq(12, 93, V)};
+    const std::vector<Tokens> suffixes = {seq(1, 94, V), seq(3, 95, V), seq(2, 96, V), seq(1, 97, V), seq(1, 98, V)};
+    const std::vector<int64_t> of = {0, 0, 2, 1, 2};
+    const std::string resid = std::format("blocks.{}.hook_resid_post", L - 1);
+    const std::string pattern = std::format("blocks.{}.attn.hook_pattern", L - 1);
+    std::vector<Tokens> whole;
+    std::vector<Hooks> own(suffixes.size());
+    std::vector<float> v(static_cast<size_t>(d));
+    for (int64_t j = 0; j < d; ++j) v[static_cast<size_t>(j)] = 0.1f * static_cast<float>(j % 7) - 0.3f;
+    for (size_t i = 0; i < suffixes.size(); ++i) {
+        Tokens t = prefixes[static_cast<size_t>(of[i])];
+        t.insert(t.end(), suffixes[i].begin(), suffixes[i].end());
+        whole.push_back(t);
+        if (i % 2 == 0) {  // the suffix's last row set to v
+            Intervention e;
+            e.op = Intervention::Op::set;
+            e.values = v;
+            e.rows = {-1};
+            own[i].add_intervention("blocks.0.hook_resid_post", e);
+        }
+        if (i != 3) own[i].add_intervention(pattern, Intervention::mask({{std::ssize(t) - 1, std::ssize(t), 1, 3}}));
+    }
+    std::vector<const Hooks*> hooks;
+    for (const Hooks& h : own) hooks.push_back(&h);
+    auto wanted = [&](const std::string& n) { return n == resid || n == pattern; };
+    auto check = [&] {
+        BatchOptions o;  // the whole prompts
+        o.capture = wanted;
+        o.capture_rows = BatchRows::last;
+        o.prompt_hooks = hooks;
+        const BatchResult ref = run_batch(m, whole, o);
+        KVBatch pc = prefill(m, prefixes);
+        std::vector<Tensor> keys_before;
+        for (int64_t i = 0; i < pc.size(); ++i) keys_before.push_back(pc[i].keys(L - 1));
+        o.prefix = &pc;
+        o.prefix_of = of;
+        const BatchResult got = run_batch(m, suffixes, o);
+        for (size_t i = 0; i < suffixes.size(); ++i) {
+            check_close(got.logits[i], ref.logits[i]);
+            check_close(got.activations[i].at(resid), ref.activations[i].at(resid));
+            check_close(got.activations[i].at(pattern), ref.activations[i].at(pattern));  // (H, 1, prefix + suffix)
+        }
+        // Every row's logits, through forward_after itself; the batch as it was.
+        const std::vector<Tensor> rows = m.forward_after(suffixes, of, pc, nullptr, false, nullptr, &hooks);
+        for (size_t i = 0; i < suffixes.size(); ++i) {
+            const int64_t P = std::ssize(prefixes[static_cast<size_t>(of[i])]), T = std::ssize(whole[i]);
+            CHECK(rows[i].shape[0] == T - P);
+            check_close(rows[i], ::rows(m.forward(whole[i], &own[i]), P, T));
+        }
+        for (int64_t i = 0; i < pc.size(); ++i) {
+            CHECK(pc[i].size() == std::ssize(prefixes[static_cast<size_t>(i)]));
+            check_close(pc[i].keys(L - 1), keys_before[static_cast<size_t>(i)]);
+        }
+        // Bad: a prefix out of range, too few prefixes named, prefix_of without a prefix.
+        BatchOptions bad = o;
+        bad.prefix_of = {0, 0, 3, 1, 2};
+        CHECK_THROWS(run_batch(m, suffixes, bad));
+        bad.prefix_of = {0, 1};
+        CHECK_THROWS(run_batch(m, suffixes, bad));
+        bad.prefix = nullptr;
+        bad.prefix_of = of;
+        CHECK_THROWS(run_batch(m, suffixes, bad));
+    };
+    const Device dev = device();
+    set_device(Device::Cpu);
+    check();
+    set_device(dev);
+    if (m.gpu()) {
+        detail::set_gpu_min_rows(1);
+        detail::set_gpu_min_work(1);
+        check();
+        detail::set_gpu_min_rows(0);
+        detail::set_gpu_min_work(0);
+    }
+}
+
 // Projections (Intervention::project) = the same made by hook functions: removing a subspace, keeping it, swapping
 // another run's component in (per-row targets of listed rows), a head's span at hook_z; on the CPU and the GPU (one
 // pass, a KV cache, stacked passes of a job whose projections merge); bad ones refused.

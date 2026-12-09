@@ -2173,18 +2173,32 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     return forward_cached(tokens, kb, hooks, last_only, nullptr, &per_sequence);
 }
 
+std::vector<Tensor> Model::forward_after(const std::vector<Tokens>& suffixes, const std::vector<int64_t>& prefix_of,
+                                         KVBatch& batch, const Hooks* hooks, bool last_only,
+                                         const std::vector<std::vector<int64_t>>* pick,
+                                         const std::vector<const Hooks*>* per_suffix) const {
+    return forward_cached(suffixes, batch, hooks, last_only, pick, per_suffix, &prefix_of);
+}
+
 std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* shared,
                                           bool last_only, const std::vector<std::vector<int64_t>>* pick,
-                                          const std::vector<const Hooks*>* per_sequence) const {
+                                          const std::vector<const Hooks*>* per_sequence,
+                                          const std::vector<int64_t>* prefix_of) const {
     const int64_t L = cfg_.n_layers, n_seq = kb.size();
-    if (per_sequence && !per_sequence->empty() && std::ssize(*per_sequence) != n_seq)
+    // Token lists: one per sequence, or (prefix_of: forward_after) one per suffix, each after a sequence's positions.
+    const int64_t n_in = prefix_of ? std::ssize(*prefix_of) : n_seq;
+    const char* what = prefix_of ? "suffixes" : "a batch of";
+    if (per_sequence && !per_sequence->empty() && std::ssize(*per_sequence) != n_in)
         throw std::invalid_argument(
-            std::format("forward_cached: {} sequences' hooks for a batch of {}", per_sequence->size(), n_seq));
-    if (pick && std::ssize(*pick) != n_seq)
-        throw std::invalid_argument(std::format("forward_cached: {} row lists for a batch of {}", pick->size(), n_seq));
-    if (std::ssize(tokens) != n_seq)
-        throw std::invalid_argument(
-            std::format("forward_cached: {} token lists for a batch of {}", tokens.size(), n_seq));
+            std::format("forward_cached: {} sequences' hooks for {} {}", per_sequence->size(), what, n_in));
+    if (pick && std::ssize(*pick) != n_in)
+        throw std::invalid_argument(std::format("forward_cached: {} row lists for {} {}", pick->size(), what, n_in));
+    if (std::ssize(tokens) != n_in)
+        throw std::invalid_argument(std::format("forward_cached: {} token lists for {} {}", tokens.size(), what, n_in));
+    for (int64_t i = 0; prefix_of && i < n_in; ++i)
+        if ((*prefix_of)[static_cast<size_t>(i)] < 0 || (*prefix_of)[static_cast<size_t>(i)] >= n_seq)
+            throw std::invalid_argument(std::format("forward_after: suffix {} after sequence {} of a batch of {}", i,
+                                                    (*prefix_of)[static_cast<size_t>(i)], n_seq));
     std::vector<const Hooks*> all_hooks{shared};
     if (per_sequence) all_hooks.insert(all_hooks.end(), per_sequence->begin(), per_sequence->end());
     for (const Hooks* h : all_hooks)
@@ -2192,13 +2206,16 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
             if (h->matches_unmasked(layer_prefix(l) + "attn.hook_pattern"))
                 throw std::invalid_argument("forward_cached: hook_pattern takes only masks (Intervention::mask) in a "
                                             "batched pass (each sequence has its own)");
-    // The sequences given tokens, as the batch's segments, rows stacked in order.
-    std::vector<int64_t> seq_of;
+    // The token lists given tokens, as the batch's segments, rows stacked in order: seq_of, the list's index;
+    // cache_of, the sequence it continues.
+    std::vector<int64_t> seq_of, cache_of;
     detail::RowBatch rb;
+    rb.append = !prefix_of;
     Tokens all;
     std::vector<int64_t> positions;
-    for (int64_t i = 0; i < n_seq; ++i) {
-        if (tokens[i].empty()) continue;
+    for (int64_t j = 0; j < n_in; ++j) {
+        if (tokens[j].empty()) continue;
+        const int64_t i = prefix_of ? (*prefix_of)[static_cast<size_t>(j)] : j;
         const KVCache& c = kb.caches_[i];
         if (c.len_) {
             bool ok = std::ssize(c.k_) == L;
@@ -2206,13 +2223,14 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
                 ok = c.k_[l].H == layer_cfgs_[l].kv_heads() && c.k_[l].D == layer_cfgs_[l].head_dim();
             if (!ok) throw std::invalid_argument("forward_cached: the batch holds another model's keys and values");
         }
-        const int64_t T = std::ssize(tokens[i]);
-        seq_of.push_back(i);
+        const int64_t T = std::ssize(tokens[j]);
+        seq_of.push_back(j);
+        cache_of.push_back(i);
         rb.add(c.len_, T);
-        all.insert(all.end(), tokens[i].begin(), tokens[i].end());
+        all.insert(all.end(), tokens[j].begin(), tokens[j].end());
         for (int64_t t = 0; t < T; ++t) positions.push_back(c.len_ + t);
     }
-    std::vector<Tensor> out(static_cast<size_t>(n_seq));
+    std::vector<Tensor> out(static_cast<size_t>(n_in));
     if (seq_of.empty()) return out;
     const int64_t S = std::ssize(seq_of), R = rb.rows();
     // The pass's hooks: the shared ones, then each sequence's own on its rows.
@@ -2244,7 +2262,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     }
     const bool some_rows = pick || last_only;
     const bool half = format_ == WeightFormat::fp16;  // as for one cache
-    for (int64_t i : seq_of) {
+    for (int64_t i : cache_of) {
         KVCache& c = kb.caches_[i];
         if ((c.len_ || !c.k_.empty()) && c.half_ != half)
             throw std::invalid_argument(
@@ -2260,7 +2278,8 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         // Each sequence's region holds what it will (KVBatch::reserve), or what it needs now and room to grow.
         std::vector<int64_t> need(static_cast<size_t>(n_seq));
         for (int64_t i = 0; i < n_seq; ++i) need[static_cast<size_t>(i)] = kb.caches_[static_cast<size_t>(i)].len_;
-        for (int64_t sg = 0; sg < S; ++sg) need[static_cast<size_t>(seq_of[sg])] = rb.start[sg] + rb.len[sg];
+        for (int64_t sg = 0; sg < S && !prefix_of; ++sg)  // (suffixes add nothing)
+            need[static_cast<size_t>(cache_of[sg])] = rb.start[sg] + rb.len[sg];
         const bool fresh = !kb.gpu_ || kb.gpu_->gpu.get() != g || kb.gpu_->regions != n_seq || kb.gpu_->half != half;
         bool grow = fresh;
         for (int64_t i = 0; i < n_seq && !grow; ++i) grow = need[static_cast<size_t>(i)] > kb.gpu_->room(i);
@@ -2286,7 +2305,8 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
             detail::GpuKV& kv = *kb.gpu_;
             kv.starts = std::move(starts);
             for (int64_t l = 0; l < L; ++l) {
-                const int64_t n = kv_floats(half, layer_cfgs_[l].kv_heads() * kv.positions() * layer_cfgs_[l].head_dim());
+                const int64_t n =
+                    kv_floats(half, layer_cfgs_[l].kv_heads() * kv.positions() * layer_cfgs_[l].head_dim());
                 kv.seq->reserve(detail::GpuKV::keys(l), n);
                 kv.seq->reserve(detail::GpuKV::values(l), n);
             }
@@ -2300,7 +2320,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         detail::GpuKV& kv = *kb.gpu_;
         const int64_t Tp = kv.positions();
         for (int64_t sg = 0; sg < S; ++sg) {  // positions only the CPU holds, per sequence, up to its region
-            const int64_t i = seq_of[sg], start = rb.start[sg];
+            const int64_t i = cache_of[sg], start = rb.start[sg];
             KVCache& c = kb.caches_[i];
             for (int64_t l = 0; l < L && c.gpu_len_ < start; ++l) {
                 const KVCache::Store &ck = c.k_[l], &cv = c.v_[l];
@@ -2321,7 +2341,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         for (int64_t sg = 0; sg < S; ++sg) {  // each sequence's CPU side, up to date, as its prefix
             rb.seg_prefix_k.emplace_back();
             rb.seg_prefix_v.emplace_back();
-            kb.caches_[seq_of[sg]].prefix_refs(rb.seg_prefix_k.back(), rb.seg_prefix_v.back());
+            kb.caches_[cache_of[sg]].prefix_refs(rb.seg_prefix_k.back(), rb.seg_prefix_v.back());
         }
     // On the CPU: the new positions' keys and values, (Hkv, R, D) per layer, after any hooks, split per sequence at the
     // end.
@@ -2355,9 +2375,9 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
             heads.push_back(layer_cfgs_[l].kv_heads());
             dims.push_back(layer_cfgs_[l].head_dim());
         }
-        for (int64_t sg = 0; sg < S;
+        for (int64_t sg = 0; sg < S && !prefix_of;
              ++sg) {  // appended on the GPU; the CPU side catches up only when something reads it
-            KVCache& c = kb.caches_[seq_of[sg]];
+            KVCache& c = kb.caches_[cache_of[sg]];
             c.shapes(heads, dims);
             c.len_ = c.gpu_len_ = rb.start[sg] + rb.len[sg];
         }
@@ -2368,8 +2388,8 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         for (int64_t sg = 0; sg < S; ++sg)
             out[seq_of[sg]] = logit_n[sg] ? logits_from_final(seg_final(f, sg)) : Tensor({0, cfg_.vocab_size});
         step.check(layer_cfgs_, R, "forward_cached");
-        for (int64_t sg = 0; sg < S; ++sg) {
-            const int64_t i = seq_of[sg], n = rb.len[sg], off = rb.offset[sg];
+        for (int64_t sg = 0; sg < S && !prefix_of; ++sg) {
+            const int64_t i = cache_of[sg], n = rb.len[sg], off = rb.offset[sg];
             std::vector<Tensor> k(L), v(L);
             for (int64_t l = 0; l < L; ++l) {
                 const int64_t Hkv = layer_cfgs_[l].kv_heads(), D = layer_cfgs_[l].head_dim();
@@ -2385,7 +2405,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
             kb.caches_[i].append(k, v, n);
         }
     }
-    for (int64_t sg = 0; sg < S; ++sg) kb.caches_[seq_of[sg]].check();
+    for (int64_t sg = 0; sg < S; ++sg) kb.caches_[cache_of[sg]].check();
     return out;
 }
 

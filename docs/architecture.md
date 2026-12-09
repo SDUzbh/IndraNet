@@ -55,12 +55,17 @@ The model and the analyses reach a GPU only through `src/backend/backend.h`:
   own with named slots (`Gpu::Seq::Op`, a `std::variant`), and `Gpu::Seq::reads` / `writes` give the slots it
   reads and writes, for a backend's scheduling (Metal plans its fp16 outputs from them);
 - `Gpu::Batch`: independent multiplies and reductions, run in chunks (`chunks.h`);
-- `GpuKV`: a KV cache's copy on the device.
+- `GpuKV`: a KV cache's copy on the device, or a `KVBatch`'s: every sequence's keys and values in one buffer per
+  layer, a region each, sized to what the sequence will hold (`KVBatch::reserve`: run_batch's tokens,
+  generate_batch's prompt and `max_new_tokens`, prefill's prompts) or what it holds and room to grow.
 
-A whole sequence's pass (forward, run_with_cache) with attention on the device is one submission, the final norm
-and unembedding included, unless a hook function stops it at a hook point: its input stays in its slot and the layers
-write the residual stream to two others in turn, so a run repeated in float32 (fp16 out of range) finds what it read.
-Other passes run a submission per block, the CPU's attention or hooks in between.
+A whole sequence's pass (forward, run_with_cache), and a KV cache's, with attention on the device is one submission,
+the final norm and unembedding included: the residual stream rotates through four slots, a layer never writing one
+that the run it is in read first (a run ends early when a hook function stops the pass or the capture slots fill),
+so a run repeated in float32 (fp16 out of range) finds what it read. Other passes run a submission per block, the
+CPU's attention or hooks in between. Suffixes (`Model::forward_after`, `run_batch` with a prefix from `prefill`) are
+a `KVBatch` pass that reads the batch and appends nothing: several segments may read one sequence's region, each
+computing only its own rows.
 
 A backend implements the side in `backend_impl.h` in a folder of its own. Metal (`src/backend/metal/`) is the
 only one so far; `Gpu::create` picks the first one built that finds a device (`TFI_BACKEND` names one, or

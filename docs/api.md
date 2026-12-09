@@ -70,6 +70,10 @@ BatchResult br = run_batch(m, prompts, bo);                  // br.logits[i] (1,
 bo.prompt_hooks = {&steer, nullptr, &hooks};                 // each prompt's own hooks, on its rows (masks in its
                                                              // positions); bo.hooks: one set for the stacked passes
 // bo.capture accepting blocks.l.attn.hook_pattern: each prompt's kept rows of its pattern, (H, rows, T), after masks
+KVBatch pc = prefill(m, prompts);                            // each prompt's keys and values, no logits
+bo.prefix = &pc;                                             // the prompts below are suffixes: prompt j continues
+bo.prefix_of = {0, 0, 1};                                    // sequence prefix_of[j]; only their rows are computed
+BatchResult patched = run_batch(m, {{9}, {9}, {4}}, bo);     // (= m.forward_after(suffixes, prefix_of, pc, ...))
 
 GenerateOptions opt;                                         // tfi/generate.h
 opt.max_new_tokens = 20;
@@ -173,6 +177,11 @@ logits, _ = m.run_batch(prompts, hooks=[{"blocks.9.attn.hook_pattern": tfi.Inter
                                         for q in query_positions])   # a dict per prompt: in its own positions
 _, acts = m.run_batch(prompts, logits="none", names=["blocks.9.attn.hook_pattern"], rows="last")  # (H, 1, T) each:
                                            # the last query's weights over the prompt's keys (rows="positions" too)
+pc = m.prefill([p[:-1] for p in prompts])  # keys and values of every prompt but its last token, once
+logits, _ = m.run_batch([[p[-1]] for p in prompts for _ in patches], prefix=pc,
+                        prefix_of=[i for i in range(len(prompts)) for _ in patches],
+                        hooks=[patch for _ in prompts for patch in patches])  # every patch at the last row, one
+                                           # pass of single rows; the earlier rows come from pc, which is kept
 ```
 
 The functions mirror the C++ API (`logit_lens`, `head_scores`, `patch`, `metric_gradients`,

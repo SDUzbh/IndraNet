@@ -133,6 +133,9 @@ struct RowBatch {
     // GPU's buffers, which hold every sequence's positions, a region each.
     std::vector<std::vector<KVRef>> seg_prefix_k, seg_prefix_v;
     std::vector<int64_t> kbase;
+    // With kv: the new positions' keys and values join the GPU's copy. Not for suffixes (Model::forward_after), which
+    // only read it, several segments maybe reading one sequence's region.
+    bool append = true;
     const KVRef& prefix_k_of(size_t s, int64_t layer) const {
         return seg_prefix_k.empty() ? prefix_k.at(layer) : seg_prefix_k.at(s).at(layer);
     }

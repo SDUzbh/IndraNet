@@ -519,6 +519,26 @@ NB_MODULE(_tfi, mod) {
         .def("__copy__", [](const KVCache& c) { return KVCache(c); })
         .def("__deepcopy__", [](const KVCache& c, nb::handle) { return KVCache(c); }, "memo"_a);
 
+    nb::class_<KVBatch>(mod, "KVBatch",
+                        "Several sequences' keys and values (Model.prefill), read by run_batch's suffixes (prefix=). "
+                        "On the GPU it keeps its copy there until it is dropped.")
+        .def_prop_ro("size", &KVBatch::size, "Sequences held.")
+        .def("__len__", &KVBatch::size)
+        .def_prop_ro(
+            "lengths",
+            [](const KVBatch& b) {
+                std::vector<int64_t> n;
+                for (int64_t i = 0; i < b.size(); ++i) n.push_back(b[i].size());
+                return n;
+            },
+            "Positions each sequence holds.")
+        .def(
+            "keys", [](const KVBatch& b, int64_t i, int64_t layer) { return to_numpy(b[i].keys(layer)); }, "i"_a,
+            "layer"_a, "Sequence i's keys in layer (kv_heads, positions, d_head), as hook_k gave them.")
+        .def(
+            "values", [](const KVBatch& b, int64_t i, int64_t layer) { return to_numpy(b[i].values(layer)); },
+            "i"_a, "layer"_a, "Sequence i's values in layer (kv_heads, positions, d_head), as hook_v gave them.");
+
     // --- model ---------------------------------------------------------------------------
     nb::class_<Model>(mod, "Model", "A model loaded from a safetensors file (indranet.export or indranet_hf).")
         .def_static(
@@ -635,7 +655,8 @@ NB_MODULE(_tfi, mod) {
             "run_batch",
             [](const Model& m, const nb::list& prompts, const std::string& logits,
                std::optional<std::vector<std::string>> names, const std::string& rows,
-               std::optional<std::vector<std::vector<int64_t>>> positions, nb::object hooks, int64_t max_rows) {
+               std::optional<std::vector<std::vector<int64_t>>> positions, nb::object hooks, int64_t max_rows,
+               KVBatch* prefix, std::optional<std::vector<int64_t>> prefix_of) {
                 std::vector<Tokens> toks;
                 for (nb::handle p : prompts) {
                     if (nb::isinstance<nb::str>(p)) {
@@ -652,6 +673,15 @@ NB_MODULE(_tfi, mod) {
                 if (names) o.capture = names_filter(m, names);
                 if (positions) o.positions = std::move(*positions);
                 o.max_rows = max_rows;
+                o.prefix = prefix;
+                if (prefix_of) {
+                    o.prefix_of = std::move(*prefix_of);
+                } else if (prefix) {  // one prefix per prompt, in order
+                    if (prefix->size() != std::ssize(toks))
+                        throw std::invalid_argument("run_batch: prefix_of is needed unless prefix has one sequence per "
+                                                    "prompt");
+                    for (int64_t i = 0; i < prefix->size(); ++i) o.prefix_of.push_back(i);
+                }
                 // hooks: one dict for every prompt (run on the stacked passes), or a list with a dict (or None) per
                 // prompt (each run on its prompt's rows).
                 std::optional<Hooks> h;
@@ -681,7 +711,7 @@ NB_MODULE(_tfi, mod) {
                 return nb::make_tuple(lg, acts);
             },
             "prompts"_a, "logits"_a = "last", "names"_a = nb::none(), "rows"_a = "all", "positions"_a = nb::none(),
-            "hooks"_a = nb::none(), "max_rows"_a = 0,
+            "hooks"_a = nb::none(), "max_rows"_a = 0, "prefix"_a = nb::none(), "prefix_of"_a = nb::none(),
             "Many prompts (token lists or strings) in as few passes as batching.max_rows allows, each in its own "
             "positions 0..: ([logits per prompt], [{hook name: activation} per prompt]). logits and rows choose the "
             "rows kept of the logits and of the activations of the hook points in names: 'all', 'last', 'positions' "
@@ -690,7 +720,30 @@ NB_MODULE(_tfi, mod) {
             "for those rows only). Each prompt's results are its own pass's, up to rounding. hooks: one dict, which "
             "sees the stacked passes (rows of every prompt), or a list with a dict (or None) per prompt, each seeing "
             "its prompt's rows, its Interventions run on the GPU there. "
-            "At hook_pattern only Intervention.mask, in each prompt's own positions.")
+            "At hook_pattern only Intervention.mask, in each prompt's own positions. prefix (a KVBatch from prefill): "
+            "the prompts are suffixes, prompt i continuing sequence prefix_of[i] (default: i) at its positions on, "
+            "only the suffixes' rows computed (many suffixes may share a prefix; the batch is left as it was). Rows "
+            "and positions then count in the suffix; hook_pattern's keys, and masks' and hooks' positions, are the "
+            "sequence's, prefix included.")
+        .def(
+            "prefill",
+            [](const Model& m, const nb::list& prompts, int64_t max_rows) {
+                std::vector<Tokens> toks;
+                for (nb::handle p : prompts) {
+                    if (nb::isinstance<nb::str>(p)) {
+                        const std::string text = nb::cast<std::string>(p);
+                        nb::gil_scoped_release release;
+                        toks.push_back(m.tokenize(text));
+                    } else {
+                        toks.push_back(nb::cast<Tokens>(p));
+                    }
+                }
+                nb::gil_scoped_release release;
+                return prefill(m, toks, max_rows);
+            },
+            "prompts"_a, "max_rows"_a = 0,
+            "Every prompt's keys and values (a KVBatch), in stacked passes, no logits: prefixes for run_batch(..., "
+            "prefix=).")
         .def(
             "embed",
             [](const Model& m, const Tokens& tokens) {

@@ -48,9 +48,10 @@ GpuAct gpu_act(const std::string& act) {
 // Gpu::Seq slots of a batched pass. Inference (run_rows) uses fixed slots: the residual stream
 // alternates between kResid0 and kResid1 (each step reads one and writes the other), and a
 // parallel-residual MLP's output between kPar0 and kPar1, so that a step never overwrites its own
-// inputs (Gpu::Seq::run may run it twice). A pass run as one submission (run_rows: a whole sequence, or a KV cache's)
-// rotates through kResid0 to kResid3, never writing a slot the run it is in read first. Gradient passes (gradients_rows) give each layer's
-// activations and gradients slots of their own, from kLayerSlots on, for the backward pass.
+// inputs (Gpu::Seq::run may run it twice). A pass run as one submission (run_rows: a whole sequence, or a KV
+// cache's) rotates through kResid0 to kResid3, never writing a slot the run it is in read first. Gradient passes
+// (gradients_rows) give each layer's activations and gradients slots of their own, from kLayerSlots on, for the
+// backward pass.
 enum Slot : int {
     kResid0,
     kResid1,
@@ -1102,7 +1103,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 if (!pattern) gb.attention_masks(l, q, k, v, Tp, batch);
                 gb.attention_rows(l, q, k, Tp, batch);
                 gb.lse = -1;
-                if (batch.kv) {  // the new positions' keys and values (as the hooks left them) join the cache
+                if (batch.kv && batch.append) {  // the new positions' keys and values (as hooks left them) join it
                     const int64_t Tp_all = batch.kv->positions();
                     for (int64_t sg = 0; sg < S; ++sg) {
                         const int64_t at = (batch.kbase.empty() ? 0 : batch.kbase[sg]) + batch.start[sg];
