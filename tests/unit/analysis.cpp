@@ -1841,6 +1841,172 @@ void test_runtime_interface() {
         CHECK(Sampler(g).greedy());
     }
 }
+// Attention masks (Intervention::mask) = hook functions zeroing the same pattern entries: a whole pass (CPU and GPU),
+// a KV cache's later chunk, stacked sequences with masks of their own (forward_cached, run_batch's prompt hooks,
+// generate_batch = generate), gradients; bad ones refused.
+void test_masks(const Model& m) {
+    const HalfTolerance half_tolerance(m);
+    const int64_t L = m.cfg().n_layers, T = 11, H0 = m.layer_cfg(0).n_heads, HL = m.layer_cfg(L - 1).n_heads;
+    const Tokens t = seq(T, 85), u = seq(7, 86);
+    const std::string first = "blocks.0.attn.hook_pattern", last = std::format("blocks.{}.attn.hook_pattern", L - 1);
+    // The last query can't see keys 1..3 (every head); queries 3.. can't see keys 0, 1 in heads 0 and H - 1.
+    const Intervention cut = Intervention::mask({{T - 1, T, 1, 4}});
+    std::vector<int64_t> heads = {0};
+    if (HL > 1) heads.push_back(HL - 1);
+    const Intervention early = Intervention::mask({{3, 1000, 0, 2}}, heads);
+    // The same as hook functions on the (H, rows, keys) pattern, rows the last positions.
+    auto zero = [](Tensor& P, int64_t q0, int64_t q1, int64_t k0, int64_t k1, const std::vector<int64_t>& hs) {
+        const int64_t H = P.shape[0], R = P.shape[1], K = P.shape[2];
+        for (int64_t h = 0; h < H; ++h) {
+            if (!hs.empty() && std::ranges::find(hs, h) == hs.end()) continue;
+            for (int64_t r = 0; r < R; ++r) {
+                const int64_t pos = K - R + r;
+                if (pos < q0 || pos >= q1) continue;
+                for (int64_t k = k0; k < std::min(k1, K); ++k) P.data[static_cast<size_t>((h * R + r) * K + k)] = 0.f;
+            }
+        }
+    };
+    Hooks masks, fns;
+    masks.add_intervention(first, cut);
+    masks.add_intervention(last, early);
+    fns.add(first, [&](const std::string&, Tensor& P) { zero(P, T - 1, T, 1, 4, {}); });
+    fns.add(last, [&](const std::string&, Tensor& P) { zero(P, 3, 1000, 0, 2, heads); });
+
+    const Device dev = device();
+    set_device(Device::Cpu);
+    const Tensor want = m.forward(t, &fns);
+    check_close(m.forward(t, &masks), want);
+    CHECK(max_abs_diff(m.forward(t), want) > 0.f);
+    {  // a pattern captured after the mask shows it
+        ActivationCache seen;
+        Hooks h = masks;
+        h.add_store([&](const std::string& n) { return n == first; }, seen);
+        m.forward(t, &h);
+        const Tensor& P = seen.at(first);
+        for (int64_t hh = 0; hh < H0; ++hh)
+            for (int64_t k = 1; k < 4; ++k) CHECK(P.data[static_cast<size_t>((hh * T + T - 1) * T + k)] == 0.f);
+    }
+    auto rows_of = [](const Tensor& x, int64_t r0, int64_t n) {
+        const int64_t w = x.shape[1];
+        return Tensor({n, w}, std::vector<float>(x.ptr() + r0 * w, x.ptr() + (r0 + n) * w));
+    };
+    {  // a KV cache: the first 5 positions, then the rest (positions, not rows)
+        KVCache c;
+        const Tensor a = m.forward_cached(Tokens(t.begin(), t.begin() + 5), c, &masks);
+        const Tensor b = m.forward_cached(Tokens(t.begin() + 5, t.end()), c, &masks);
+        check_close(a, rows_of(want, 0, 5));
+        check_close(b, rows_of(want, 5, T - 5));
+    }
+    // Refused: a mask off hook_pattern, bad spans or heads, another intervention at hook_pattern, a hook function
+    // at hook_pattern in a batched pass.
+    auto refused = [&](const std::string& name, Intervention e) {
+        Hooks h;
+        h.add_intervention(name, std::move(e));
+        CHECK_THROWS(m.forward(t, &h));
+    };
+    refused("blocks.0.hook_resid_post", cut);
+    refused(first, Intervention::mask({{2, 2, 0, 1}}));
+    refused(first, Intervention::mask({{2, 3, 1, 1}}));
+    refused(first, Intervention::mask({{-1, 3, 0, 1}}));
+    refused(first, Intervention::mask({{2, 3, 0, 1}}, {H0}));
+    refused(first, Intervention::scale(0.5f));
+    {
+        KVBatch kb(2);
+        CHECK_THROWS(m.forward_cached({t, u}, kb, &fns));
+    }
+    set_device(dev);
+
+    // Stacked sequences, each with masks of its own (the second: one at its own positions), against each alone.
+    Hooks other, other_fns;
+    other.add_intervention(first, Intervention::mask({{4, 7, 2, 4}}, {H0 - 1}));
+    other_fns.add(first, [&](const std::string&, Tensor& P) { zero(P, 4, 7, 2, 4, {H0 - 1}); });
+    set_device(Device::Cpu);
+    const Tensor want_u = m.forward(u, &other_fns);
+    set_device(dev);
+    auto check_devices = [&](const std::function<void()>& f) {
+        set_device(Device::Cpu);
+        f();
+        set_device(dev);
+        if (!m.gpu()) return;
+        detail::set_gpu_min_rows(1);
+        detail::set_gpu_min_work(1);
+        f();
+        detail::set_gpu_resident(false);  // blocks on the CPU, multiplies on the GPU (a whole pass only)
+        check_close(m.forward(t, &masks), want);
+        detail::set_gpu_resident(true);
+        detail::set_gpu_min_rows(0);
+        detail::set_gpu_min_work(0);
+    };
+    check_devices([&] {
+        check_close(m.forward(t, &masks), want);
+        KVBatch kb(2);
+        const std::vector<Tensor> got = m.forward_cached({t, u}, kb, {&masks, &other});
+        check_close(got[0], want);
+        check_close(got[1], want_u);
+        // continued: a chunk of each
+        KVBatch kc(2);
+        m.forward_cached({Tokens(t.begin(), t.begin() + 6), Tokens(u.begin(), u.begin() + 2)}, kc, {&masks, &other});
+        const std::vector<Tensor> more =
+            m.forward_cached({Tokens(t.begin() + 6, t.end()), Tokens(u.begin() + 2, u.end())}, kc, {&masks, &other});
+        check_close(more[0], rows_of(want, 6, T - 6));
+        check_close(more[1], rows_of(want_u, 2, 5));
+        // shared masks: the same positions in every sequence
+        KVBatch ks(2);
+        const std::vector<Tensor> shared = m.forward_cached({t, t}, ks, &masks);
+        check_close(shared[0], want);
+        check_close(shared[1], want);
+        // run_batch: each prompt's own hooks, an intervention on its rows too
+        Hooks steer, steer_fn;
+        steer.add_intervention("blocks.0.hook_resid_post", Intervention::scale(0.5f));
+        steer_fn.add("blocks.0.hook_resid_post", [](const std::string&, Tensor& a) {
+            for (float& x : a.data) x *= 0.5f;
+        });
+        BatchOptions o;
+        o.logits = BatchRows::all;
+        o.prompt_hooks = {&masks, &steer, &other};
+        const BatchResult r = run_batch(m, {t, u, u}, o);
+        check_close(r.logits[0], want);
+        check_close(r.logits[2], want_u);
+        const Device here = device();
+        set_device(Device::Cpu);
+        const Tensor want_steer = m.forward(u, &steer_fn);
+        set_device(here);
+        check_close(r.logits[1], want_steer);
+    });
+    // generate_batch with a mask for one sequence = generate() with it alone
+    {
+        GenerateOptions o;
+        o.max_new_tokens = 5;
+        Hooks late;  // the third generated token's query (position T + 2) can't see the prompt's first half
+        late.add_intervention(first, Intervention::mask({{T + 2, T + 3, 0, T / 2}}));
+        const std::vector<Tokens> got = generate_batch(m, {t, u}, o, {&late, nullptr});
+        CHECK(got[0] == generate(m, t, o, &late));
+        CHECK(got[1] == generate(m, u, o));
+    }
+    // Gradients: the same as through the hook function's edited pattern.
+    {
+        set_device(Device::Cpu);
+        auto grads = [&](const Hooks* h) {
+            ActivationCache g;
+            m.run_with_gradients(
+                t, [](const Tensor& lg) {
+                    Tensor d(lg.shape);
+                    d.data[static_cast<size_t>(d.numel() - 1)] = 1.f;
+                    return d;
+                },
+                g, [](const std::string& n) { return n.ends_with("hook_resid_pre"); }, nullptr, h);
+            return g;
+        };
+        const ActivationCache b = grads(&fns), cpu = grads(&masks);
+        for (const auto& [n, g] : b) check_close(cpu.at(n), g);
+        set_device(dev);
+        if (m.gpu()) {
+            const ActivationCache a = grads(&masks);
+            for (const auto& [n, g] : b) check_close(a.at(n), g);
+        }
+    }
+}
+
 // Projections (Intervention::project) = the same made by hook functions: removing a subspace, keeping it, swapping
 // another run's component in (per-row targets of listed rows), a head's span at hook_z; on the CPU and the GPU (one
 // pass, a KV cache, stacked passes of a job whose projections merge); bad ones refused.

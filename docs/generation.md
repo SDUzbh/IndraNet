@@ -20,7 +20,8 @@ attribution), all from the pass that chose it.
 From C++ and Python, `generate_batch` continues several prompts at once, one stacked pass per step,
 so the weights are read once for all of them. Each sequence comes out as `generate` would give it
 (seed + i for sampling), and can have hooks of its own: for example the same prompt with and without
-an intervention, side by side.
+an intervention, side by side. Its interventions run in the stacked pass as they would alone (on the GPU, ops
+of the pass); at hook_pattern only masks (`Intervention::mask`, in the sequence's own positions).
 
 ## KV cache
 

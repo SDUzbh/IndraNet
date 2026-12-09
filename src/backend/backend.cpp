@@ -193,6 +193,18 @@ void Gpu::Seq::attention(int q, int k, int v, int z, int pk, int pv, int meta, i
     ops_.push_back(Attention{q, k, v, z, pk, pv, meta, slopes, blk, lse, kbase, shape});
 }
 
+void Gpu::Seq::attention_mask(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
+                              int kbase, std::vector<uint32_t> items, std::vector<uint32_t> spans) {
+    if (z == q || z == k || z == v) throw std::invalid_argument("Gpu::Seq: attention writes z to a slot of its own");
+    if (items.size() % 4 || spans.size() % 2) throw std::invalid_argument("Gpu::Seq: bad attention mask lists");
+    for (size_t i = 0; i < items.size(); i += 4)
+        if (items[i] >= shape.rows || items[i + 1] >= shape.H || items[i + 2] + items[i + 3] > spans.size() / 2)
+            throw std::invalid_argument("Gpu::Seq: an attention mask's row, head or spans out of range");
+    ops_.push_back(AttentionMask{q, k, v, z, pk, pv, meta, slopes, kbase, shape,
+                                 std::make_shared<const std::vector<uint32_t>>(std::move(items)),
+                                 std::make_shared<const std::vector<uint32_t>>(std::move(spans))});
+}
+
 void Gpu::Seq::attention_pattern(int q, int k, int lse, int slopes, int P, const AttnShape& shape) {
     if (P == q || P == k || P == lse) throw std::invalid_argument("Gpu::Seq: the pattern goes to a slot of its own");
     ops_.push_back(Pattern{q, k, lse, slopes, P, shape});
@@ -276,6 +288,9 @@ std::vector<int> Gpu::Seq::reads(const Op& op) {
             [](const S::Attention& o) {
                 return slots_of({o.q, o.k, o.v, o.pk, o.pv, o.meta, o.slopes, o.blk, o.kbase});
             },
+            [](const S::AttentionMask& o) {
+                return slots_of({o.q, o.k, o.v, o.z, o.pk, o.pv, o.meta, o.slopes, o.kbase});
+            },
             [](const S::AttentionBwd& o) {
                 return slots_of({o.in.q, o.in.k, o.in.v, o.in.z, o.in.dz, o.in.lse, o.in.meta, o.in.slopes, o.in.blk});
             },
@@ -307,6 +322,7 @@ std::vector<int> Gpu::Seq::writes(const Op& op) {
                           [](const S::SegSum& o) { return slots_of({o.y}); },
                           [](const S::Rope& o) { return slots_of({o.y}); },
                           [](const S::Attention& o) { return slots_of({o.z, o.lse}); },
+                          [](const S::AttentionMask& o) { return slots_of({o.z}); },
                           [](const S::AttentionBwd& o) { return slots_of({o.delta, o.dq, o.dk, o.dv}); },
                           [](const S::Pattern& o) { return slots_of({o.P}); },
                           [](const S::Apply& o) { return slots_of({o.z}); },

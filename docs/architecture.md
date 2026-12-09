@@ -122,7 +122,13 @@ Hooks reach a GPU pass in two ways. Captures with no hook function (`Hooks::add_
 declarative interventions (`Hooks::add_intervention`) become ops of the pass (`Hooks::device_steps`): a capture is
 a copy into a capture slot, handed to the store after the run on another thread while the next layer runs; an
 intervention is the backend's `edit` op, or its `project` op for a projection (`Intervention::Op::project`: the
-rows' spans gathered, c = Qᵀ(x − t) and Q c by two fp32 multiplies, written back). The store's memory is reused (core/buffers.h): a cache passed again is
+rows' spans gathered, c = Qᵀ(x − t) and Q c by two fp32 multiplies, written back). An attention mask
+(`Intervention::Op::mask` at hook_pattern) is no edit of a pattern, which a GPU pass doesn't make: attention runs as
+always, then the `attention_mask` op makes the masked (row, head) pairs' output again, the masked keys left out of
+the weighted sum but kept in the softmax's sum; on the CPU the weights are zeroed in each attention path. A batched
+pass's per-sequence hooks (`forward_cached` with one `Hooks` per sequence: `run_batch`'s `prompt_hooks`,
+`generate_batch`) join the pass's own (`Hooks::add_segments`): interventions on their sequence's rows, masks in its
+positions, hook functions and captures on a slice of its rows. The store's memory is reused (core/buffers.h): a cache passed again is
 refilled in its entries' memory, and memory given back (`tfi::recycle`; the Python bindings give back the arrays of
 activations once dropped) is kept mapped, up to `memory.capture_pool_bytes`, for the next captures of its size. A hook function instead ends the run at its hook point, reads the
 activation to the host and uploads what the function leaves, which costs a round trip per hook point (and on a

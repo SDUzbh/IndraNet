@@ -8,6 +8,7 @@
 #include <cmath>
 #include <format>
 #include <future>
+#include <map>
 #include <optional>
 #include <stdexcept>
 
@@ -638,6 +639,31 @@ struct GpuBlocks {
         s.attention(q, k, v, zs, Tp ? pk : k, Tp ? pv : v, kMeta, shape.has_slopes ? slopes : kMeta, shape, kBlocks,
                     lse, Tp ? kbase : -1);
     }
+    // The masks (Intervention::mask) at block `layer`'s hook_pattern for the segments of `b` (all R rows), after
+    // attention(): the masked (row, head) pairs' z made again without the masked keys' weights.
+    void attention_masks(int64_t layer, int q, int k, int v, int64_t Tp, const detail::RowBatch& b) {
+        const std::string name = layer_prefix(layer) + "attn.hook_pattern";
+        if (!hooks || hooks->masks(name).empty()) return;
+        const int64_t H = m.layer_cfg(layer).n_heads;
+        std::map<std::pair<int64_t, int64_t>, std::vector<uint32_t>> keys;  // (row, head) -> its spans' ends
+        for (size_t sg = 0; sg < b.start.size(); ++sg)
+            for (const detail::MaskedKeys& mk :
+                 detail::masked_keys(hooks, name, static_cast<int64_t>(sg), b.start[sg], b.len[sg], H)) {
+                std::vector<uint32_t>& ks = keys[{b.offset[sg] + mk.row, mk.head}];
+                ks.push_back(static_cast<uint32_t>(mk.k0));
+                ks.push_back(static_cast<uint32_t>(mk.k1));
+            }
+        if (keys.empty()) return;
+        std::vector<uint32_t> items, spans;
+        for (const auto& [rh, ks] : keys) {
+            items.insert(items.end(), {static_cast<uint32_t>(rh.first), static_cast<uint32_t>(rh.second),
+                                       static_cast<uint32_t>(spans.size() / 2), static_cast<uint32_t>(ks.size() / 2)});
+            spans.insert(spans.end(), ks.begin(), ks.end());
+        }
+        const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, Tp);
+        s.attention_mask(q, k, v, zs, Tp ? pk : k, Tp ? pv : v, kMeta, shape.has_slopes ? slopes : kMeta, shape,
+                         Tp ? kbase : -1, std::move(items), std::move(spans));
+    }
     // Block `layer`'s attention backward pass on the GPU, from dL/dz in slot `dz` to the q, k, v
     // projections' gradients (kDQ, kDK, kDV): attention, then RoPE and qk_norm backward. `a` holds
     // the forward pass's slots (attention() with lse, after qk() into a's slots); q, k are the
@@ -992,11 +1018,13 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                     s.round_half(k, R * Hkv * D);
                     s.round_half(v, R * Hkv * D);
                 }
-                const bool pattern = batch.whole && hooks && hooks->matches(p + "hook_pattern");
+                // The pattern made for a hook (a whole sequence's; masks with it there), or masks made on z.
+                const bool pattern = batch.whole && hooks && hooks->matches_unmasked(p + "hook_pattern");
                 gb.lse = pattern ? static_cast<int>(kLse) : -1;
                 const int64_t rows_now = gb.R;
                 gb.R = R;  // every row, as write_rows described them: a segment not joined yet reads only its own rows
                 gb.attention(l, q, k, v, Tp);
+                if (!pattern) gb.attention_masks(l, q, k, v, Tp, batch);
                 gb.lse = -1;
                 if (batch.kv) {  // the new positions' keys and values (as the hooks left them) join the cache
                     const int64_t Tp_all = batch.kv->cap * batch.kv->regions;

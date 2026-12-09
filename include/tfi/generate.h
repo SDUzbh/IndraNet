@@ -161,8 +161,9 @@ Tokens generate(const Model& model, const Tokens& prompt, const GenerateOptions&
 // Several sequences at once: sequence i continues prompts[i] as generate() would with seed options.seed
 // + i, each step's passes stacked into one (Model::forward_cached on a KVBatch), so the weights are
 // read once for all of them. A sequence that stops sits the later steps out. hooks (empty, or one per
-// sequence, each may be null) apply to their sequence only: each sees its own rows of every activation
-// (hook_pattern is not available). traces: one per sequence, as generate()'s trace (attention_top must
+// sequence, each may be null) apply to their sequence only: each sees its own rows of every activation, its
+// interventions run as the pass's own (on the GPU there), and at hook_pattern only masks (Intervention::mask, in
+// the sequence's positions). traces: one per sequence, as generate()'s trace (attention_top must
 // be 0). options.on_token, options.speculative and options.prompt_cache are not used: give generate() one sequence for
 // them.
 std::vector<Tokens> generate_batch(const Model& model, const std::vector<Tokens>& prompts,

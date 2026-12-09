@@ -183,6 +183,12 @@ class Gpu::Seq {
         int blk = -1;
     };
     void attention_backward(const AttnSlots& in, int delta, int dq, int dk, int dv, const AttnShape& shape);
+    // attention() again for chosen (row, head) pairs, with some keys' weights 0 after the softmax (not
+    // renormalized; Intervention::mask): items holds 4 per pair (row, head, its first span, spans), spans a
+    // (key_start, key_end) position pair each. Those pairs' z is written again; the rest as attention() took them
+    // (with no lse, blocks or fp16 products: float32, one row at a time).
+    void attention_mask(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
+                        int kbase, std::vector<uint32_t> items, std::vector<uint32_t> spans);
     // One whole sequence (shape.rows rows at positions 0..rows-1, Tp = 0): the attention pattern P
     // (H, rows, rows) from q, k and attention()'s lse, as Model::attend's hook_pattern; and z = P v.
     void attention_pattern(int q, int k, int lse, int slopes, int P, const AttnShape& shape);
@@ -335,6 +341,11 @@ class Gpu::Seq {
         int q, k, v, z, pk, pv, meta, slopes, blk, lse, kbase;
         AttnShape shape;
     };
+    struct AttentionMask {  // attention_mask()'s (slopes: meta when there are none; kbase -1 for none)
+        int q, k, v, z, pk, pv, meta, slopes, kbase;
+        AttnShape shape;
+        std::shared_ptr<const std::vector<uint32_t>> items, spans;
+    };
     struct AttentionBwd {  // attention_backward()'s
         AttnSlots in;
         int delta, dq, dk, dv;
@@ -358,8 +369,8 @@ class Gpu::Seq {
         AttnShape shape;
     };
     using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Edit, Project,
-                            KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionBwd, Pattern, Apply, DPattern,
-                            PatternBwd>;
+                            KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionMask, AttentionBwd, Pattern, Apply,
+                            DPattern, PatternBwd>;
     // The slots an operation reads and those it writes (an in-place one's in both), for backends' scheduling.
     static std::vector<int> reads(const Op& op);
     static std::vector<int> writes(const Op& op);

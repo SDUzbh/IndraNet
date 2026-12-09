@@ -92,6 +92,43 @@ Intervention Intervention::project(std::vector<float> basis, int64_t k, std::vec
     return e;
 }
 
+Intervention Intervention::mask(std::vector<std::array<int64_t, 4>> spans, std::vector<int64_t> heads) {
+    Intervention e;
+    e.op = Op::mask;
+    e.spans = std::move(spans);
+    e.heads = std::move(heads);
+    return e;
+}
+
+void detail::masked_keys(const Intervention& e, int64_t start, int64_t len, int64_t H, std::vector<MaskedKeys>& out) {
+    if (e.op != Intervention::Op::mask) throw std::logic_error("masked_keys: not a mask");
+    for (int64_t h : e.heads)
+        if (h < 0 || h >= H) throw std::invalid_argument(std::format("mask: head {} of {}", h, H));
+    for (const auto& [q0, q1, k0, k1] : e.spans) {
+        if (q0 < 0 || q1 <= q0 || k0 < 0 || k1 <= k0)
+            throw std::invalid_argument(
+                std::format("mask: the span ({}, {}, {}, {}): queries and keys from 0, each start before its end", q0,
+                            q1, k0, k1));
+        for (int64_t p = std::max(q0, start); p < std::min(q1, start + len); ++p) {
+            if (k0 > p) continue;  // keys after the query have no weight
+            const int64_t end = std::min(k1, p + 1);
+            if (e.heads.empty())
+                for (int64_t h = 0; h < H; ++h) out.push_back({p - start, h, k0, end});
+            else
+                for (int64_t h : e.heads) out.push_back({p - start, h, k0, end});
+        }
+    }
+}
+
+std::vector<detail::MaskedKeys> detail::masked_keys(const Hooks* hooks, const std::string& name, int64_t segment,
+                                                    int64_t start, int64_t len, int64_t H) {
+    std::vector<MaskedKeys> out;
+    if (hooks)
+        for (const Hooks::MaskStep& m : hooks->masks(name))
+            if (m.segment < 0 || m.segment == segment) masked_keys(*m.mask, start, len, H, out);
+    return out;
+}
+
 Hooks& Hooks::add_intervention(const std::string& name, Intervention edit) {
     return add_intervention([name](const std::string& n) { return n == name; }, std::move(edit));
 }
@@ -127,7 +164,8 @@ detail::ResolvedEdit detail::resolve_edit(const Intervention& e, const std::stri
     auto fail = [&](const std::string& why) {
         return std::invalid_argument(std::format("intervention at {}: {}", name, why));
     };
-    if (name.ends_with("hook_pattern")) throw fail("hook_pattern can't take interventions");
+    if (name.ends_with("hook_pattern")) throw fail("hook_pattern takes only masks (Intervention::mask)");
+    if (e.op == Intervention::Op::mask) throw fail("a mask goes at attn.hook_pattern only");
     if (e.offset < 0 || e.length < 0 || e.offset + e.length > width || e.offset > width)
         throw fail(std::format("values {} .. {} of a position's {}", e.offset, e.offset + e.length - 1, width));
     ResolvedEdit r;
@@ -162,6 +200,17 @@ detail::ResolvedEdit detail::resolve_edit(const Intervention& e, const std::stri
 namespace {
 // An intervention made on the CPU, in place.
 void apply_edit(const Intervention& e, const std::string& name, Tensor& act) {
+    if (e.op == Intervention::Op::mask && name.ends_with("hook_pattern")) {
+        // (H, rows, keys): rows are the last positions of the keys (a whole pass's, or a KV cache's new ones)
+        if (act.dim() != 3 || act.shape[2] < act.shape[1])
+            throw std::invalid_argument("intervention at " + name + ": not an attention pattern");
+        const int64_t H = act.shape[0], R = act.shape[1], K = act.shape[2];
+        std::vector<detail::MaskedKeys> keys;
+        detail::masked_keys(e, K - R, R, H, keys);
+        for (const detail::MaskedKeys& m : keys)
+            std::fill(act.ptr() + (m.head * R + m.row) * K + m.k0, act.ptr() + (m.head * R + m.row) * K + m.k1, 0.f);
+        return;
+    }
     const bool heads = detail::heads_first_hook(name);
     if (act.dim() < (heads ? 3 : 1)) throw std::invalid_argument("intervention at " + name + ": no positions");
     const int64_t R = heads ? act.shape[1] : act.shape[0];
@@ -266,6 +315,78 @@ std::optional<std::vector<Hooks::DeviceStep>> Hooks::device_steps(const std::str
         steps.push_back({i, e.edit.get()});
     }
     return steps;
+}
+
+std::vector<Hooks::MaskStep> Hooks::masks(const std::string& name) const {
+    std::vector<MaskStep> out;
+    for (const auto& e : entries_)
+        if (e.edit && e.edit->op == Intervention::Op::mask && (!e.filter || e.filter(name)))
+            out.push_back({e.edit.get(), e.segment});
+    return out;
+}
+
+bool Hooks::matches_unmasked(const std::string& name) const {
+    for (const auto& e : entries_)
+        if (!(e.edit && e.edit->op == Intervention::Op::mask) && (!e.filter || e.filter(name))) return true;
+    return false;
+}
+
+Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vector<int64_t>& offset,
+                           const std::vector<int64_t>& len, int64_t rows) {
+    if (per.size() != offset.size() || per.size() != len.size())
+        throw std::logic_error("Hooks::add_segments: one hooks, offset and length per segment");
+    for (size_t sg = 0; sg < per.size(); ++sg) {
+        if (!per[sg]) continue;
+        const int64_t off = offset[sg], n = len[sg];
+        for (const Entry& e : per[sg]->entries_) {
+            if (e.edit && e.edit->op == Intervention::Op::mask) {  // positions: kept to the segment
+                Entry m = e;
+                m.segment = static_cast<int64_t>(sg);
+                entries_.push_back(std::move(m));
+            } else if (e.edit) {  // rows of the segment's (negative from its end): rows of the pass
+                auto moved = std::make_shared<Intervention>(*e.edit);
+                std::vector<int64_t> at;
+                if (moved->rows.empty())
+                    for (int64_t r = 0; r < n; ++r) at.push_back(off + r);
+                for (int64_t q : moved->rows) {
+                    const int64_t r = q < 0 ? q + n : q;
+                    if (r < 0 || r >= n)
+                        throw std::invalid_argument(
+                            std::format("intervention: position {} of a sequence given {} tokens", q, n));
+                    at.push_back(off + r);
+                }
+                moved->rows = std::move(at);
+                entries_.push_back({e.filter, nullptr, false, nullptr, std::move(moved)});
+            } else {  // a hook function, capture or store: on a copy of the segment's rows
+                auto one = std::make_shared<Hooks>();
+                one->entries_.push_back(e);
+                const bool write = !e.capture && !e.store;
+                entries_.push_back({e.filter,
+                                    [one, off, n, rows, write](const std::string& name, Tensor& act) {
+                                        const int dim = detail::heads_first_hook(name) ? 1 : 0;
+                                        if (act.dim() <= dim || act.shape[dim] != rows)
+                                            throw std::logic_error(name + ": not the batched pass's rows");
+                                        const int64_t outer = dim ? act.shape[0] : 1;
+                                        const int64_t inner = act.numel() / (outer * rows);
+                                        Shape shape = act.shape;
+                                        shape[dim] = n;
+                                        Tensor part(shape);
+                                        for (int64_t o = 0; o < outer; ++o)
+                                            std::copy_n(act.ptr() + (o * rows + off) * inner, n * inner,
+                                                        part.ptr() + o * n * inner);
+                                        one->run(name, part);
+                                        if (!write) return;
+                                        if (part.shape != shape)
+                                            throw std::runtime_error(name + ": a hook changed the activation's shape");
+                                        for (int64_t o = 0; o < outer; ++o)
+                                            std::copy_n(part.ptr() + o * n * inner, n * inner,
+                                                        act.ptr() + (o * rows + off) * inner);
+                                    },
+                                    !write});
+            }
+        }
+    }
+    return *this;
 }
 
 bool Hooks::matches(const std::string& name) const {
@@ -1187,6 +1308,17 @@ Tensor Model::attend(int64_t layer, Tensor q2, Tensor k2, Tensor v2, const Hooks
     return z;
 }
 
+// Zeroes the weights masks knock out (detail::masked_keys) of head h's rows r0 .. r0 + n - 1 in probs (n, cols),
+// column j being key lo + j.
+static void zero_masked(const std::vector<detail::MaskedKeys>& masked, int64_t h, int64_t r0, int64_t n, int64_t lo,
+                        float* probs, int64_t cols) {
+    for (const detail::MaskedKeys& m : masked) {
+        if (m.head != h || m.row < r0 || m.row >= r0 + n) continue;
+        const int64_t k0 = std::max(m.k0, lo) - lo, k1 = std::min(m.k1 - lo, cols);
+        if (k0 < k1) std::fill(probs + (m.row - r0) * cols + k0, probs + (m.row - r0) * cols + k1, 0.f);
+    }
+}
+
 void Model::attend_into(int64_t layer, const float* q2, const float* k2, const float* v2, int64_t T, const Hooks* hooks,
                         const detail::RowBatch* batch, float* z_out) const {
     const ModelConfig& c = layer_cfgs_[layer];
@@ -1226,7 +1358,10 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
     const bool hook_z = hooks && hooks->matches(hook_name(layer, kHookZ));
     Tensor zt = hook_z ? Tensor({T, H, D}) : Tensor();
     float* z = hook_z ? zt.ptr() : z_out;
-    if (!batch && hooks && hooks->matches(hook_name(layer, kHookPattern))) {  // the whole pattern, for its hook
+    const std::string pattern_name = hook_name(layer, kHookPattern);
+    // Masks (Intervention::mask) are made here on the weights, unless the pattern goes to a hook (then with it).
+    const bool masks = hooks && !hooks->masks(pattern_name).empty();
+    if (!batch && hooks && hooks->matches_unmasked(pattern_name)) {  // the whole pattern, for its hook
         Tensor pattern({H, T, T});
         for (int64_t h = 0; h < H; ++h) {
             ha.slope = slopes.empty() ? 0.f : slopes[h];
@@ -1246,6 +1381,8 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
         // 1.6x faster than with the whole pattern, 1.1x with heads one after another; blocks of 64 to 512 rows
         // about as fast).
         const int64_t BQ = detail::knob_int(detail::Knob::causal_block_rows);
+        const std::vector<detail::MaskedKeys> masked =
+            masks ? detail::masked_keys(hooks, pattern_name, 0, 0, T, H) : std::vector<detail::MaskedKeys>();
         side_by_side(H, [&](int64_t h) {
             HeadAttention hh = ha;  // (its slope is the head's)
             hh.slope = slopes.empty() ? 0.f : slopes[h];
@@ -1259,6 +1396,7 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
                 const int64_t lo = hh.window ? std::max<int64_t>(0, r0 + 1 - hh.window) : 0, first = r0 - lo;
                 hh.pattern(q.ptr() + (h * T + r0) * D, n, first, Prefix{kh + lo * D, nullptr}, kh + r0 * D,
                            probs.data(), first + n);
+                if (!masked.empty()) zero_masked(masked, h, r0, n, lo, probs.data(), first + n);
                 hh.apply(probs.data(), n, first, first + n, Prefix{vh + lo * D, nullptr}, vh + r0 * D,
                          z + (r0 * H + h) * D, H * D);
             }
@@ -1271,7 +1409,10 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
         const int64_t first = batch->start.at(0), nk = first + T, GR = rep * T;
         const detail::KVRef* pk = first ? &batch->prefix_k.at(layer) : nullptr;
         const detail::KVRef* pv = first ? &batch->prefix_v.at(layer) : nullptr;
-        const bool want = hooks && hooks->matches(hook_name(layer, kHookPattern));
+        const bool want = hooks && hooks->matches_unmasked(pattern_name);
+        const std::vector<detail::MaskedKeys> masked = masks && !want
+                                                           ? detail::masked_keys(hooks, pattern_name, 0, first, T, H)
+                                                           : std::vector<detail::MaskedKeys>();
         Tensor pattern = want ? Tensor({H, T, nk}) : Tensor();
         std::vector<float> group_probs(want ? 0 : static_cast<size_t>(GR * nk)), out(static_cast<size_t>(GR * D));
         auto probs_of = [&](int64_t g) { return want ? pattern.ptr() + g * GR * nk : group_probs.data(); };
@@ -1281,6 +1422,7 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
             for (int64_t j = 0; j < rep; ++j) {
                 ha.slope = slopes.empty() ? 0.f : slopes[g * rep + j];
                 for (int64_t r = 0; r < T; ++r) ha.finish(P + (j * T + r) * nk, first + r, nk);
+                if (!masked.empty()) zero_masked(masked, g * rep + j, 0, T, 0, P + j * T * nk, nk);
             }
         };
         auto apply = [&](int64_t g) {  // into `out` (head j, row r) = row j T + r, then to z (T, H, D)
@@ -1296,7 +1438,7 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
             if (pattern.numel() != H * T * nk)
                 throw std::runtime_error(hook_name(layer, kHookPattern) + ": a hook changed the activation's size");
             for (int64_t g = 0; g < Hkv; ++g) apply(g);
-        } else if (pk && pk->h && first * D * Hkv >= side_by_side_values()) {
+        } else if (pk && pk->h && first * D * Hkv >= side_by_side_values() && masked.empty()) {
             // An fp16 cache: its prefix is read by kernels running on one core each (the library's float32 multiply
             // uses the matrix units), so over a long prefix the key / value heads go side by side, each with buffers
             // of its own (a short one costs less than waking the threads). Each head's arithmetic is the same
@@ -1321,18 +1463,22 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
                 apply(g);
             }
         }
-    } else {  // stacked segments: no hook_pattern (each segment has its own pattern)
+    } else {  // stacked segments: no hook_pattern (each segment has its own pattern), only masks
         std::vector<float> probs;
         for (size_t s = 0; s < batch->start.size(); ++s) {
             const int64_t first = batch->start[s], n = batch->len[s], off = batch->offset[s], nk = first + n;
             const detail::KVRef* pk = first ? &batch->prefix_k_of(s, layer) : nullptr;
             const detail::KVRef* pv = first ? &batch->prefix_v_of(s, layer) : nullptr;
+            const std::vector<detail::MaskedKeys> masked =
+                masks ? detail::masked_keys(hooks, pattern_name, static_cast<int64_t>(s), first, n, H)
+                      : std::vector<detail::MaskedKeys>();
             probs.resize(n * nk);
             for (int64_t h = 0; h < H; ++h) {
                 const int64_t g = h / rep;
                 ha.slope = slopes.empty() ? 0.f : slopes[h];
                 ha.pattern(q.ptr() + (h * T + off) * D, n, first, prefix_of(pk, g), k.ptr() + (g * T + off) * D,
                            probs.data(), nk);
+                if (!masked.empty()) zero_masked(masked, h, 0, n, 0, probs.data(), nk);
                 ha.apply(probs.data(), n, first, nk, prefix_of(pv, g), v.ptr() + (g * T + off) * D,
                          z + (off * H + h) * D, H * D);
             }
@@ -1818,7 +1964,7 @@ void Model::use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64
     // are too wide for the GPU's attention.
     bool pattern_hook = false;
     for (int64_t l = 0; l < L && hooks; ++l)
-        pattern_hook = pattern_hook || hooks->matches(layer_prefix(l) + "attn.hook_pattern");
+        pattern_hook = pattern_hook || hooks->matches_unmasked(layer_prefix(l) + "attn.hook_pattern");
     detail::Gpu* g = pattern_hook ? nullptr : detail::cached_pass_gpu(*this, T, cache.len_ == 0);
     if (!g) return;
     if (!cache.gpu_ || cache.gpu_->gpu.get() != g || cache.gpu_->regions != 1) {  // first use, or another model's GPU
@@ -1962,18 +2108,31 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     return forward_cached(tokens, kb, hooks, last_only, nullptr);
 }
 
-std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* hooks,
-                                          bool last_only, const std::vector<std::vector<int64_t>>* pick) const {
+std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb,
+                                          const std::vector<const Hooks*>& per_sequence, const Hooks* hooks,
+                                          bool last_only) const {
+    return forward_cached(tokens, kb, hooks, last_only, nullptr, &per_sequence);
+}
+
+std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* shared,
+                                          bool last_only, const std::vector<std::vector<int64_t>>* pick,
+                                          const std::vector<const Hooks*>* per_sequence) const {
     const int64_t L = cfg_.n_layers, n_seq = kb.size();
+    if (per_sequence && !per_sequence->empty() && std::ssize(*per_sequence) != n_seq)
+        throw std::invalid_argument(
+            std::format("forward_cached: {} sequences' hooks for a batch of {}", per_sequence->size(), n_seq));
     if (pick && std::ssize(*pick) != n_seq)
         throw std::invalid_argument(std::format("forward_cached: {} row lists for a batch of {}", pick->size(), n_seq));
     if (std::ssize(tokens) != n_seq)
         throw std::invalid_argument(
             std::format("forward_cached: {} token lists for a batch of {}", tokens.size(), n_seq));
-    for (int64_t l = 0; l < L && hooks; ++l)
-        if (hooks->matches(layer_prefix(l) + "attn.hook_pattern"))
-            throw std::invalid_argument(
-                "forward_cached: hook_pattern is not available in a batched pass (each sequence has its own)");
+    std::vector<const Hooks*> all_hooks{shared};
+    if (per_sequence) all_hooks.insert(all_hooks.end(), per_sequence->begin(), per_sequence->end());
+    for (const Hooks* h : all_hooks)
+        for (int64_t l = 0; l < L && h; ++l)
+            if (h->matches_unmasked(layer_prefix(l) + "attn.hook_pattern"))
+                throw std::invalid_argument("forward_cached: hook_pattern takes only masks (Intervention::mask) in a "
+                                            "batched pass (each sequence has its own)");
     // The sequences given tokens, as the batch's segments, rows stacked in order.
     std::vector<int64_t> seq_of;
     detail::RowBatch rb;
@@ -1997,6 +2156,17 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     std::vector<Tensor> out(static_cast<size_t>(n_seq));
     if (seq_of.empty()) return out;
     const int64_t S = std::ssize(seq_of), R = rb.rows();
+    // The pass's hooks: the shared ones, then each sequence's own on its rows.
+    const Hooks* hooks = shared;
+    Hooks pass_hooks;
+    if (per_sequence && !per_sequence->empty()) {
+        if (shared) pass_hooks.extend(*shared);
+        std::vector<const Hooks*> per(static_cast<size_t>(S));
+        for (int64_t sg = 0; sg < S; ++sg)
+            per[static_cast<size_t>(sg)] = (*per_sequence)[static_cast<size_t>(seq_of[static_cast<size_t>(sg)])];
+        pass_hooks.add_segments(per, rb.offset, rb.len, R);
+        hooks = pass_hooks.empty() ? nullptr : &pass_hooks;
+    }
     // The rows unembedded, in order: each segment's picked rows, its last, or (none listed) every row.
     std::vector<int64_t> logit_rows, logit_start, logit_n;  // per segment: where its logits start, and how many
     for (int64_t sg = 0; sg < S; ++sg) {

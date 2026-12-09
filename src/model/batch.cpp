@@ -76,6 +76,9 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
                     throw std::invalid_argument(
                         std::format("run_batch: position {} of prompt {}, which has {} tokens", q, i, T));
     }
+    if (!opt.prompt_hooks.empty() && std::ssize(opt.prompt_hooks) != n)
+        throw std::invalid_argument(
+            std::format("run_batch: {} prompts' hooks for {} prompts", opt.prompt_hooks.size(), prompts.size()));
     std::vector<int64_t> lengths(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) lengths[static_cast<size_t>(i)] = std::ssize(prompts[static_cast<size_t>(i)]);
     const std::vector<int64_t> starts =  // each pass's first prompt, then the end
@@ -113,13 +116,16 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
             });
         }
         KVBatch kb(k);
+        std::vector<const Hooks*> own;  // this pass's prompts' own hooks
+        if (!opt.prompt_hooks.empty())
+            own.assign(opt.prompt_hooks.begin() + first, opt.prompt_hooks.begin() + last);
         std::vector<Tensor> logits;
         if (opt.logits == BatchRows::all || opt.logits == BatchRows::last) {
-            logits = m.forward_cached(group, kb, &h, opt.logits == BatchRows::last);
+            logits = m.forward_cached(group, kb, &h, opt.logits == BatchRows::last, nullptr, &own);
         } else {
             std::vector<std::vector<int64_t>> pick(static_cast<size_t>(k));
             for (int64_t i = 0; i < k; ++i) pick[static_cast<size_t>(i)] = kept(opt.logits, std::ssize(group[static_cast<size_t>(i)]), given(i));
-            logits = m.forward_cached(group, kb, &h, false, &pick);
+            logits = m.forward_cached(group, kb, &h, false, &pick, &own);
         }
         for (int64_t i = 0; i < k; ++i) out.logits[static_cast<size_t>(first + i)] = std::move(logits[static_cast<size_t>(i)]);
     }

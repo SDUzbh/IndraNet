@@ -100,6 +100,8 @@ int main(int argc, char** argv) {
             [&] { test_interventions(m); });
         run("analysis", "projections = hook functions, CPU and GPU, merged in a job; bad ones refused: " + name,
             [&] { test_projections(m); });
+        run("analysis", "attention masks = hook functions: whole, cached, stacked, run_batch, generate_batch: " + name,
+            [&] { test_masks(m); });
         run("analysis", "generate_batch = generate on each, per-sequence hooks, traces: " + name,
             [&] { test_generate_batch(m); });
         run("analysis", "generate: greedy = argmax, stops, hooks, sampling: " + name, [&] { test_generate(m); });

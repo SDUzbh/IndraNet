@@ -4,6 +4,7 @@
 // e.g. "blocks.0.attn.hook_pattern" is (H, T, T) here and (1, H, T, T) in PyTorch.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -56,13 +57,18 @@ using NameFilter = std::function<bool(const std::string& name)>;
 // pass need not stop and copy the activation back as it does for a hook function. Positions are the activation's
 // rows: its first dimension, or for attn.hook_q, hook_k and hook_v, which are (heads, rows, D), its second. Within a
 // position, the span offset .. offset + length - 1 of its values in order is edited: hook_z's (H, D), say, has head h
-// at offset h * D, length D (and hook_q, hook_k, hook_v the same). Not for attn.hook_pattern.
+// at offset h * D, length D (and hook_q, hook_k, hook_v the same). At attn.hook_pattern only Op::mask, which only
+// goes there.
 struct Intervention {
     // value + v, value * v, v; or project: each position's span x becomes x - P x + P t, P the orthogonal projection
     // onto the span of `basis`'s columns (or, with `complement`, onto its orthogonal complement) and t the position's
     // values (none: 0). So with no values the subspace's component is removed (or, with complement, only it is
     // kept), and with another run's activations as values that component is swapped in from there.
-    enum class Op { add, multiply, set, project };
+    // mask (at attn.hook_pattern): the attention weights of the queries and keys `spans` names set to 0 after the
+    // softmax (the others not renormalized), in every head or those `heads` lists. In sequence positions, not rows:
+    // a mask means the same in a whole pass, a KV cache's later pass or generation's steps, and each sequence of a
+    // batched pass (positions from 0 each).
+    enum class Op { add, multiply, set, project, mask };
     Op op = Op::set;
     std::vector<int64_t> rows;  // the positions (negative: from the end), in any order, none twice; empty: every one
     int64_t offset = 0;         // the span's start in each position's values
@@ -75,6 +81,10 @@ struct Intervention {
     // Shared, so copies of the intervention (one per pass of a job, say) don't copy it.
     std::shared_ptr<const std::vector<float>> basis;
     bool complement = false;  // project: onto the basis's orthogonal complement
+    // mask: (query_start, query_end, key_start, key_end), ends excluded: the weights of keys key_start ..
+    // key_end - 1 for queries query_start .. query_end - 1 (positions in their sequence).
+    std::vector<std::array<int64_t, 4>> spans;
+    std::vector<int64_t> heads;  // mask: the query heads masked (none: all)
 
     static Intervention add(std::vector<float> v);  // every position's values (from the first) + v
     static Intervention scale(float s);             // every value x s
@@ -87,6 +97,8 @@ struct Intervention {
     // for each position edited.
     static Intervention project(std::vector<float> basis, int64_t k, std::vector<float> targets = {},
                                 bool complement = false, std::vector<int64_t> rows = {});
+    // An attention knock-out at attn.hook_pattern (Op::mask): spans as Intervention::spans, heads (none: all).
+    static Intervention mask(std::vector<std::array<int64_t, 4>> spans, std::vector<int64_t> heads = {});
 };
 
 class Hooks {
@@ -125,6 +137,20 @@ class Hooks {
     bool matches(const std::string& name) const;           // whether run(name) would call anything
     bool changes(const std::string& name) const;           // ... anything but captures
     bool empty() const { return entries_.empty(); }
+    // Internal (attention): the masks (Op::mask) at `name`, each with the segment of a batched pass it is kept to
+    // (-1: every one); and whether anything else wants `name` (a hook function or a capture needs the pattern).
+    struct MaskStep {
+        const Intervention* mask;
+        int64_t segment;
+    };
+    std::vector<MaskStep> masks(const std::string& name) const;
+    bool matches_unmasked(const std::string& name) const;
+    // Internal (Model::forward_cached on several sequences): adds hooks for a pass of stacked segments from each
+    // segment's own (per[sg], or null), its rows offset[sg] .. offset[sg] + len[sg] - 1 of `rows`: its interventions
+    // on its rows (masks kept to its positions), as the pass's own (so a GPU pass runs them), and its other hooks
+    // on a copy of its rows (a hook function's edit written back), in its order.
+    Hooks& add_segments(const std::vector<const Hooks*>& per, const std::vector<int64_t>& offset,
+                        const std::vector<int64_t>& len, int64_t rows);
 
   private:
     struct Entry {
@@ -133,6 +159,7 @@ class Hooks {
         bool capture;
         ActivationCache* store = nullptr;     // add_store's (fn unused)
         std::shared_ptr<Intervention> edit = nullptr;  // add_intervention's (fn unused)
+        int64_t segment = -1;                 // a mask's segment (add_segments)
     };
     std::vector<Entry> entries_;
 };
@@ -266,22 +293,30 @@ class Model {
     // chunks of tokens large enough, for single tokens of models of a few hundred million weights or more,
     // and always in GPU-only mode; then the cache keeps a copy of its keys and values on the GPU, appended
     // to there (a prompt's go straight in), and the pass, final norm and unembedding included, is one GPU
-    // submission (with fp16 weights, fp16 multiplies: see WeightFormat). Not when a hook reads hook_pattern, or a
-    // layer's heads are too wide for the GPU's attention: the CPU then (a prompt: forward()'s whole pass).
+    // submission (with fp16 weights, fp16 multiplies: see WeightFormat). Not when a hook reads hook_pattern (masks,
+    // Intervention::mask, are fine), or a layer's heads are too wide for the GPU's attention: the CPU then (a
+    // prompt: forward()'s whole pass).
     Tensor forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks = nullptr,
                           bool last_only = false) const;
     // Several sequences in one pass: tokens[i] continues sequence i of `batch` (empty: it sits this call
     // out). Returns each sequence's logits as forward_cached would give them (an empty tensor for one that
     // sat out). The sequences' rows are stacked in order, so hooks see (rows of every sequence given
-    // tokens, ...): hook_q / hook_k / hook_v (H, rows, D), the others (rows, ...). hook_pattern is not
-    // available (each sequence has its own pattern): a hook on it is refused. On the GPU under the same
-    // rules as forward_cached, the batch keeping every sequence's keys and values there.
+    // tokens, ...): hook_q / hook_k / hook_v (H, rows, D), the others (rows, ...). At hook_pattern only masks
+    // (Intervention::mask; each sequence has its own pattern): another hook there is refused. On the GPU under the
+    // same rules as forward_cached, the batch keeping every sequence's keys and values there.
     std::vector<Tensor> forward_cached(const std::vector<Tokens>& tokens, KVBatch& batch, const Hooks* hooks = nullptr,
+                                       bool last_only = false) const;
+    // The same with each sequence's own hooks too (per_sequence[i] for sequence i, or null; empty: none), after
+    // `hooks`: they see only that sequence's rows (positions given as its own), and their interventions are the
+    // pass's own (on the GPU they run there; a mask in the sequence's positions).
+    std::vector<Tensor> forward_cached(const std::vector<Tokens>& tokens, KVBatch& batch,
+                                       const std::vector<const Hooks*>& per_sequence, const Hooks* hooks = nullptr,
                                        bool last_only = false) const;
     // Internal (run_batch, tfi/batch.h): the same, unembedding only rows (*pick)[i] of sequence i (indices into
     // tokens[i], in the order given; none: no logits, (0, vocab)), or as last_only says when pick is null.
     std::vector<Tensor> forward_cached(const std::vector<Tokens>& tokens, KVBatch& batch, const Hooks* hooks,
-                                       bool last_only, const std::vector<std::vector<int64_t>>* pick) const;
+                                       bool last_only, const std::vector<std::vector<int64_t>>* pick,
+                                       const std::vector<const Hooks*>* per_sequence = nullptr) const;
     // Internal, for speculative decoding: position `pos` (< cache.size()) computed again from block `layer`
     // on, `resid` (1, d_model) being its input to that block (what blocks.<layer>.hook_resid_pre sees).
     // Blocks before `layer` keep the keys and values the cache has at `pos`; later blocks get new ones

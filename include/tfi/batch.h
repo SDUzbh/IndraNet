@@ -31,8 +31,12 @@ struct BatchOptions {
     // end (-1: the last token). Needed (one list per prompt) only if logits or capture_rows asks for positions.
     std::vector<std::vector<int64_t>> positions;
     // Run on each stacked pass, as Model::forward_cached's batched form runs them: activations hold every prompt of
-    // the pass, rows stacked in order (hook_q / hook_k / hook_v: (H, rows, D)); no hook_pattern.
+    // the pass, rows stacked in order (hook_q / hook_k / hook_v: (H, rows, D)); at hook_pattern only masks
+    // (Intervention::mask, in each prompt's positions).
     const Hooks* hooks = nullptr;
+    // Each prompt's own hooks (empty, or one per prompt, each may be null), after `hooks`: they see only that
+    // prompt's rows, and its interventions run as the pass's own (on the GPU there; a mask in its positions).
+    std::vector<const Hooks*> prompt_hooks;
     // Rows per pass; 0: the setting batching.max_rows (with every row's logits, fewer: batching.logits_bytes). A
     // longer prompt runs alone.
     int64_t max_rows = 0;

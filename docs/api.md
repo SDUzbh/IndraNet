@@ -42,6 +42,8 @@ steer.add_intervention("blocks.6.hook_resid_post", Intervention::add(direction))
 steer.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(3, d_head)); // (zero ablation of head 3)
 steer.add_intervention("blocks.9.hook_resid_post", Intervention::project(Q, k));  // or project it: x - Q Q^T x, Q
 // (d, k) orthonormal; with targets t, x - P x + P t (another run's component swapped in), complement: P = I - Q Q^T
+steer.add_intervention("blocks.9.attn.hook_pattern", Intervention::mask({{12, 40, 0, 5}}, {3}));  // knock-out:
+// queries at positions 12..39 to keys 0..4 set to 0 after the softmax (not renormalized), head 3 (all without)
 Tensor steered = m.forward(t, &steer);                       // on the GPU these run as ops: no copy to the host
 ActivationCache store;                                       // captures with no hook function: also kept on the
 steer.add_store([](const std::string& n) { return n.ends_with("hook_z"); }, store);  // GPU until handed over
@@ -65,6 +67,8 @@ BatchOptions bo;                                             // tfi/batch.h: man
 bo.capture = [](const std::string& n) { return n == "blocks.1.hook_resid_post"; };  // batching.max_rows rows
 bo.capture_rows = BatchRows::last;                           // logits and captures: all, last, positions or none
 BatchResult br = run_batch(m, prompts, bo);                  // br.logits[i] (1, vocab), br.activations[i]
+bo.prompt_hooks = {&steer, nullptr, &hooks};                 // each prompt's own hooks, on its rows (masks in its
+                                                             // positions); bo.hooks: one set for the stacked passes
 
 GenerateOptions opt;                                         // tfi/generate.h
 opt.max_new_tokens = 20;
@@ -135,6 +139,9 @@ Q, _ = np.linalg.qr(directions)            # (d_model, k): a subspace's orthonor
 logits = m.forward(t, hooks={"blocks.9.hook_resid_post": tfi.Intervention.project(Q)})   # its component removed
 swap = tfi.Intervention.project(Q, targets=other[[-1]], complement=True, rows=[-1])  # the last position's part off
 logits = m.forward(t, hooks={"blocks.9.hook_resid_post": swap})   # the subspace from another run's (other: its cache)
+cut = tfi.Intervention.mask([(12, 0, 5), (20, 40, 0, 5)], heads=[3])   # attention knock-out: query 12 and queries
+logits = m.forward(t, hooks={"blocks.9.attn.hook_pattern": cut})        # 20..39 to keys 0..4, head 3, 0 after the
+                                                                         # softmax (not renormalized)
 
 mary, john = m.tokenize(" Mary", False)[0], m.tokenize(" John", False)[0]
 dla = tfi.direct_logit_attribution(m, t, pos=-1, target=mary, other=john)     # labels, values, sum, actual
@@ -161,6 +168,8 @@ logits = m.forward_cached(t, cache)
 logits = m.forward_cached([mary], cache)   # (1, vocab); hooks see the new rows
 logits, acts = m.run_batch(prompts, names=["blocks.9.hook_resid_post"], rows="last")  # many prompts (lists
                                            # or strings) per pass: last-row logits, each prompt's activations
+logits, _ = m.run_batch(prompts, hooks=[{"blocks.9.attn.hook_pattern": tfi.Intervention.mask([(q, 0, 5)])}
+                                        for q in query_positions])   # a dict per prompt: in its own positions
 ```
 
 The functions mirror the C++ API (`logit_lens`, `head_scores`, `patch`, `metric_gradients`,

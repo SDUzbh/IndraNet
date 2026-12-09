@@ -54,6 +54,17 @@ struct ResolvedEdit {
 };
 ResolvedEdit resolve_edit(const Intervention& e, const std::string& name, int64_t rows, int64_t width);
 
+// The attention weights masks knock out (Intervention::mask) in one segment of a pass, positions start ..
+// start + len - 1, H heads: (the segment's row, head, keys k0 .. k1 - 1), keys up to the row's own position only.
+// Throws std::invalid_argument for a bad mask (spans out of order, a head out of range).
+struct MaskedKeys {
+    int64_t row, head, k0, k1;
+};
+void masked_keys(const Intervention& mask, int64_t start, int64_t len, int64_t H, std::vector<MaskedKeys>& out);
+// Every mask at hook point `name` (a layer's attn.hook_pattern) for segment `segment` of the pass.
+std::vector<MaskedKeys> masked_keys(const Hooks* hooks, const std::string& name, int64_t segment, int64_t start,
+                                    int64_t len, int64_t H);
+
 // Whether a hook point's activation is (heads, rows, D): attn.hook_q, hook_k, hook_v.
 inline bool heads_first_hook(const std::string& name) {
     return name.ends_with("attn.hook_q") || name.ends_with("attn.hook_k") || name.ends_with("attn.hook_v");

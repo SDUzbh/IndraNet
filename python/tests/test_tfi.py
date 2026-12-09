@@ -565,6 +565,63 @@ def test_generate_trace_and_captures(tfi, tmp_path):
         tfi.generate(tfi.Model.load(str(post)), TOKENS, max_new_tokens=2, trace=True)
 
 
+def test_attention_masks(tfi, tmp_path):
+    """Intervention.mask = a numpy hook zeroing the same pattern entries: one prompt, run_batch with a mask per prompt
+    (a list of hook dicts), generate_batch."""
+    _, path = exported(tmp_path, n_kv_heads=2)
+    m = tfi.Model.load(str(path))
+    prompts = [TOKENS, [3, 8, 1, 5, 2, 9], CORRUPT + [4, 4]]
+    name = "blocks.1.attn.hook_pattern"
+
+    def zeroing(spans, heads=None):  # the hook doing what Intervention.mask(spans, heads) does
+        def hook(P, n):
+            hs = slice(None) if heads is None else heads
+            for s in spans:
+                q0, q1, k0, k1 = (s[0], s[0] + 1, s[1], s[2]) if len(s) == 3 else s
+                P[hs, q0:q1, k0:k1] = 0
+        return hook
+    cuts = [[(len(TOKENS) - 1, 1, 4)], [(2, 6, 0, 2)], [(1, 4, 0, 1), (len(CORRUPT) + 1, 2, 5)]]
+    heads = [None, [1], [0, 1]]
+    want = [m.forward(p, hooks={name: zeroing(c, h)}) for p, c, h in zip(prompts, cuts, heads)]
+    masks = [tfi.Intervention.mask(c, heads=h) for c, h in zip(cuts, heads)]
+    assert masks[1].op == "mask" and masks[1].spans == [[2, 6, 0, 2]] and masks[1].heads == [1]
+    assert masks[0].spans == [[len(TOKENS) - 1, len(TOKENS), 1, 4]]
+    np.testing.assert_allclose(m.forward(TOKENS, hooks={name: masks[0]}), want[0], rtol=1e-4, atol=1e-5)
+    assert np.abs(want[0] - m.forward(TOKENS)).max() > 1e-3
+    logits, _ = m.run_batch(prompts, logits="all", hooks=[{name: e} for e in masks])
+    for got, w in zip(logits, want):
+        np.testing.assert_allclose(got, w, rtol=1e-4, atol=1e-5)
+    # None for a prompt without; one dict: the same mask (positions) in every prompt.
+    logits, _ = m.run_batch(prompts, logits="all", hooks=[None, {name: masks[1]}, None])
+    np.testing.assert_allclose(logits[0], m.forward(TOKENS), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(logits[1], want[1], rtol=1e-4, atol=1e-5)
+    logits, _ = m.run_batch(prompts[1:2] * 2, logits="all", hooks={name: masks[1]})
+    for got in logits:
+        np.testing.assert_allclose(got, want[1], rtol=1e-4, atol=1e-5)
+    # Hook functions per prompt see only their prompt's rows.
+    seen = []
+    def halve(a, n):
+        seen.append(a.shape[0])
+        a *= 0.5
+    logits, _ = m.run_batch(prompts, logits="all", hooks=[None, {"blocks.0.hook_mlp_out": halve}, None])
+    assert seen == [len(prompts[1])]
+    np.testing.assert_allclose(logits[1], m.forward(prompts[1], hooks={"blocks.0.hook_mlp_out": lambda a, n: a * 0.5}),
+                               rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(logits[2], m.forward(prompts[2]), rtol=1e-4, atol=1e-5)
+    # generate_batch: a generated token's query cut from the prompt's start = generate() with the mask alone.
+    late = {name: tfi.Intervention.mask([(len(TOKENS) + 1, 0, 3)])}
+    got = tfi.generate_batch(m, [TOKENS, prompts[1]], max_new_tokens=4, hooks=[late, None])
+    assert got == [tfi.generate(m, TOKENS, max_new_tokens=4, hooks=late), tfi.generate(m, prompts[1], max_new_tokens=4)]
+    with pytest.raises(ValueError, match="one dict per prompt"):
+        m.run_batch(prompts, hooks=[None])
+    with pytest.raises(ValueError, match="span"):
+        tfi.Intervention.mask([(1, 2)])
+    with pytest.raises(ValueError, match="hook_pattern"):
+        m.forward(TOKENS, hooks={"blocks.0.hook_resid_post": masks[0]})
+    with pytest.raises(ValueError, match="hook_pattern"):  # a hook function there: not in a batched pass
+        m.run_batch(prompts, hooks=[{name: zeroing(cuts[0])}, None, None])
+
+
 def test_generate_batch(tfi, tmp_path):
     """generate_batch: sequence i = generate() with seed + i; hooks per sequence or for all; captures see each
     sequence's own rows; traces per sequence."""

@@ -341,66 +341,6 @@ Tokens generate(const Model& model, const Tokens& prompt, const GenerateOptions&
     return out;
 }
 
-namespace {
-
-// Hooks for a batched pass that give each sequence its own hooks: every hook point's stacked activation
-// split into each sequence's rows (dimension 1 for hook_q / hook_k / hook_v, (H, rows, D); dimension 0
-// otherwise), that sequence's hooks run on its slice, and what they leave written back. A hook point that
-// only captures stays a capture (a GPU pass doesn't stop for it).
-struct PerSequenceHooks {
-    std::vector<Hooks> of;                                              // per sequence
-    std::vector<std::pair<int64_t, std::pair<int64_t, int64_t>>> segs;  // this pass: (sequence, (first row, rows))
-    Hooks all;
-
-    static bool heads_first(const std::string& n) {
-        return n.ends_with("attn.hook_q") || n.ends_with("attn.hook_k") || n.ends_with("attn.hook_v");
-    }
-    void each(const std::string& name, Tensor& act, bool write) {
-        const int dim = heads_first(name) ? 1 : 0;
-        const int64_t outer = dim ? act.shape[0] : 1, rows = act.shape[dim];
-        int64_t inner = 1;
-        for (int64_t k = dim + 1; k < act.dim(); ++k) inner *= act.shape[k];
-        for (const auto& sg : segs) {
-            const Hooks& h = of[sg.first];
-            if (!h.matches(name)) continue;
-            const int64_t r0 = sg.second.first, n = sg.second.second;
-            Shape shape = act.shape;
-            shape[dim] = n;
-            Tensor slice(shape);
-            for (int64_t o = 0; o < outer; ++o)
-                std::copy(act.ptr() + (o * rows + r0) * inner, act.ptr() + (o * rows + r0 + n) * inner,
-                          slice.ptr() + o * n * inner);
-            h.run(name, slice);
-            if (!write) continue;
-            if (slice.shape != shape) throw std::runtime_error(name + ": a hook changed the activation's shape");
-            for (int64_t o = 0; o < outer; ++o)
-                std::copy(slice.ptr() + o * n * inner, slice.ptr() + (o + 1) * n * inner,
-                          act.ptr() + (o * rows + r0) * inner);
-        }
-    }
-    explicit PerSequenceHooks(size_t n) : of(n) {
-        all.add_filter(
-            [this](const std::string& name) {
-                for (const Hooks& h : of)
-                    if (h.changes(name)) return true;
-                return false;
-            },
-            [this](const std::string& name, Tensor& act) { each(name, act, true); });
-        all.add_capture(
-            [this](const std::string& name) {
-                bool any = false;
-                for (const Hooks& h : of) {
-                    if (h.changes(name)) return false;  // handled above
-                    any = any || h.matches(name);
-                }
-                return any;
-            },
-            [this](const std::string& name, Tensor& act) { each(name, act, false); });
-    }
-};
-
-}  // namespace
-
 std::vector<Tokens> generate_batch(const Model& model, const std::vector<Tokens>& prompts,
                                    const GenerateOptions& options, const std::vector<const Hooks*>& hooks,
                                    std::vector<std::vector<TraceStep>>* traces) {
@@ -430,41 +370,32 @@ std::vector<Tokens> generate_batch(const Model& model, const std::vector<Tokens>
     if (options.kv_clamped) *options.kv_clamped = 0;
     if (n == 0 || options.max_new_tokens == 0) return out;
 
-    PerSequenceHooks ph(n);
+    // Each sequence's hooks and its trace's captures: the batched pass runs them on its rows only (its
+    // interventions as the pass's own, on the GPU there).
+    std::vector<Hooks> own(n);
     std::vector<std::optional<detail::TraceRecorder>> recs(n);
-    bool any_hooks = false;
+    std::vector<const Hooks*> per(n, nullptr);
     for (size_t i = 0; i < n; ++i) {
-        if (!hooks.empty() && hooks[i]) {
-            ph.of[i].extend(*hooks[i]);
-            any_hooks = true;
-        }
+        if (!hooks.empty() && hooks[i]) own[i].extend(*hooks[i]);
         if (traces) {
             recs[i].emplace(model, options.trace);
             detail::TraceRecorder* r = &*recs[i];
-            ph.of[i].add_capture([r](const std::string& nm) { return r->points.contains(nm); },
-                                 [r](const std::string& nm, Tensor& a) { r->capture(nm, a); });
-            any_hooks = true;
+            own[i].add_capture([r](const std::string& nm) { return r->points.contains(nm); },
+                               [r](const std::string& nm, Tensor& a) { r->capture(nm, a); });
         }
+        if (!own[i].empty()) per[i] = &own[i];
     }
     if (traces) traces->assign(n, {});
 
     KVBatch batch(static_cast<int64_t>(n));
     std::vector<Tokens> step = prompts;
     for (;;) {
-        ph.segs.clear();
-        int64_t row = 0;
-        for (size_t i = 0; i < n; ++i)
-            if (!step[i].empty()) {
-                ph.segs.push_back({static_cast<int64_t>(i), {row, std::ssize(step[i])}});
-                row += std::ssize(step[i]);
-            }
-        if (ph.segs.empty()) {
+        if (std::ranges::all_of(step, [](const Tokens& t) { return t.empty(); })) {
             if (options.kv_clamped)
                 for (int64_t i = 0; i < batch.size(); ++i) *options.kv_clamped += batch[i].clamped();
             return out;
         }
-        const std::vector<Tensor> logits =
-            model.forward_cached(step, batch, any_hooks ? &ph.all : nullptr, /*last_only=*/true);
+        const std::vector<Tensor> logits = model.forward_cached(step, batch, per, nullptr, /*last_only=*/true);
         for (size_t i = 0; i < n; ++i) {
             if (step[i].empty()) continue;
             const Tensor& lg = logits[i];

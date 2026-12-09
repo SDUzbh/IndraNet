@@ -7,6 +7,7 @@
 //
 // Threads: every engine call runs with the GIL released, so other Python threads (a web server's)
 // keep running; Python hook functions take it back while they run.
+#include <array>
 #include <format>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -417,6 +418,27 @@ NB_MODULE(_tfi, mod) {
             "Every position's values (from the first) + vector: e.g. a steering vector at hook_resid_post.")
         .def_static("scale", &Intervention::scale, "factor"_a, "Every value x factor.")
         .def_static(
+            "mask",
+            [](nb::handle spans, std::optional<std::vector<int64_t>> heads) {
+                std::vector<std::array<int64_t, 4>> out;
+                for (nb::handle sp : spans) {
+                    const std::vector<int64_t> v = nb::cast<std::vector<int64_t>>(sp);
+                    if (v.size() == 3) out.push_back({v[0], v[0] + 1, v[1], v[2]});
+                    else if (v.size() == 4) out.push_back({v[0], v[1], v[2], v[3]});
+                    else
+                        throw std::invalid_argument(
+                            "Intervention.mask: each span is (query, key_start, key_end) or (query_start, query_end, "
+                            "key_start, key_end)");
+                }
+                return Intervention::mask(std::move(out), heads.value_or(std::vector<int64_t>{}));
+            },
+            "spans"_a, "heads"_a = nb::none(),
+            "At blocks.l.attn.hook_pattern: the attention weights from the query positions to the key positions of "
+            "each span set to 0 after the softmax (not renormalized). A span is (query, key_start, key_end) or "
+            "(query_start, query_end, key_start, key_end), ends exclusive, in the sequence's own positions (a KV "
+            "cache's later chunk included); keys a query can't see are left alone. heads: the query heads (all "
+            "without). In batched passes give each prompt its own (run_batch / generate_batch hooks lists).")
+        .def_static(
             "set_head",
             [float_values](int64_t head, int64_t head_dim, std::optional<nb::handle> values,
                            std::optional<std::vector<int64_t>> rows) {
@@ -451,9 +473,17 @@ NB_MODULE(_tfi, mod) {
                          return e.op == Intervention::Op::add        ? "add"
                                 : e.op == Intervention::Op::multiply ? "multiply"
                                 : e.op == Intervention::Op::project  ? "project"
+                                : e.op == Intervention::Op::mask     ? "mask"
                                                                      : "set";
                      })
         .def_ro("complement", &Intervention::complement)
+        .def_ro("heads", &Intervention::heads)
+        .def_prop_ro("spans",
+                     [](const Intervention& e) {
+                         std::vector<std::vector<int64_t>> v;
+                         for (const auto& s : e.spans) v.push_back({s[0], s[1], s[2], s[3]});
+                         return v;
+                     })
         .def_prop_ro("basis",
                      [](const Intervention& e) -> nb::object {
                          if (!e.basis || e.length <= 0) return nb::none();
@@ -605,8 +635,7 @@ NB_MODULE(_tfi, mod) {
             "run_batch",
             [](const Model& m, const nb::list& prompts, const std::string& logits,
                std::optional<std::vector<std::string>> names, const std::string& rows,
-               std::optional<std::vector<std::vector<int64_t>>> positions, std::optional<nb::dict> hooks,
-               int64_t max_rows) {
+               std::optional<std::vector<std::vector<int64_t>>> positions, nb::object hooks, int64_t max_rows) {
                 std::vector<Tokens> toks;
                 for (nb::handle p : prompts) {
                     if (nb::isinstance<nb::str>(p)) {
@@ -623,8 +652,24 @@ NB_MODULE(_tfi, mod) {
                 if (names) o.capture = names_filter(m, names);
                 if (positions) o.positions = std::move(*positions);
                 o.max_rows = max_rows;
-                std::optional<Hooks> h = python_hooks(m, hooks);
-                if (h) o.hooks = &*h;
+                // hooks: one dict for every prompt (run on the stacked passes), or a list with a dict (or None) per
+                // prompt (each run on its prompt's rows).
+                std::optional<Hooks> h;
+                std::vector<std::optional<Hooks>> own;
+                if (nb::isinstance<nb::dict>(hooks)) {
+                    h = python_hooks(m, nb::cast<nb::dict>(hooks));
+                    if (h) o.hooks = &*h;
+                } else if (!hooks.is_none()) {
+                    nb::list l = nb::cast<nb::list>(hooks);
+                    if (l.size() != toks.size())
+                        throw std::invalid_argument("run_batch: hooks: one dict per prompt (or one dict for all)");
+                    own.resize(toks.size());
+                    o.prompt_hooks.assign(toks.size(), nullptr);
+                    for (size_t i = 0; i < toks.size(); ++i) {
+                        if (!l[i].is_none()) own[i] = python_hooks(m, nb::cast<nb::dict>(l[i]));
+                        if (own[i]) o.prompt_hooks[i] = &*own[i];
+                    }
+                }
                 BatchResult r;
                 {
                     nb::gil_scoped_release release;
@@ -641,7 +686,9 @@ NB_MODULE(_tfi, mod) {
             "positions 0..: ([logits per prompt], [{hook name: activation} per prompt]). logits and rows choose the "
             "rows kept of the logits and of the activations of the hook points in names: 'all', 'last', 'positions' "
             "(positions: one list per prompt, negative from the end) or 'none'. Each prompt's results are its own "
-            "pass's, up to rounding. hooks see the stacked passes (rows of every prompt; no hook_pattern).")
+            "pass's, up to rounding. hooks: one dict, which sees the stacked passes (rows of every prompt), or a list "
+            "with a dict (or None) per prompt, each seeing its prompt's rows, its Interventions run on the GPU there. "
+            "At hook_pattern only Intervention.mask, in each prompt's own positions.")
         .def(
             "embed",
             [](const Model& m, const Tokens& tokens) {
