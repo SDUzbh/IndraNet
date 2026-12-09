@@ -1887,7 +1887,7 @@ void KVCache::sync_cpu() const {
     if (cpu_len_ >= len_) return;
     if (!gpu_ || gpu_len_ < len_) throw std::logic_error("KVCache: positions held on neither side");
     reserve_cpu(len_);
-    const int64_t Tp = gpu_->cap * gpu_->regions, base = region_ * gpu_->cap;
+    const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     auto gpu_halves = [&](int slot) { return reinterpret_cast<const uint16_t*>(gpu_->seq->data(slot)); };
     for (size_t l = 0; l < k_.size(); ++l) {
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
@@ -1932,7 +1932,7 @@ void KVCache::check() const {
             std::format("KVCache: up-to-date prefixes {} (CPU), {} (GPU) for {} positions", cpu_len_, gpu_len_, len_));
     const int64_t both = std::min(cpu_len_, gpu_len_);
     if (!gpu_ || both == 0) return;
-    const int64_t Tp = gpu_->cap * gpu_->regions, base = region_ * gpu_->cap;
+    const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
     auto gpu_halves = [&](int slot) { return reinterpret_cast<const uint16_t*>(gpu_->seq->data(slot)); };
     for (size_t l = 0; l < k_.size(); ++l) {
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
@@ -2257,12 +2257,24 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     // sequence's keys and values kept there, a region each (each cache's GPU copy is its region).
     detail::Gpu* g = detail::cached_pass_gpu(*this, R, false);
     if (g) {
-        int64_t need = 0;
-        for (int64_t sg = 0; sg < S; ++sg) need = std::max(need, rb.start[sg] + rb.len[sg]);
+        // Each sequence's region holds what it will (KVBatch::reserve), or what it needs now and room to grow.
+        std::vector<int64_t> need(static_cast<size_t>(n_seq));
+        for (int64_t i = 0; i < n_seq; ++i) need[static_cast<size_t>(i)] = kb.caches_[static_cast<size_t>(i)].len_;
+        for (int64_t sg = 0; sg < S; ++sg) need[static_cast<size_t>(seq_of[sg])] = rb.start[sg] + rb.len[sg];
         const bool fresh = !kb.gpu_ || kb.gpu_->gpu.get() != g || kb.gpu_->regions != n_seq || kb.gpu_->half != half;
-        if (fresh || need > kb.gpu_->cap) {
+        bool grow = fresh;
+        for (int64_t i = 0; i < n_seq && !grow; ++i) grow = need[static_cast<size_t>(i)] > kb.gpu_->room(i);
+        if (grow) {
             // A new or grown GPU copy loses what the old one held: every sequence's CPU side catches up first.
             for (const KVCache& c : kb.caches_) c.sync_cpu();
+            std::vector<int64_t> starts{0};
+            for (int64_t i = 0; i < n_seq; ++i) {
+                const int64_t n = need[static_cast<size_t>(i)];
+                const int64_t hint = i < std::ssize(kb.room_) ? kb.room_[static_cast<size_t>(i)] : 0;
+                int64_t room = hint >= n ? hint : n + std::max<int64_t>(256, n / 2);
+                if (!fresh) room = std::max(room, kb.gpu_->room(i));
+                starts.push_back(starts.back() + room);
+            }
             if (fresh) {
                 auto kv = std::make_shared<detail::GpuKV>();
                 kv->gpu = gpu_.gpu;
@@ -2272,14 +2284,11 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
                 kb.gpu_ = std::move(kv);
             }
             detail::GpuKV& kv = *kb.gpu_;
-            if (need > kv.cap) {
-                kv.cap = std::max({need + std::max<int64_t>(256, need / 2), 2 * kv.cap});
-                for (int64_t l = 0; l < L; ++l) {
-                    const int64_t n =
-                        kv_floats(half, layer_cfgs_[l].kv_heads() * kv.cap * n_seq * layer_cfgs_[l].head_dim());
-                    kv.seq->reserve(detail::GpuKV::keys(l), n);
-                    kv.seq->reserve(detail::GpuKV::values(l), n);
-                }
+            kv.starts = std::move(starts);
+            for (int64_t l = 0; l < L; ++l) {
+                const int64_t n = kv_floats(half, layer_cfgs_[l].kv_heads() * kv.positions() * layer_cfgs_[l].head_dim());
+                kv.seq->reserve(detail::GpuKV::keys(l), n);
+                kv.seq->reserve(detail::GpuKV::values(l), n);
             }
             for (int64_t i = 0; i < n_seq; ++i) {
                 KVCache& c = kb.caches_[i];
@@ -2289,19 +2298,19 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
             }
         }
         detail::GpuKV& kv = *kb.gpu_;
-        const int64_t Tp = kv.cap * n_seq;
+        const int64_t Tp = kv.positions();
         for (int64_t sg = 0; sg < S; ++sg) {  // positions only the CPU holds, per sequence, up to its region
             const int64_t i = seq_of[sg], start = rb.start[sg];
             KVCache& c = kb.caches_[i];
             for (int64_t l = 0; l < L && c.gpu_len_ < start; ++l) {
                 const KVCache::Store &ck = c.k_[l], &cv = c.v_[l];
-                upload_rows(kv, detail::GpuKV::keys(l), ck.f.data(), ck.h.data(), ck.H, ck.cap, ck.D, Tp, i * kv.cap,
+                upload_rows(kv, detail::GpuKV::keys(l), ck.f.data(), ck.h.data(), ck.H, ck.cap, ck.D, Tp, kv.base(i),
                             c.gpu_len_, start);
-                upload_rows(kv, detail::GpuKV::values(l), cv.f.data(), cv.h.data(), cv.H, cv.cap, cv.D, Tp, i * kv.cap,
+                upload_rows(kv, detail::GpuKV::values(l), cv.f.data(), cv.h.data(), cv.H, cv.cap, cv.D, Tp, kv.base(i),
                             c.gpu_len_, start);
             }
             c.gpu_len_ = start;
-            rb.kbase.push_back(i * kv.cap);
+            rb.kbase.push_back(kv.base(i));
         }
         rb.gpu = g;
         rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU

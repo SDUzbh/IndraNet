@@ -5,6 +5,7 @@
 // Gpu::Seq operations (backend/backend.h), from the same weights and config as the CPU's Model::block (model.cpp) and
 // Backward::block (grad.cpp), which the tests hold it to.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 #include <future>
@@ -47,13 +48,14 @@ GpuAct gpu_act(const std::string& act) {
 // Gpu::Seq slots of a batched pass. Inference (run_rows) uses fixed slots: the residual stream
 // alternates between kResid0 and kResid1 (each step reads one and writes the other), and a
 // parallel-residual MLP's output between kPar0 and kPar1, so that a step never overwrites its own
-// inputs (Gpu::Seq::run may run it twice). A whole pass run as one submission (run_rows) keeps its input in kResid0
-// and alternates between kResid1 and kResid2. Gradient passes (gradients_rows) give each layer's
+// inputs (Gpu::Seq::run may run it twice). A pass run as one submission (run_rows: a whole sequence, or a KV cache's)
+// rotates through kResid0 to kResid3, never writing a slot the run it is in read first. Gradient passes (gradients_rows) give each layer's
 // activations and gradients slots of their own, from kLayerSlots on, for the backward pass.
 enum Slot : int {
     kResid0,
     kResid1,
     kResid2,
+    kResid3,
     kJoin,  // the input rows of segments that join a batched pass at a later layer (RowBatch::join)
     kAttnIn,
     kQ,
@@ -114,6 +116,7 @@ enum Slot : int {
     kParLast,
     kLayerSlots = 64
 };
+static_assert(kParLast < kLayerSlots);
 constexpr int kSlotsPerLayer = 21;
 // Hooked activations of inference passes (GpuBlocks::at), in turn: the layer slots, which only
 // gradient passes use (and they have no hooks). More than two blocks' hook points, so a slot is
@@ -373,6 +376,7 @@ struct GpuBlocks {
         }
     };
     std::vector<Capture> captures = {};
+    int64_t runs = 0;  // run() calls so far
     // A free capture slot of n floats (running what is recorded first if they are all taken).
     int capture_slot(int64_t n) {
         if (captures.size() == static_cast<size_t>(kCaptureSlots)) run();
@@ -387,6 +391,7 @@ struct GpuBlocks {
     // Runs what is recorded, then hands the captured activations to their hooks.
     // The copies are made side by side; the hooks then run in turn, a store taking its copy as it is.
     void run() {
+        ++runs;
         s.run(fp16);
         if (captures.empty()) return;
         std::vector<Capture> done;
@@ -952,12 +957,11 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         detail::Gpu::Seq& s = batch.kv ? *batch.kv->seq : *own;
         GpuBlocks gb{*this, s, R, d};
         gb.async_captures = true;
-        // A KV cache pass is one submission for every layer: each layer writes its own residual slot
-        // (detail::GpuKV::resid), so no run overwrites a slot it read before writing, and fp16's repeat
-        // of a run in fp32 finds its inputs intact. So is a whole sequence's pass with attention on the GPU (a
-        // single pass, forward()): its input stays in kResid0 and the layers alternate between kResid1 and
-        // kResid2; each layer's RoPE frequencies and ALiBi slopes have slots of their own (detail::GpuKV's
-        // numbers, free in this pass's own Seq). No waiting for the GPU between layers.
+        // A KV cache pass is one submission for every layer, and so is a whole sequence's pass with attention on the
+        // GPU (a single pass, forward()). The residual stream rotates through kResid0 to kResid3 (out_slot, below),
+        // so no run overwrites a slot it read before writing it, and fp16's repeat of a run in fp32 finds its inputs
+        // intact; each layer's RoPE frequencies and ALiBi slopes have slots of their own (detail::GpuKV's numbers,
+        // free in this pass's own Seq). No waiting for the GPU between layers.
         const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
         const bool prefixed = std::ranges::any_of(batch.start, [](int64_t st) { return st > 0; });
         // (Not when a hook function stops the pass: the next run would read what the CPU or the previous run left
@@ -994,7 +998,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 if (!batch.kv) return int64_t(0);  // (a whole sequence: no earlier positions)
                 gb.pk = detail::GpuKV::keys(l);
                 gb.pv = detail::GpuKV::values(l);
-                return prefixed ? batch.kv->cap * batch.kv->regions : int64_t(0);
+                return prefixed ? batch.kv->positions() : int64_t(0);
             }
             gb.write_layer_inputs(l);
             if (!prefixed) return int64_t(0);
@@ -1023,17 +1027,28 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             for (int64_t l = layer; l < L; ++l)
                 gb.write_layer_inputs(l, detail::GpuKV::inv_freq(l), detail::GpuKV::slopes(l));
         auto other = [](int slot) { return slot == kResid0 ? static_cast<int>(kResid1) : static_cast<int>(kResid0); };
-        // Where layer l writes the residual stream: alternating slots, kResid1 and kResid2 (one run for a whole
-        // sequence), or (KV cache) a slot of its own.
-        auto out_slot = [&](int64_t l, int cur_slot) {
-            if (batch.kv) return detail::GpuKV::resid(l);
-            if (whole_run) return cur_slot == kResid1 ? static_cast<int>(kResid2) : static_cast<int>(kResid1);
-            return other(cur_slot);
+        // Where a layer writes the residual stream, given the one it reads (cur_slot): with a run per layer, the
+        // other of kResid0 and kResid1. In a single run, one of kResid0 to kResid3 that the run it is in may have
+        // read before (a capture fills the slots, or a hook function wants an activation, and the pass is run so
+        // far: the next run reads the residual stream that the layer read, and the one it wrote) is never written:
+        // a slot no layer reads after holds no more than a few residual streams, not one per layer.
+        int prev_in = kResid0;                        // the previous layer's input
+        std::array<int, 2> guarded{kResid0, kResid0};  // what the current run read first
+        int64_t runs_seen = gb.runs;
+        auto out_slot = [&](int cur_slot) {
+            if (!single_run) return other(cur_slot);
+            if (gb.runs != runs_seen) {  // a run ended since the previous layer began
+                guarded = {prev_in, cur_slot};
+                runs_seen = gb.runs;
+            }
+            prev_in = cur_slot;
+            for (int slot : {kResid1, kResid2, kResid3, kResid0})
+                if (slot != cur_slot && slot != guarded[0] && slot != guarded[1]) return slot;
+            throw std::logic_error("run_rows: no free residual slot");
         };
         s.reserve(kResid1, R * d);
-        if (whole_run) s.reserve(kResid2, R * d);
-        if (batch.kv)
-            for (int64_t l = layer; l < L; ++l) s.reserve(detail::GpuKV::resid(l), R * d);
+        if (single_run)
+            for (int slot : {kResid2, kResid3}) s.reserve(slot, R * d);
         // Segments joining later (RowBatch::join): a layer runs on the rows joined by it (gb.R), the later ones'
         // inputs waiting in kJoin until they join, copied in after the layer before.
         const bool joins = !batch.join.empty();
@@ -1056,7 +1071,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             return *joined;
         };
         int cur = kResid0;
-        LayerSlots ls = inference_slots(layer_cfgs_[layer], layer, cur, out_slot(layer, cur));
+        LayerSlots ls = inference_slots(layer_cfgs_[layer], layer, cur, out_slot(cur));
         use_qkv(layer);
         gb.before_attention(layer, ls);
         if (!gpu_attention) gb.run();
@@ -1088,7 +1103,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 gb.attention_rows(l, q, k, Tp, batch);
                 gb.lse = -1;
                 if (batch.kv) {  // the new positions' keys and values (as the hooks left them) join the cache
-                    const int64_t Tp_all = batch.kv->cap * batch.kv->regions;
+                    const int64_t Tp_all = batch.kv->positions();
                     for (int64_t sg = 0; sg < S; ++sg) {
                         const int64_t at = (batch.kbase.empty() ? 0 : batch.kbase[sg]) + batch.start[sg];
                         s.kv_append(k, gb.pk, batch.len[sg], Hkv, D, Tp_all, at, batch.offset[sg], batch.kv->half);
@@ -1130,7 +1145,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 gb.R = to;
             }
             if (l + 1 < L) {
-                ls = inference_slots(layer_cfgs_[l + 1], l + 1, cur, out_slot(l + 1, cur));
+                ls = inference_slots(layer_cfgs_[l + 1], l + 1, cur, out_slot(cur));
                 use_qkv(l + 1);
                 gb.before_attention(l + 1, ls);
             }

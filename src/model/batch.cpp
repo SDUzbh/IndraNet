@@ -121,6 +121,11 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
             });
         }
         KVBatch kb(k);
+        {  // dropped after this pass: each prompt's region on the GPU holds its own tokens, no more
+            std::vector<int64_t> room;
+            for (const Tokens& t : group) room.push_back(std::ssize(t));
+            kb.reserve(std::move(room));
+        }
         std::vector<const Hooks*> own;  // this pass's prompts' own hooks
         if (!opt.prompt_hooks.empty())
             own.assign(opt.prompt_hooks.begin() + first, opt.prompt_hooks.begin() + last);

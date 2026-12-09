@@ -388,6 +388,11 @@ std::vector<Tokens> generate_batch(const Model& model, const std::vector<Tokens>
     if (traces) traces->assign(n, {});
 
     KVBatch batch(static_cast<int64_t>(n));
+    {  // each sequence's prompt and the tokens it may generate: its region of the GPU copy, sized once
+        std::vector<int64_t> room;
+        for (const Tokens& p : prompts) room.push_back(std::ssize(p) + options.max_new_tokens);
+        batch.reserve(std::move(room));
+    }
     std::vector<Tokens> step = prompts;
     for (;;) {
         if (std::ranges::all_of(step, [](const Tokens& t) { return t.empty(); })) {

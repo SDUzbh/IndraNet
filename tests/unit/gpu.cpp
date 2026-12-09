@@ -2063,14 +2063,18 @@ void test_kv_random(const Model& m, uint64_t seed) {
         }
         CHECK(cache.size() == std::ssize(history));
     }
-    // A batch of three: random subsets of sequences, each a random chunk, on the GPU or the CPU.
+    // A batch of three: random subsets of sequences, each a random chunk, on the GPU or the CPU. Each sequence's region
+    // of the GPU copy sized by a small hint (KVBatch::reserve), then grown: regions of uneven sizes.
     KVBatch batch(3);
+    auto hint = [&] { batch.reserve({pick(0, 6), pick(0, 6), pick(0, 6)}); };
+    hint();
     std::vector<Tokens> hist(3);
     for (int op = 0; op < 25; ++op) {
         bool full_up = false;
         for (const Tokens& t : hist) full_up = full_up || std::ssize(t) > limit;
         if (full_up) {  // a batch can't be truncated: start a new one
             batch = KVBatch(3);
+            hint();
             for (Tokens& t : hist) t.clear();
         }
         const int64_t kind = pick(0, 6);
@@ -2099,6 +2103,7 @@ void test_kv_random(const Model& m, uint64_t seed) {
             }
         } else {
             batch = KVBatch(batch);  // a copy: keys and values on the CPU, no GPU copy
+            if (pick(0, 1)) hint();
         }
         for (int i = 0; i < 3; ++i) CHECK(batch[i].size() == std::ssize(hist[i]));
     }
@@ -2107,14 +2112,16 @@ void test_kv_random(const Model& m, uint64_t seed) {
 }
 
 // GPU cached passes with fp16 multiplies are one submission for every layer; when an input overflows
-// fp16 the whole run repeats in fp32, so it must find its inputs intact (each layer writes its own
-// residual slot). Embeddings scaled past fp16's range on a model without norms (the linear layers read
-// the residual stream itself) force that repeat: the result = the fp32 pass. And without overflow,
-// fp16 stays close to fp32.
+// fp16 the whole run repeats in fp32, so it must find its inputs intact (the residual stream rotates
+// through slots that the run never wrote after reading). Embeddings scaled past fp16's range on a model
+// without norms (the linear layers read the residual stream itself) force that repeat: the result = the
+// fp32 pass. Also with the pass run in two parts (a hook function in the middle of block 1, whose run
+// reads block 1's input, written by the run before). And without overflow, fp16 stays close to fp32.
 void test_gpu_fp16_cached_repeat() {
     const Model m = random_model(tiny([](ModelConfig& c) {
                                      c.mlp = "none";
                                      c.norm = "none";
+                                     c.n_layers = 3;
                                  }),
                                  61, WeightFormat::fp16);
     if (!m.gpu()) {
@@ -2122,11 +2129,13 @@ void test_gpu_fp16_cached_repeat() {
         return;
     }
     const Tokens t = seq(14, 62);
-    for (const float scale : {1e5f, 1.f}) {
+    for (const float scale : {1e5f, 1.f})
+    for (const bool split : {false, true}) {
         Hooks big;
         big.add("hook_embed", [scale](const std::string&, Tensor& a) {
             for (float& v : a.data) v *= scale;
         });
+        if (split) big.add("blocks.1.hook_attn_out", [](const std::string&, Tensor&) {});  // stops the pass
         auto run =
             [&](Device dev) {  // fp16 weights: the GPU's multiplies take fp16 inputs; the CPU's arithmetic is float32
                 set_device(dev);

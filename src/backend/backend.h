@@ -395,24 +395,28 @@ class Gpu::Seq {
 
 // A KVCache's copy on the GPU (Model::forward_cached): every layer's keys and values in slots of a
 // Gpu::Seq that lives with the cache, so that a generated token's pass neither copies the earlier
-// positions to the GPU nor allocates. Layer l has five slots from kSlot0 + 5 l: its keys and values
-// (heads, cap, D), RoPE frequencies, ALiBi slopes, and its output (the residual stream after it: each
-// layer writes its own, so no run overwrites a slot it read, and a whole pass is one run even with fp16
-// multiplies, whose overflow repeats a run). Below kSlot0: the final norm's output, its last row and
+// positions to the GPU nor allocates. Layer l has four slots from kSlot0 + 4 l: its keys and values
+// (heads, cap, D), RoPE frequencies and ALiBi slopes. Below kSlot0: the final norm's output, its last row and
 // the logits.
 struct GpuKV {
     static constexpr int kSlot0 = 256;  // above every slot run_rows uses
     static constexpr int kKBase = kSlot0 - 4, kFinal = kSlot0 - 3, kFinalLast = kSlot0 - 2, kLogits = kSlot0 - 1;
     std::shared_ptr<Gpu> gpu;  // kept alive with the cache
     std::unique_ptr<Gpu::Seq> seq;
-    int64_t cap = 0;      // positions each sequence's region of a layer's slots holds
-    int64_t regions = 1;  // sequences (a KVBatch's), region r at positions r * cap ..
+    int64_t cap = 0;      // positions each sequence's region of a layer's slots holds (a single cache's)
+    int64_t regions = 1;  // sequences (a KVBatch's), region r at positions r * cap .., or as `starts` says
+    // A KVBatch's regions, each sized for its own sequence: region r at positions starts[r] .. starts[r + 1] - 1.
+    std::vector<int64_t> starts;
     bool half = false;    // keys and values held as fp16 (a model with fp16 weights), 2 per float of a slot
-    static int keys(int64_t layer) { return kSlot0 + 5 * static_cast<int>(layer); }
+    int64_t positions() const { return starts.empty() ? cap * regions : starts.back(); }  // a layer slot's, per head
+    int64_t base(int64_t r) const { return starts.empty() ? r * cap : starts[static_cast<size_t>(r)]; }
+    int64_t room(int64_t r) const {
+        return starts.empty() ? cap : starts[static_cast<size_t>(r) + 1] - starts[static_cast<size_t>(r)];
+    }
+    static int keys(int64_t layer) { return kSlot0 + 4 * static_cast<int>(layer); }
     static int values(int64_t layer) { return keys(layer) + 1; }
     static int inv_freq(int64_t layer) { return keys(layer) + 2; }
     static int slopes(int64_t layer) { return keys(layer) + 3; }
-    static int resid(int64_t layer) { return keys(layer) + 4; }
 };
 
 // Independent GPU work whose results only come back to the CPU at the end (circuits). Operations

@@ -277,10 +277,15 @@ class KVBatch {
     KVBatch& operator=(KVBatch&&) = default;
     int64_t size() const { return std::ssize(caches_); }
     const KVCache& operator[](int64_t i) const { return caches_.at(static_cast<size_t>(i)); }
+    // The positions each sequence will hold at most, if known (e.g. its prompt and the tokens to generate; a pass whose
+    // cache is dropped after: its tokens): a GPU copy made from now on gives each sequence that much room, no more
+    // (otherwise what it needs and as much again, at least 256). One per sequence; more is grown into as needed.
+    void reserve(std::vector<int64_t> positions) { room_ = std::move(positions); }
 
   private:
     friend class Model;
     std::vector<KVCache> caches_;
+    std::vector<int64_t> room_;
     std::shared_ptr<detail::GpuKV> gpu_;  // every sequence's keys and values on the GPU, a region each
 };
 
