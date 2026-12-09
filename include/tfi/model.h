@@ -116,6 +116,13 @@ class Hooks {
     // there, in its memory when the size matches). It costs one copy at most: the copy a GPU pass hands over moves
     // into the store. The store must outlive the passes, and only one pass at a time may fill it.
     Hooks& add_store(NameFilter filter, ActivationCache& store);
+    // A capture of some rows of the attention pattern, at the hook_pattern points the filter accepts: fn gets
+    // (heads, queries, keys), the weights of the queries at the sequence positions `positions` (in this order; those
+    // a pass doesn't run left out) over the sequence's keys 0 .. its length so far - 1, with masks
+    // (Intervention::mask) applied and before hook functions. Made from the queries and keys for those rows alone
+    // (on the GPU too), so it works in batched passes, in a sequence's own hooks (run_batch's captures of
+    // hook_pattern), where the whole pattern isn't available. Not in gradient passes on the GPU.
+    Hooks& add_pattern_rows(NameFilter filter, std::vector<int64_t> positions, HookFn fn);
     Hooks& extend(const Hooks& other);
     void run(const std::string& name, Tensor& act) const;  // in registration order
     // run() for an activation that is the caller's own copy, no longer needed (a GPU pass's capture): the last
@@ -134,7 +141,8 @@ class Hooks {
         const Intervention* edit;
     };
     std::optional<std::vector<DeviceStep>> device_steps(const std::string& name) const;
-    bool matches(const std::string& name) const;           // whether run(name) would call anything
+    bool matches(const std::string& name) const;           // whether run(name) would call anything (pattern rows
+                                                           // are made by the attention instead)
     bool changes(const std::string& name) const;           // ... anything but captures
     bool empty() const { return entries_.empty(); }
     // Internal (attention): the masks (Op::mask) at `name`, each with the segment of a batched pass it is kept to
@@ -145,6 +153,13 @@ class Hooks {
     };
     std::vector<MaskStep> masks(const std::string& name) const;
     bool matches_unmasked(const std::string& name) const;
+    // Internal (attention): the pattern rows (add_pattern_rows) wanted at `name`, each with its segment as masks'.
+    struct PatternRowsStep {
+        const std::vector<int64_t>* positions;
+        const HookFn* fn;
+        int64_t segment;
+    };
+    std::vector<PatternRowsStep> pattern_rows(const std::string& name) const;
     // Internal (Model::forward_cached on several sequences): adds hooks for a pass of stacked segments from each
     // segment's own (per[sg], or null), its rows offset[sg] .. offset[sg] + len[sg] - 1 of `rows`: its interventions
     // on its rows (masks kept to its positions), as the pass's own (so a GPU pass runs them), and its other hooks
@@ -159,7 +174,8 @@ class Hooks {
         bool capture;
         ActivationCache* store = nullptr;     // add_store's (fn unused)
         std::shared_ptr<Intervention> edit = nullptr;  // add_intervention's (fn unused)
-        int64_t segment = -1;                 // a mask's segment (add_segments)
+        int64_t segment = -1;                 // a mask's or pattern rows' segment (add_segments)
+        std::shared_ptr<const std::vector<int64_t>> positions = nullptr;  // add_pattern_rows' (not run() by run)
     };
     std::vector<Entry> entries_;
 };

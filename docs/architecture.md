@@ -128,7 +128,9 @@ always, then the `attention_mask` op makes the masked (row, head) pairs' output 
 the weighted sum but kept in the softmax's sum; on the CPU the weights are zeroed in each attention path. A batched
 pass's per-sequence hooks (`forward_cached` with one `Hooks` per sequence: `run_batch`'s `prompt_hooks`,
 `generate_batch`) join the pass's own (`Hooks::add_segments`): interventions on their sequence's rows, masks in its
-positions, hook functions and captures on a slice of its rows. The store's memory is reused (core/buffers.h): a cache passed again is
+positions, hook functions and captures on a slice of its rows. Some rows of a pattern (`Hooks::add_pattern_rows`,
+`run_batch`'s captures of hook_pattern) are made apart from the attention, from q and k for those rows alone: on
+the CPU per row, on the GPU by the `attention_rows` op into a capture slot, masks applied as it is handed over. The store's memory is reused (core/buffers.h): a cache passed again is
 refilled in its entries' memory, and memory given back (`tfi::recycle`; the Python bindings give back the arrays of
 activations once dropped) is kept mapped, up to `memory.capture_pool_bytes`, for the next captures of its size. A hook function instead ends the run at its hook point, reads the
 activation to the host and uploads what the function leaves, which costs a round trip per hook point (and on a

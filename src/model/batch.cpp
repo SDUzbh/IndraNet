@@ -84,6 +84,11 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
     const std::vector<int64_t> starts =  // each pass's first prompt, then the end
         detail::plan_prompts(m, lengths, opt.max_rows, opt.logits == BatchRows::all);
 
+    bool patterns = false;  // whether hook_pattern is captured
+    for (int64_t l = 0; opt.capture && l < m.cfg().n_layers; ++l)
+        patterns = patterns || opt.capture(std::format("blocks.{}.attn.hook_pattern", l));
+    if (patterns && opt.capture_rows == BatchRows::none) patterns = false;
+
     BatchResult out;
     out.logits.resize(static_cast<size_t>(n));
     out.activations.resize(static_cast<size_t>(n));
@@ -119,6 +124,25 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
         std::vector<const Hooks*> own;  // this pass's prompts' own hooks
         if (!opt.prompt_hooks.empty())
             own.assign(opt.prompt_hooks.begin() + first, opt.prompt_hooks.begin() + last);
+        // Captures of hook_pattern: each prompt's kept rows of it over its own keys (Hooks::add_pattern_rows), in its
+        // own hooks after the caller's.
+        std::vector<Hooks> with_rows;
+        if (patterns) {
+            with_rows.resize(static_cast<size_t>(k));
+            own.resize(static_cast<size_t>(k), nullptr);
+            for (int64_t i = 0; i < k; ++i) {
+                Hooks& w = with_rows[static_cast<size_t>(i)];
+                if (own[static_cast<size_t>(i)]) w.extend(*own[static_cast<size_t>(i)]);
+                w.add_pattern_rows(
+                    [&f = opt.capture](const std::string& name) { return name.ends_with("hook_pattern") && f(name); },
+                    kept(opt.capture_rows, std::ssize(group[static_cast<size_t>(i)]), given(i)),
+                    [&, at = first + i](const std::string& name, Tensor& P) {
+                        std::scoped_lock lock(mu);
+                        out.activations[static_cast<size_t>(at)][name] = std::move(P);
+                    });
+                own[static_cast<size_t>(i)] = &w;
+            }
+        }
         std::vector<Tensor> logits;
         if (opt.logits == BatchRows::all || opt.logits == BatchRows::last) {
             logits = m.forward_cached(group, kb, &h, opt.logits == BatchRows::last, nullptr, &own);

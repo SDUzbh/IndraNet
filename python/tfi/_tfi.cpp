@@ -685,9 +685,11 @@ NB_MODULE(_tfi, mod) {
             "Many prompts (token lists or strings) in as few passes as batching.max_rows allows, each in its own "
             "positions 0..: ([logits per prompt], [{hook name: activation} per prompt]). logits and rows choose the "
             "rows kept of the logits and of the activations of the hook points in names: 'all', 'last', 'positions' "
-            "(positions: one list per prompt, negative from the end) or 'none'. Each prompt's results are its own "
-            "pass's, up to rounding. hooks: one dict, which sees the stacked passes (rows of every prompt), or a list "
-            "with a dict (or None) per prompt, each seeing its prompt's rows, its Interventions run on the GPU there. "
+            "(positions: one list per prompt, negative from the end) or 'none'. blocks.l.attn.hook_pattern in names: "
+            "the attention weights of the rows kept over the prompt's own keys, (heads, rows, T), after masks (made "
+            "for those rows only). Each prompt's results are its own pass's, up to rounding. hooks: one dict, which "
+            "sees the stacked passes (rows of every prompt), or a list with a dict (or None) per prompt, each seeing "
+            "its prompt's rows, its Interventions run on the GPU there. "
             "At hook_pattern only Intervention.mask, in each prompt's own positions.")
         .def(
             "embed",

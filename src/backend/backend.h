@@ -189,6 +189,11 @@ class Gpu::Seq {
     // (with no lse, blocks or fp16 products: float32, one row at a time).
     void attention_mask(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
                         int kbase, std::vector<uint32_t> items, std::vector<uint32_t> spans);
+    // attention()'s weights for chosen (row, head) pairs, as Model::attend's hook_pattern rows: items holds 4 per pair
+    // (row, head, columns, where in `out` the row goes); its weights over keys 0 .. columns - 1 (those the row doesn't
+    // see 0) go to out. Float32, from q and k as attention() reads them.
+    void attention_rows(int q, int k, int pk, int meta, int slopes, const AttnShape& shape, int kbase, int out,
+                        std::vector<uint32_t> items);
     // One whole sequence (shape.rows rows at positions 0..rows-1, Tp = 0): the attention pattern P
     // (H, rows, rows) from q, k and attention()'s lse, as Model::attend's hook_pattern; and z = P v.
     void attention_pattern(int q, int k, int lse, int slopes, int P, const AttnShape& shape);
@@ -346,6 +351,11 @@ class Gpu::Seq {
         AttnShape shape;
         std::shared_ptr<const std::vector<uint32_t>> items, spans;
     };
+    struct AttentionRows {  // attention_rows()'s (slopes: meta when there are none; kbase -1 for none)
+        int q, k, pk, meta, slopes, kbase, out;
+        AttnShape shape;
+        std::shared_ptr<const std::vector<uint32_t>> items;
+    };
     struct AttentionBwd {  // attention_backward()'s
         AttnSlots in;
         int delta, dq, dk, dv;
@@ -369,8 +379,8 @@ class Gpu::Seq {
         AttnShape shape;
     };
     using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Edit, Project,
-                            KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionMask, AttentionBwd, Pattern, Apply,
-                            DPattern, PatternBwd>;
+                            KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionMask, AttentionRows, AttentionBwd,
+                            Pattern, Apply, DPattern, PatternBwd>;
     // The slots an operation reads and those it writes (an in-place one's in both), for backends' scheduling.
     static std::vector<int> reads(const Op& op);
     static std::vector<int> writes(const Op& op);

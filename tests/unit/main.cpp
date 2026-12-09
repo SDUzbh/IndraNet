@@ -102,6 +102,8 @@ int main(int argc, char** argv) {
             [&] { test_projections(m); });
         run("analysis", "attention masks = hook functions: whole, cached, stacked, run_batch, generate_batch: " + name,
             [&] { test_masks(m); });
+        run("analysis", "pattern rows = rows of the whole pattern: whole, cached, run_batch: " + name,
+            [&] { test_pattern_rows(m); });
         run("analysis", "generate_batch = generate on each, per-sequence hooks, traces: " + name,
             [&] { test_generate_batch(m); });
         run("analysis", "generate: greedy = argmax, stops, hooks, sampling: " + name, [&] { test_generate(m); });

@@ -772,7 +772,11 @@ void test_run_batch(const Model& m) {
                                                                             : std::vector<int64_t>{};
             if (rows == BatchRows::none) CHECK(r.logits[i].shape == (Shape{0, V}));
             else check_close(r.logits[i], pick(full[i], pos, false));
-            CHECK(r.activations[i].size() == names.size());  // not hook_pattern
+            // and hook_pattern: the kept rows of the prompt's pattern
+            const std::string pat = "blocks.0.attn.hook_pattern";
+            CHECK(r.activations[i].size() == names.size() + (rows == BatchRows::none ? 0 : 1));
+            if (rows != BatchRows::none && r.activations[i].contains(pat))
+                check_close(r.activations[i].at(pat), pick(caches[i].at(pat), pos, true));
             for (const std::string& n : names) {
                 CHECK(r.activations[i].contains(n));
                 if (r.activations[i].contains(n))
@@ -2005,6 +2009,86 @@ void test_masks(const Model& m) {
             for (const auto& [n, g] : b) check_close(a.at(n), g);
         }
     }
+}
+
+// Pattern rows (Hooks::add_pattern_rows, run_batch's captures of hook_pattern) = those rows of the whole pattern, masks
+// applied: a whole pass, a KV cache's later chunk, stacked prompts (run_batch, rows last and positions), CPU and GPU.
+void test_pattern_rows(const Model& m) {
+    const HalfTolerance half_tolerance(m);
+    const int64_t L = m.cfg().n_layers;
+    const std::vector<Tokens> prompts = {seq(11, 87), seq(7, 88), seq(1, 89), seq(9, 90)};
+    const std::string first = "blocks.0.attn.hook_pattern", last = std::format("blocks.{}.attn.hook_pattern", L - 1);
+    auto is_pattern = [&](const std::string& n) { return n == first || n == last; };
+    // Masks for the first two prompts, in their positions.
+    std::vector<Hooks> masks(prompts.size());
+    masks[0].add_intervention(first, Intervention::mask({{5, 11, 1, 4}}));
+    masks[0].add_intervention(last, Intervention::mask({{10, 11, 0, 3}}, {0}));
+    masks[1].add_intervention(last, Intervention::mask({{2, 7, 0, 2}}));
+    // The whole patterns, on the CPU, with the masks.
+    const Device dev = device();
+    set_device(Device::Cpu);
+    std::vector<ActivationCache> whole(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i) m.run_with_cache(prompts[i], whole[i], is_pattern, &masks[i]);
+    set_device(dev);
+    auto rows_of = [](const Tensor& P, const std::vector<int64_t>& rows, int64_t keys) {  // P[:, rows, :keys]
+        const int64_t H = P.shape[0], T = P.shape[1], K = P.shape[2], n = std::ssize(rows);
+        Tensor out({H, n, keys});
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t i = 0; i < n; ++i)
+                std::copy_n(P.ptr() + (h * T + rows[static_cast<size_t>(i)]) * K, keys, out.ptr() + (h * n + i) * keys);
+        return out;
+    };
+    const std::vector<std::vector<int64_t>> where = {{-1, 0, 5}, {6}, {0}, {-2, -1}};
+    auto check = [&] {
+        std::vector<const Hooks*> own;
+        for (const Hooks& h : masks) own.push_back(&h);
+        BatchOptions o;
+        o.capture = is_pattern;
+        o.capture_rows = BatchRows::last;
+        o.prompt_hooks = own;
+        const BatchResult last_rows = run_batch(m, prompts, o);
+        o.capture_rows = BatchRows::positions;
+        o.positions = where;
+        o.logits = BatchRows::none;
+        const BatchResult chosen = run_batch(m, prompts, o);
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const int64_t T = std::ssize(prompts[i]);
+            std::vector<int64_t> pos;
+            for (int64_t q : where[i]) pos.push_back(q < 0 ? q + T : q);
+            for (const std::string& n : {first, last}) {
+                check_close(last_rows.activations[i].at(n), rows_of(whole[i].at(n), {T - 1}, T));
+                check_close(chosen.activations[i].at(n), rows_of(whole[i].at(n), pos, T));
+            }
+        }
+        // One sequence: a whole pass, and a KV cache's later chunk (its rows over every key so far).
+        const Tokens& t = prompts[0];
+        Tensor got, got_cached;
+        Hooks h = masks[0];
+        h.add_pattern_rows([&](const std::string& n) { return n == last; }, {2, 9, 10},
+                           [&](const std::string&, Tensor& P) { got = P; });
+        m.forward(t, &h);
+        check_close(got, rows_of(whole[0].at(last), {2, 9, 10}, 11));
+        Hooks hc = masks[0];
+        hc.add_pattern_rows([&](const std::string& n) { return n == last; }, {2, 9, 10},
+                            [&](const std::string&, Tensor& P) { got_cached = P; });
+        KVCache c;
+        m.forward_cached(Tokens(t.begin(), t.begin() + 6), c, &masks[0]);
+        m.forward_cached(Tokens(t.begin() + 6, t.end()), c, &hc);
+        check_close(got_cached, rows_of(whole[0].at(last), {9, 10}, 11));  // position 2 isn't in this pass
+    };
+    set_device(Device::Cpu);
+    check();
+    set_device(dev);
+    if (m.gpu()) {
+        detail::set_gpu_min_rows(1);
+        detail::set_gpu_min_work(1);
+        check();
+        detail::set_gpu_min_rows(0);
+        detail::set_gpu_min_work(0);
+    }
+    // Refused: a negative position.
+    Hooks bad;
+    CHECK_THROWS(bad.add_pattern_rows(is_pattern, {-1}, [](const std::string&, Tensor&) {}));
 }
 
 // Projections (Intervention::project) = the same made by hook functions: removing a subspace, keeping it, swapping

@@ -69,6 +69,7 @@ bo.capture_rows = BatchRows::last;                           // logits and captu
 BatchResult br = run_batch(m, prompts, bo);                  // br.logits[i] (1, vocab), br.activations[i]
 bo.prompt_hooks = {&steer, nullptr, &hooks};                 // each prompt's own hooks, on its rows (masks in its
                                                              // positions); bo.hooks: one set for the stacked passes
+// bo.capture accepting blocks.l.attn.hook_pattern: each prompt's kept rows of its pattern, (H, rows, T), after masks
 
 GenerateOptions opt;                                         // tfi/generate.h
 opt.max_new_tokens = 20;
@@ -170,6 +171,8 @@ logits, acts = m.run_batch(prompts, names=["blocks.9.hook_resid_post"], rows="la
                                            # or strings) per pass: last-row logits, each prompt's activations
 logits, _ = m.run_batch(prompts, hooks=[{"blocks.9.attn.hook_pattern": tfi.Intervention.mask([(q, 0, 5)])}
                                         for q in query_positions])   # a dict per prompt: in its own positions
+_, acts = m.run_batch(prompts, logits="none", names=["blocks.9.attn.hook_pattern"], rows="last")  # (H, 1, T) each:
+                                           # the last query's weights over the prompt's keys (rows="positions" too)
 ```
 
 The functions mirror the C++ API (`logit_lens`, `head_scores`, `patch`, `metric_gradients`,

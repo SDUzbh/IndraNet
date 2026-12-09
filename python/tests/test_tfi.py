@@ -622,6 +622,27 @@ def test_attention_masks(tfi, tmp_path):
         m.run_batch(prompts, hooks=[{name: zeroing(cuts[0])}, None, None])
 
 
+def test_run_batch_patterns(tfi, tmp_path):
+    """run_batch with hook_pattern in names: each prompt's chosen rows of its pattern = run_with_cache's, masks too."""
+    _, path = exported(tmp_path, n_kv_heads=2)
+    m = tfi.Model.load(str(path))
+    prompts = [TOKENS, [3, 8, 1, 5, 2, 9], [6]]
+    names = ["blocks.0.attn.hook_pattern", "blocks.1.attn.hook_pattern", "blocks.1.hook_resid_post"]
+    hooks = [{"blocks.0.attn.hook_pattern": tfi.Intervention.mask([(2, len(TOKENS), 0, 2)])}, None, None]
+    want = [m.run_with_cache(p, names=names[:2], hooks=h)[1] for p, h in zip(prompts, hooks)]
+    _, acts = m.run_batch(prompts, logits="none", names=names, rows="last", hooks=hooks)
+    for w, a, p in zip(want, acts, prompts):
+        assert set(a) == set(names)
+        for n in names[:2]:
+            assert a[n].shape == (w[n].shape[0], 1, len(p))
+            np.testing.assert_allclose(a[n], w[n][:, -1:], rtol=1e-4, atol=1e-6)
+    pos = [[0, -1, 3], [2], [0]]
+    _, acts = m.run_batch(prompts, logits="none", names=names[:1], rows="positions", positions=pos, hooks=hooks)
+    for w, a, p in zip(want, acts, pos):
+        np.testing.assert_allclose(a[names[0]], w[names[0]][:, p], rtol=1e-4, atol=1e-6)
+    assert np.all(acts[0][names[0]][:, 1, 0:2] == 0)  # the mask: the last query to keys 0, 1
+
+
 def test_generate_batch(tfi, tmp_path):
     """generate_batch: sequence i = generate() with seed + i; hooks per sequence or for all; captures see each
     sequence's own rows; traces per sequence."""

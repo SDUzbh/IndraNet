@@ -350,6 +350,7 @@ struct GpuBlocks {
         int64_t width, D;
         int64_t rows;                            // R when it was captured
         size_t first = 0, last = SIZE_MAX;       // the hooks' entries it is for (Hooks::run_owned)
+        std::function<void(const float*)> deliver = nullptr;  // instead: what hands the slot's values over
         int64_t values() const { return view == View::Whole ? shape_numel(shape) : rows * width; }
         // What it is handed over as (view_of's shapes), and its values copied out of the slot in that layout.
         Shape view_shape() const {
@@ -398,12 +399,14 @@ struct GpuBlocks {
             // freed.
             std::vector<Tensor*> into(done.size());
             for (size_t i = 0; i < done.size(); ++i)
-                into[i] = hooks->store_entry(done[i].name, static_cast<size_t>(done[i].values()), done[i].first,
+                if (!done[i].deliver)
+                    into[i] = hooks->store_entry(done[i].name, static_cast<size_t>(done[i].values()), done[i].first,
                                              done[i].last);
             std::vector<Tensor> got(done.size());
             detail::side_by_side(std::ssize(done), [&](int64_t i) {
                 const Capture& c = done[static_cast<size_t>(i)];
                 const float* src = from[static_cast<size_t>(i)];
+                if (c.deliver) return;
                 if (Tensor* dst = into[static_cast<size_t>(i)]) {
                     dst->shape = c.view_shape();
                     c.copy(src, dst->ptr());
@@ -420,7 +423,8 @@ struct GpuBlocks {
                 got[static_cast<size_t>(i)] = Tensor(c.view_shape(), std::move(buf));
             });
             for (size_t i = 0; i < done.size(); ++i)
-                if (!into[i]) hooks->run_owned(done[i].name, std::move(got[i]), done[i].first, done[i].last);
+                if (done[i].deliver) done[i].deliver(from[i]);
+                else if (!into[i]) hooks->run_owned(done[i].name, std::move(got[i]), done[i].first, done[i].last);
         };
         if (!async_captures) return hand_over();
         finish();  // the previous run's, from the other bank: new captures go there now
@@ -663,6 +667,62 @@ struct GpuBlocks {
         const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, Tp);
         s.attention_mask(q, k, v, zs, Tp ? pk : k, Tp ? pv : v, kMeta, shape.has_slopes ? slopes : kMeta, shape,
                          Tp ? kbase : -1, std::move(items), std::move(spans));
+    }
+    // The pattern rows wanted at block `layer`'s hook_pattern (Hooks::add_pattern_rows) for the segments of `b` (all R
+    // rows), from the q and k attention() read: the rows' weights made on the GPU into a capture slot, then masked and
+    // handed over with the run's captures, each segment's as (H, queries, its keys).
+    void attention_rows(int64_t layer, int q, int k, int64_t Tp, const detail::RowBatch& b) {
+        const std::string name = layer_prefix(layer) + "attn.hook_pattern";
+        if (!hooks) return;
+        std::vector<Hooks::PatternRowsStep> want = hooks->pattern_rows(name);
+        if (want.empty()) return;
+        const int64_t H = m.layer_cfg(layer).n_heads;
+        struct Part {
+            const HookFn* fn;
+            int64_t segment, first, n, nq, at;  // at: where its (H, nq, first + n) weights start in the slot
+            std::vector<int64_t> rows;          // its queries' rows in the segment
+        };
+        std::vector<Part> parts;
+        std::vector<uint32_t> items;
+        int64_t total = 0;
+        for (size_t sg = 0; sg < b.start.size(); ++sg) {
+            const int64_t first = b.start[sg], n = b.len[sg], nk = first + n;
+            for (const Hooks::PatternRowsStep& w : want) {
+                if (w.segment >= 0 && w.segment != static_cast<int64_t>(sg)) continue;
+                std::vector<int64_t> at;
+                for (int64_t p : *w.positions)
+                    if (p >= first && p < nk) at.push_back(p);
+                const int64_t nq = std::ssize(at);
+                parts.push_back({w.fn, static_cast<int64_t>(sg), first, n, nq, total, {}});
+                for (int64_t p : at) parts.back().rows.push_back(p - first);
+                for (int64_t h = 0; h < H; ++h)
+                    for (int64_t i = 0; i < nq; ++i)
+                        items.insert(items.end(),
+                                     {static_cast<uint32_t>(b.offset[sg] + at[static_cast<size_t>(i)] - first),
+                                      static_cast<uint32_t>(h), static_cast<uint32_t>(nk),
+                                      static_cast<uint32_t>(total + (h * nq + i) * nk)});
+                total += H * nq * nk;
+                if (total >= (int64_t(1) << 32)) throw std::invalid_argument(name + ": too many pattern rows at once");
+            }
+        }
+        const int dst = capture_slot(std::max<int64_t>(total, 1));
+        const detail::Gpu::Seq::AttnShape shape = attn_shape(layer, Tp);
+        s.attention_rows(q, k, Tp ? pk : k, kMeta, shape.has_slopes ? slopes : kMeta, shape, Tp ? kbase : -1, dst,
+                         std::move(items));
+        Capture c{name, dst, Shape{std::max<int64_t>(total, 1)}, View::Whole, 0, 0, R, 0, 0};
+        c.deliver = [hooks = hooks, name, H, parts = std::move(parts)](const float* src) {
+            for (const Part& p : parts) {
+                const int64_t nk = p.first + p.n;
+                Tensor P({H, p.nq, nk}, std::vector<float>(src + p.at, src + p.at + H * p.nq * nk));
+                for (const detail::MaskedKeys& mk : detail::masked_keys(hooks, name, p.segment, p.first, p.n, H))
+                    for (int64_t i = 0; i < p.nq; ++i)
+                        if (p.rows[static_cast<size_t>(i)] == mk.row)
+                            std::fill(P.ptr() + (mk.head * p.nq + i) * nk + mk.k0,
+                                      P.ptr() + (mk.head * p.nq + i) * nk + std::min(mk.k1, nk), 0.f);
+                (*p.fn)(name, P);
+            }
+        };
+        captures.push_back(std::move(c));
     }
     // Block `layer`'s attention backward pass on the GPU, from dL/dz in slot `dz` to the q, k, v
     // projections' gradients (kDQ, kDK, kDV): attention, then RoPE and qk_norm backward. `a` holds
@@ -1025,6 +1085,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 gb.R = R;  // every row, as write_rows described them: a segment not joined yet reads only its own rows
                 gb.attention(l, q, k, v, Tp);
                 if (!pattern) gb.attention_masks(l, q, k, v, Tp, batch);
+                gb.attention_rows(l, q, k, Tp, batch);
                 gb.lse = -1;
                 if (batch.kv) {  // the new positions' keys and values (as the hooks left them) join the cache
                     const int64_t Tp_all = batch.kv->cap * batch.kv->regions;
@@ -1155,6 +1216,10 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
         if (start != 0) throw std::invalid_argument("gradients_rows: every segment must start at position 0");
     const Hooks* hooks = opt.hooks;
     if (hooks && S != 1) throw std::invalid_argument("gradients_rows: hooks need a single sequence");
+    for (int64_t l = 0; hooks && l < L; ++l)
+        if (!hooks->pattern_rows(layer_prefix(l) + "attn.hook_pattern").empty())
+            throw std::invalid_argument("pattern rows (Hooks::add_pattern_rows) are not available in gradient passes "
+                                        "on the GPU");
     auto wanted = [&](const std::string& n) { return !filter || filter(n); };
 
     detail::Gpu::Seq s(*batch.gpu);

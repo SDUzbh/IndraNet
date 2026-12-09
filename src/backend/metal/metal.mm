@@ -456,6 +456,55 @@ kernel void attn_mask_kt(ATTN_MASK_PARAMS(PT)) {
 template [[host_name("attn_mask_k")]] kernel void attn_mask_kt<float>(ATTN_MASK_PARAMS(float));
 template [[host_name("attn_mask_k_h")]] kernel void attn_mask_kt<half>(ATTN_MASK_PARAMS(half));
 
+// attn_k's weights for chosen (row, head) pairs (Gpu::Seq::attention_rows): items holds 4 uint32 per pair (row, head,
+// columns, where its weights go in out); one threadgroup per pair writes the scores, then the softmax over them in
+// place (keys the row doesn't see: 0).
+#define ATTN_ROWS_PARAMS(PT) device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const PT* pk [[buffer(2)]], device const uint* meta [[buffer(3)]], device const float* slopes [[buffer(4)]], constant AttnArgs& a [[buffer(5)]], device const uint* items [[buffer(6)]], device const uint* kbase [[buffer(7)]], device float* out [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]
+template <typename PT>
+kernel void attn_rows_kt(ATTN_ROWS_PARAMS(PT)) {
+    threadgroup float qs[512];
+    threadgroup float part[32];
+    const uint D = a.D, r = items[4 * tgid], h = items[4 * tgid + 1], nc = items[4 * tgid + 2], g = h / (a.H / a.Hkv);
+    device float* o = out + items[4 * tgid + 3];
+    const uint pos = meta[4 * r], start = meta[4 * r + 1], off = meta[4 * r + 2];
+    const uint kb = a.has_kbase != 0 ? kbase[r] : 0;
+    device const float* qr = q + (ulong(r) * a.H + h) * D;
+    for (uint d = tid; d < D; d += tg) qs[d] = qr[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint lo = (a.window != 0 && pos + 1 > a.window) ? pos + 1 - a.window : 0;
+    const float slope = a.has_slopes != 0 ? slopes[h] : 0.f;
+    float mx = -INFINITY;
+    for (uint j = tid; j < nc; j += tg) {
+        float s = -INFINITY;
+        if (j >= lo && j <= pos) {
+            s = 0.f;
+            if (j < start) {
+                device const PT* kr = pk + (ulong(g) * a.Tp + kb + j) * D;
+                for (uint d = 0; d < D; ++d) s += qs[d] * float(kr[d]);
+            } else {
+                device const float* kr = k + (ulong(off + j - start) * a.Hkv + g) * D;
+                for (uint d = 0; d < D; ++d) s += qs[d] * kr[d];
+            }
+            s *= a.scale;
+            if (a.cap != 0.f) s = a.cap * vtanh(s / a.cap);
+            if (slope != 0.f) s += -slope * float(pos - j);
+            mx = max(mx, s);
+        }
+        o[j] = s;
+    }
+    mx = tg_max(mx, part, lane, sg, nsg);
+    float sum = 0.f;
+    for (uint j = tid; j < nc; j += tg) {
+        const float p = (j >= lo && j <= pos) ? vexp(o[j] - mx) : 0.f;
+        o[j] = p;
+        sum += p;
+    }
+    sum = tg_sum(sum, part, lane, sg, nsg);
+    for (uint j = tid; j < nc; j += tg) o[j] /= sum;
+}
+template [[host_name("attn_rows_k")]] kernel void attn_rows_kt<float>(ATTN_ROWS_PARAMS(float));
+template [[host_name("attn_rows_k_h")]] kernel void attn_rows_kt<half>(ATTN_ROWS_PARAMS(half));
+
 // Split-key attention for few rows over many keys (a generated token's pass): the row's allowed keys
 // in chunks of kSplitKeys (Gpu::Seq::kSplitKeys), one threadgroup per (row, head, chunk), each writing its
 // chunk's max m, sum l and weighted values (D) to `part`; attn_combine_k merges each (row, head)'s chunks
@@ -1535,7 +1584,8 @@ struct MetalImpl {
     id<MTLComputePipelineState> kv_append_k_h, attn_k_h, attn_split_k_h, round_half_k;
     id<MTLComputePipelineState> segment_sum_k, edit_k, project_gather_k, project_apply_k;
     id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
-        block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_mask_k, attn_mask_k_h, attn_delta_k,
+        block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_mask_k, attn_mask_k_h, attn_rows_k,
+        attn_rows_k_h, attn_delta_k,
         attn_bwd_dq_k, attn_bwd_dkv_k, attn_pattern_k, attn_apply_k, attn_dpattern_k, attn_dscore_k, attn_apply_t_k;
 
     id<MTLLibrary> lib;  // the kernels' library (load_kernels)
@@ -1650,6 +1700,8 @@ struct MetalImpl {
                 attn_k = make("attn_k");
                 attn_mask_k = make("attn_mask_k");
                 attn_mask_k_h = make("attn_mask_k_h");
+                attn_rows_k = make("attn_rows_k");
+                attn_rows_k_h = make("attn_rows_k_h");
                 attn_split_k = make("attn_split_k");
                 attn_k_h = make("attn_k_h");
                 attn_split_k_h = make("attn_split_k_h");
@@ -2442,6 +2494,44 @@ struct MetalSeq final : Gpu::SeqBackend {
         [e setBuffer:items offset:0 atIndex:9];
         [e setBuffer:slot(o.kbase >= 0 ? o.kbase : o.meta).buf offset:0 atIndex:10];
         [e setBuffer:spans offset:0 atIndex:11];
+        const NSUInteger tg = std::min<NSUInteger>(128, p.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(n)), 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    void encode_op(const S::AttentionRows& o, bool) {
+        const Gpu::Seq::AttnShape& A = o.shape;
+        if (A.D <= 0 || A.D > kMaxHeadDim || A.Hkv <= 0 || A.H % A.Hkv)
+            throw std::invalid_argument("Gpu::Seq: attention_rows' heads");
+        need(o.q, A.rows * A.H * A.D);
+        need(o.k, A.rows * A.Hkv * A.D);
+        const int64_t prefix = A.half_prefix ? (A.Hkv * A.Tp * A.D + 1) / 2 : A.Hkv * A.Tp * A.D;  // in floats
+        need(o.pk, std::max<int64_t>(prefix, 1));
+        need(o.meta, 4 * A.rows);
+        if (A.has_slopes) need(o.slopes, A.H);
+        if (o.kbase >= 0) need(o.kbase, A.rows);
+        const std::vector<uint32_t>& it = *o.items;
+        const int64_t n = std::ssize(it) / 4;
+        int64_t end = 0;
+        for (size_t i = 0; i < it.size(); i += 4) end = std::max<int64_t>(end, int64_t(it[i + 3]) + it[i + 2]);
+        need(o.out, std::max<int64_t>(end, 1));
+        if (n == 0) return;
+        AttnArgs args{u32(A.H),  u32(A.Hkv), u32(A.D), u32(A.Tp), u32(A.window), A.has_slopes ? 1u : 0u, 0u,
+                      o.kbase >= 0 ? 1u : 0u, A.scale, A.cap};
+        id<MTLBuffer> items = g.acquire(it.size() * sizeof(uint32_t));
+        std::memcpy(items.contents, it.data(), it.size() * sizeof(uint32_t));
+        retired.push_back(items);
+        id<MTLComputePipelineState> p = A.half_prefix ? g.attn_rows_k_h : g.attn_rows_k;
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:p];
+        [e setBuffer:slot(o.q).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.k).buf offset:0 atIndex:1];
+        [e setBuffer:slot(o.pk).buf offset:0 atIndex:2];
+        [e setBuffer:slot(o.meta).buf offset:0 atIndex:3];
+        [e setBuffer:slot(A.has_slopes ? o.slopes : o.meta).buf offset:0 atIndex:4];
+        [e setBytes:&args length:sizeof args atIndex:5];
+        [e setBuffer:items offset:0 atIndex:6];
+        [e setBuffer:slot(o.kbase >= 0 ? o.kbase : o.meta).buf offset:0 atIndex:7];
+        [e setBuffer:slot(o.out).buf offset:0 atIndex:8];
         const NSUInteger tg = std::min<NSUInteger>(128, p.maxTotalThreadsPerThreadgroup);
         [e dispatchThreadgroups:MTLSizeMake(NSUInteger(u32(n)), 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     }
