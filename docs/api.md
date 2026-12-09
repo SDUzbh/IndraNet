@@ -45,6 +45,8 @@ steer.add_intervention("blocks.9.hook_resid_post", Intervention::project(Q, k));
 steer.add_intervention("blocks.9.attn.hook_pattern", Intervention::mask({{12, 40, 0, 5}}, {3}));  // knock-out:
 // queries at positions 12..39 to keys 0..4 set to 0 after the softmax (not renormalized), head 3 (all without)
 Tensor steered = m.forward(t, &steer);                       // on the GPU these run as ops: no copy to the host
+// Intervention::positions instead of rows: sequence positions, edited by the pass that runs them (a whole pass, a KV
+// cache's chunk, generation's prompt pass or a token's step, each sequence of a batched pass at its own)
 ActivationCache store;                                       // captures with no hook function: also kept on the
 steer.add_store([](const std::string& n) { return n.ends_with("hook_z"); }, store);  // GPU until handed over
 m.run_with_cache(t, cache);                                  // a cache passed again is refilled in its memory;
@@ -147,6 +149,8 @@ logits = m.forward(t, hooks={"blocks.9.hook_resid_post": swap})   # the subspace
 cut = tfi.Intervention.mask([(12, 0, 5), (20, 40, 0, 5)], heads=[3])   # attention knock-out: query 12 and queries
 logits = m.forward(t, hooks={"blocks.9.attn.hook_pattern": cut})        # 20..39 to keys 0..4, head 3, 0 after the
                                                                          # softmax (not renormalized)
+push = tfi.Intervention("add", delta, positions=[len(t) - 1])  # positions: the prompt's last token only, so in
+out = tfi.generate_batch(m, [t], hooks=[{"blocks.9.hook_resid_post": push}])  # generation the prompt's pass alone
 
 mary, john = m.tokenize(" Mary", False)[0], m.tokenize(" John", False)[0]
 dla = tfi.direct_logit_attribution(m, t, pos=-1, target=mary, other=john)     # labels, values, sum, actual

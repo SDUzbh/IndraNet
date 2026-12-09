@@ -397,11 +397,14 @@ NB_MODULE(_tfi, mod) {
         "activation's rows (hook_q, hook_k, hook_v: its second dimension); rows lists some (negative from the end), "
         "or all when None. In each, the values offset .. offset + length - 1 (length 0: to the end; hook_z's head h "
         "is offset h * d_head) are edited with values: one number, one span's values, or a span's for each position "
-        "edited (flattened).")
+        "edited (flattened). positions instead of rows: sequence positions (from 0); a pass edits those it runs (a "
+        "KV cache's later pass, a generated token's step, a sequence of a batched pass at its own), none elsewhere: "
+        "e.g. positions=[len(prompt) - 1] steers only the prompt's last token, not the generated ones.")
         .def(
             "__init__",
             [float_values](Intervention* e, const std::string& op, nb::handle values,
-                           std::optional<std::vector<int64_t>> rows, int64_t offset, int64_t length) {
+                           std::optional<std::vector<int64_t>> rows, int64_t offset, int64_t length,
+                           std::optional<std::vector<int64_t>> positions) {
                 new (e) Intervention();
                 if (op == "add") e->op = Intervention::Op::add;
                 else if (op == "multiply") e->op = Intervention::Op::multiply;
@@ -411,8 +414,13 @@ NB_MODULE(_tfi, mod) {
                 e->rows = rows.value_or(std::vector<int64_t>{});
                 e->offset = offset;
                 e->length = length;
+                e->positions = positions.value_or(std::vector<int64_t>{});
+                if (!e->rows.empty() && !e->positions.empty())
+                    throw std::invalid_argument("Intervention: rows or positions, not both");
+                for (int64_t p : e->positions)
+                    if (p < 0) throw std::invalid_argument("Intervention: positions count from 0");
             },
-            "op"_a, "values"_a, "rows"_a = nb::none(), "offset"_a = 0, "length"_a = 0)
+            "op"_a, "values"_a, "rows"_a = nb::none(), "offset"_a = 0, "length"_a = 0, "positions"_a = nb::none())
         .def_static(
             "add", [float_values](nb::handle v) { return Intervention::add(float_values(v)); }, "vector"_a,
             "Every position's values (from the first) + vector: e.g. a steering vector at hook_resid_post.")
@@ -452,7 +460,7 @@ NB_MODULE(_tfi, mod) {
             "project",
             [float_values](nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> basis,
                            std::optional<nb::handle> targets, bool complement, std::optional<std::vector<int64_t>> rows,
-                           int64_t offset) {
+                           int64_t offset, std::optional<std::vector<int64_t>> positions) {
                 const int64_t n = static_cast<int64_t>(basis.shape(0)), k = static_cast<int64_t>(basis.shape(1));
                 if (n == 0 || k == 0) throw std::invalid_argument("Intervention.project: an empty basis");
                 Intervention e = Intervention::project(
@@ -460,9 +468,13 @@ NB_MODULE(_tfi, mod) {
                     targets && !targets->is_none() ? float_values(*targets) : std::vector<float>{}, complement,
                     rows.value_or(std::vector<int64_t>{}));
                 e.offset = offset;
+                e.positions = positions.value_or(std::vector<int64_t>{});
+                if (!e.rows.empty() && !e.positions.empty())
+                    throw std::invalid_argument("Intervention.project: rows or positions, not both");
                 return e;
             },
             "basis"_a, "targets"_a = nb::none(), "complement"_a = false, "rows"_a = nb::none(), "offset"_a = 0,
+            "positions"_a = nb::none(),
             "Each position's span x (from offset, basis.shape[0] values) becomes x - P x + P t: P projects onto the "
             "span of basis's columns ((n, k), orthonormal, e.g. from np.linalg.qr or svd; not checked), or with "
             "complement onto its orthogonal complement. t (targets): none (0), one span, or a span for each position "
@@ -491,6 +503,7 @@ NB_MODULE(_tfi, mod) {
                          return to_numpy(std::vector<float>(*e.basis), {static_cast<size_t>(e.length), k});
                      })
         .def_ro("rows", &Intervention::rows)
+        .def_ro("positions", &Intervention::positions)
         .def_ro("offset", &Intervention::offset)
         .def_ro("length", &Intervention::length)
         .def_prop_ro("values", [](const Intervention& e) {

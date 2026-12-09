@@ -671,6 +671,33 @@ def test_run_batch_suffixes(tfi, tmp_path):
         m.run_batch(suffixes, prefix=pc)  # three suffixes, two prefixes, no prefix_of
 
 
+def test_intervention_positions(tfi, tmp_path):
+    """Intervention(positions=): the sequence positions a pass runs; in generate_batch a prompt position steers the
+    prompt's pass only (= a function editing passes of more than one row); in forward = rows."""
+    _, path = exported(tmp_path, n_kv_heads=2)
+    m = tfi.Model.load(str(path))
+    v = np.linspace(-1, 1, m.d_model).astype(np.float32)
+    name = "blocks.0.hook_resid_post"
+    e = tfi.Intervention("add", v, positions=[1, 4])
+    assert e.positions == [1, 4] and e.rows == []
+    np.testing.assert_allclose(m.forward(TOKENS, hooks={name: e}),
+                               m.forward(TOKENS, hooks={name: tfi.Intervention("add", v, rows=[1, 4])}), rtol=1e-5)
+    prompts = [TOKENS, [3, 8, 1]]
+
+    def step0(a, _name):
+        a = np.array(a)
+        if a.shape[0] > 1:
+            a[-1] += v
+        return a
+
+    want = tfi.generate_batch(m, prompts, max_new_tokens=5, hooks=[{name: step0} for _ in prompts])
+    got = tfi.generate_batch(m, prompts, max_new_tokens=5,
+                             hooks=[{name: tfi.Intervention("add", v, positions=[len(p) - 1])} for p in prompts])
+    assert got == want
+    with pytest.raises(ValueError):
+        tfi.Intervention("add", v, rows=[0], positions=[1])
+
+
 def test_generate_batch(tfi, tmp_path):
     """generate_batch: sequence i = generate() with seed + i; hooks per sequence or for all; captures see each
     sequence's own rows; traces per sequence."""

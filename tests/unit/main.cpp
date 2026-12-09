@@ -106,6 +106,8 @@ int main(int argc, char** argv) {
             [&] { test_pattern_rows(m); });
         run("analysis", "suffixes after prefixes = whole prompts, own hooks, captures, CPU and GPU: " + name,
             [&] { test_suffixes(m); });
+        run("analysis", "interventions given positions = given rows: whole, cached, run_batch, generate_batch: " + name,
+            [&] { test_intervention_positions(m); });
         run("analysis", "generate_batch = generate on each, per-sequence hooks, traces: " + name,
             [&] { test_generate_batch(m); });
         run("analysis", "generate: greedy = argmax, stops, hooks, sampling: " + name, [&] { test_generate(m); });

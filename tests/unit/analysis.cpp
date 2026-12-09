@@ -2091,6 +2091,88 @@ void test_pattern_rows(const Model& m) {
     CHECK_THROWS(bad.add_pattern_rows(is_pattern, {-1}, [](const std::string&, Tensor&) {}));
 }
 
+// Interventions given positions (Intervention::positions) = the same given rows of a whole pass: in a whole pass, a KV
+// cache's chunks (each edits the positions it runs), each prompt of run_batch, and generate_batch's steps (a position
+// of the prompt edits only the prompt's pass, as a hook function editing passes of more than one row); CPU and GPU.
+// Refused: per-position values in a pass running some of them, positions in a batched pass's shared hooks, a pass
+// that doesn't place them (forward_from), rows and positions both.
+void test_intervention_positions(const Model& m) {
+    const HalfTolerance half_tolerance(m);
+    const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
+    const std::string at = "blocks.0.hook_resid_post";
+    const Tokens t = seq(9, 81, V);
+    std::vector<float> v(static_cast<size_t>(d)), two(static_cast<size_t>(2 * d));
+    for (int64_t j = 0; j < d; ++j) {
+        v[static_cast<size_t>(j)] = 0.2f * static_cast<float>(j % 5) - 0.4f;
+        two[static_cast<size_t>(j)] = v[static_cast<size_t>(j)];
+        two[static_cast<size_t>(d + j)] = -v[static_cast<size_t>(j)];
+    }
+    auto edit = [&](std::vector<float> values, std::vector<int64_t> rows, std::vector<int64_t> positions) {
+        Intervention e;
+        e.op = Intervention::Op::add;
+        e.values = std::move(values);
+        e.rows = std::move(rows);
+        e.positions = std::move(positions);
+        Hooks h;
+        h.add_intervention(at, e);
+        return h;
+    };
+    const Hooks by_rows = edit(v, {2, 7}, {}), by_pos = edit(v, {}, {2, 7, 30});  // 30: never run
+    const Hooks each_rows = edit(two, {2, 6}, {}), each_pos = edit(two, {}, {2, 6});
+    auto check = [&] {
+        const Tensor whole = m.forward(t, &by_rows);
+        check_close(m.forward(t, &by_pos), whole);
+        check_close(m.forward(t, &each_pos), m.forward(t, &each_rows));
+        KVCache c;  // chunks 0..3 and 4..8: each edits its own of positions 2 and 7
+        const Tensor a = m.forward_cached(Tokens(t.begin(), t.begin() + 4), c, &by_pos);
+        const Tensor b = m.forward_cached(Tokens(t.begin() + 4, t.end()), c, &by_pos);
+        check_close(stack_rows({a, b}), whole);
+        KVCache c2;  // values for each position, the pass running one of them
+        CHECK_THROWS(m.forward_cached(Tokens(t.begin(), t.begin() + 4), c2, &each_pos));
+        // run_batch: each prompt's own positions
+        const std::vector<Tokens> prompts = {t, seq(4, 82, V), seq(7, 83, V)};
+        BatchOptions o;
+        o.logits = BatchRows::all;
+        o.prompt_hooks = {&by_pos, &by_pos, nullptr};
+        const BatchResult got = run_batch(m, prompts, o);
+        check_close(got.logits[0], whole);
+        check_close(got.logits[1], m.forward(prompts[1], &by_pos));  // position 2 only
+        check_close(got.logits[2], m.forward(prompts[2]));
+        BatchOptions shared;
+        shared.hooks = &by_pos;
+        CHECK_THROWS(run_batch(m, prompts, shared));
+        // generate_batch: the prompt's last position edited in the prompt's pass only
+        GenerateOptions g;
+        g.max_new_tokens = 5;
+        std::vector<Hooks> steer(prompts.size()), fn(prompts.size());
+        std::vector<const Hooks*> sp, fp;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            steer[i] = edit(v, {}, {static_cast<int64_t>(prompts[i].size()) - 1});
+            fn[i].add(at, [&v, d](const std::string&, Tensor& x) {
+                if (x.shape[0] < 2) return;  // a generated token's step
+                for (int64_t j = 0; j < d; ++j) x.ptr()[(x.shape[0] - 1) * d + j] += v[static_cast<size_t>(j)];
+            });
+            sp.push_back(&steer[i]);
+            fp.push_back(&fn[i]);
+        }
+        CHECK(generate_batch(m, prompts, g, sp) == generate_batch(m, prompts, g, fp));
+    };
+    const Device dev = device();
+    set_device(Device::Cpu);
+    check();
+    set_device(dev);
+    if (m.gpu()) {
+        detail::set_gpu_min_rows(1);
+        detail::set_gpu_min_work(1);
+        check();
+        detail::set_gpu_min_rows(0);
+        detail::set_gpu_min_work(0);
+    }
+    CHECK_THROWS(m.forward_from(0, m.embed(t), &by_pos));  // not placed in positions
+    Hooks both = edit(v, {1}, {2});
+    CHECK_THROWS(m.forward(t, &both));
+}
+
 // Suffixes after prefixes (prefill, run_batch with a prefix, Model::forward_after) = the whole prompts' passes: several
 // suffixes of 1-3 tokens after each of three prefixes, each with its own interventions (a set at its last row, a mask
 // of prefix keys) and captures at its last row (hook_resid_post, hook_pattern over every key); on the CPU and the

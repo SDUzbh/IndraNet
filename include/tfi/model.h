@@ -71,6 +71,12 @@ struct Intervention {
     enum class Op { add, multiply, set, project, mask };
     Op op = Op::set;
     std::vector<int64_t> rows;  // the positions (negative: from the end), in any order, none twice; empty: every one
+    // Instead of rows: sequence positions (non-negative, in any order, none twice). A pass edits those it runs: a whole
+    // pass from position 0, a KV cache's later pass at its positions, each sequence of a batched pass (a sequence's own
+    // hooks) at its own; a pass that runs none leaves the activation as it is. Values per position (a span's for each
+    // position listed) only for a pass that runs every one. In Model::forward and forward_cached and the passes on
+    // them (run_with_cache, run_batch, generate, generate_batch), refused elsewhere. Not with rows.
+    std::vector<int64_t> positions;
     int64_t offset = 0;         // the span's start in each position's values
     int64_t length = 0;         // the span's length; 0: to the end of the position's values
     // v: one value for every entry; or one span's values (length of them) for every position; or a span's for each
@@ -141,6 +147,11 @@ class Hooks {
         const Intervention* edit;
     };
     std::optional<std::vector<DeviceStep>> device_steps(const std::string& name) const;
+    // Internal: whether an intervention is given positions (Intervention::positions); and these hooks for a pass over
+    // positions start .. start + n - 1 of a sequence: those interventions edit the rows of the positions the pass runs
+    // (their positions kept, for the checks), and are left out where it runs none.
+    bool has_positions() const;
+    Hooks at_positions(int64_t start, int64_t n) const;
     bool matches(const std::string& name) const;           // whether run(name) would call anything (pattern rows
                                                            // are made by the attention instead)
     bool changes(const std::string& name) const;           // ... anything but captures
@@ -161,11 +172,12 @@ class Hooks {
     };
     std::vector<PatternRowsStep> pattern_rows(const std::string& name) const;
     // Internal (Model::forward_cached on several sequences): adds hooks for a pass of stacked segments from each
-    // segment's own (per[sg], or null), its rows offset[sg] .. offset[sg] + len[sg] - 1 of `rows`: its interventions
+    // segment's own (per[sg], or null), its rows offset[sg] .. offset[sg] + len[sg] - 1 of `rows`, at positions
+    // start[sg] .. of its sequence (none: 0 ..; Intervention::positions): its interventions
     // on its rows (masks kept to its positions), as the pass's own (so a GPU pass runs them), and its other hooks
     // on a copy of its rows (a hook function's edit written back), in its order.
     Hooks& add_segments(const std::vector<const Hooks*>& per, const std::vector<int64_t>& offset,
-                        const std::vector<int64_t>& len, int64_t rows);
+                        const std::vector<int64_t>& len, int64_t rows, const std::vector<int64_t>* start = nullptr);
 
   private:
     struct Entry {

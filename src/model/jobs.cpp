@@ -21,7 +21,8 @@ class BatchEdits {
   public:
     // Pass edit `e` of a pass whose first row is `offset` in the batch, `len` rows.
     void add(const std::string& name, Intervention e, int64_t offset, int64_t len) {
-        if (e.op == Intervention::Op::mask) throw std::logic_error("run_job: masks (in positions) in a job's pass");
+        if (e.op == Intervention::Op::mask || !e.positions.empty())
+            throw std::logic_error("run_job: masks or interventions given positions in a job's pass");
         if (e.rows.empty())
             for (int64_t r = 0; r < len; ++r) e.rows.push_back(r);
         for (int64_t& r : e.rows) {

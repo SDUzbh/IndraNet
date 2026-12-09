@@ -20,6 +20,7 @@ void test_projections(const Model& m);
 void test_masks(const Model& m);
 void test_pattern_rows(const Model& m);
 void test_suffixes(const Model& m);
+void test_intervention_positions(const Model& m);
 void test_patching(const Model& m);
 void test_patching_edge_cases(const Model& m);
 void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts = true);

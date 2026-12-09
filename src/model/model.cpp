@@ -156,6 +156,31 @@ Hooks& Hooks::extend(const Hooks& other) {
     return *this;
 }
 
+bool Hooks::has_positions() const {
+    return std::ranges::any_of(entries_, [](const Entry& e) { return e.edit && !e.edit->positions.empty(); });
+}
+
+Hooks Hooks::at_positions(int64_t start, int64_t n) const {
+    Hooks out;
+    for (const Entry& e : entries_) {
+        if (!e.edit || e.edit->positions.empty()) {
+            out.entries_.push_back(e);
+            continue;
+        }
+        if (!e.edit->rows.empty()) throw std::invalid_argument("intervention: both rows and positions given");
+        auto at = std::make_shared<Intervention>(*e.edit);
+        for (int64_t p : e.edit->positions) {
+            if (p < 0) throw std::invalid_argument(std::format("intervention: position {}", p));
+            if (p >= start && p < start + n) at->rows.push_back(p - start);
+        }
+        if (at->rows.empty()) continue;  // none of its positions in this pass
+        Entry moved = e;
+        moved.edit = std::move(at);
+        out.entries_.push_back(std::move(moved));
+    }
+    return out;
+}
+
 // A store's entry for `name`: `act`'s values, in the entry's memory when the size matches.
 static void store_copy(ActivationCache& store, const std::string& name, const Tensor& act) {
     Tensor& dst = store[name];
@@ -176,6 +201,8 @@ detail::ResolvedEdit detail::resolve_edit(const Intervention& e, const std::stri
     if (e.op == Intervention::Op::mask) throw fail("a mask goes at attn.hook_pattern only");
     if (e.offset < 0 || e.length < 0 || e.offset + e.length > width || e.offset > width)
         throw fail(std::format("values {} .. {} of a position's {}", e.offset, e.offset + e.length - 1, width));
+    if (!e.positions.empty() && e.rows.empty())
+        throw fail("positions (Intervention::positions) only in forward, forward_cached and the passes on them");
     ResolvedEdit r;
     r.length = e.length ? e.length : width - e.offset;
     std::vector<bool> seen(static_cast<size_t>(rows), false);
@@ -187,6 +214,9 @@ detail::ResolvedEdit detail::resolve_edit(const Intervention& e, const std::stri
         r.rows.push_back(row);
     }
     const int64_t n = std::ssize(e.values), edited = e.rows.empty() ? rows : std::ssize(e.rows);
+    const int64_t listed = std::ssize(e.positions);  // given positions: a span's values for each, or one for all
+    if (listed > 1 && edited < listed && r.length > 0 && n == listed * r.length)
+        throw fail(std::format("values for each of {} positions, a pass running {} of them", listed, edited));
     if (e.op == Intervention::Op::project) {
         const int64_t nb = e.basis ? std::ssize(*e.basis) : 0;
         if (nb == 0 || r.length == 0 || nb % r.length != 0)
@@ -348,13 +378,19 @@ std::vector<Hooks::PatternRowsStep> Hooks::pattern_rows(const std::string& name)
 }
 
 Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vector<int64_t>& offset,
-                           const std::vector<int64_t>& len, int64_t rows) {
-    if (per.size() != offset.size() || per.size() != len.size())
+                           const std::vector<int64_t>& len, int64_t rows, const std::vector<int64_t>* start) {
+    if (per.size() != offset.size() || per.size() != len.size() || (start && start->size() != per.size()))
         throw std::logic_error("Hooks::add_segments: one hooks, offset and length per segment");
     for (size_t sg = 0; sg < per.size(); ++sg) {
         if (!per[sg]) continue;
         const int64_t off = offset[sg], n = len[sg];
-        for (const Entry& e : per[sg]->entries_) {
+        Hooks placed;  // interventions given positions, as rows of the segment
+        const Hooks* own = per[sg];
+        if (own->has_positions()) {
+            placed = own->at_positions(start ? (*start)[sg] : 0, n);
+            own = &placed;
+        }
+        for (const Entry& e : own->entries_) {
             if ((e.edit && e.edit->op == Intervention::Op::mask) || e.positions) {  // positions: kept to the segment
                 Entry m = e;
                 m.segment = static_cast<int64_t>(sg);
@@ -1635,6 +1671,10 @@ Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* ba
 }
 
 Tensor Model::forward(const Tokens& tokens, const Hooks* hooks, bool last_only) const {
+    if (hooks && hooks->has_positions()) {  // interventions given positions: rows 0 ..
+        const Hooks placed = hooks->at_positions(0, std::ssize(tokens));
+        return run_from(0, embed(tokens, &placed), &placed, last_only);
+    }
     return run_from(0, embed(tokens, hooks), hooks, last_only);
 }
 
@@ -2065,6 +2105,11 @@ void Model::use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64
 Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks, bool last_only) const {
     const int64_t L = cfg_.n_layers, T = std::ssize(tokens), start = cache.len_;
     if (T == 0) throw std::invalid_argument("forward_cached needs at least one token");
+    Hooks placed;  // interventions given positions, as rows of this pass
+    if (hooks && hooks->has_positions()) {
+        placed = hooks->at_positions(start, T);
+        hooks = &placed;
+    }
     check_cache(cache);
     const bool half = format_ == WeightFormat::fp16;
     cache.half_ = half;
@@ -2199,6 +2244,9 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         if ((*prefix_of)[static_cast<size_t>(i)] < 0 || (*prefix_of)[static_cast<size_t>(i)] >= n_seq)
             throw std::invalid_argument(std::format("forward_after: suffix {} after sequence {} of a batch of {}", i,
                                                     (*prefix_of)[static_cast<size_t>(i)], n_seq));
+    if (shared && shared->has_positions())
+        throw std::invalid_argument("forward_cached: interventions given positions go in each sequence's own hooks "
+                                    "in a batched pass (whose sequences' positions differ)");
     std::vector<const Hooks*> all_hooks{shared};
     if (per_sequence) all_hooks.insert(all_hooks.end(), per_sequence->begin(), per_sequence->end());
     for (const Hooks* h : all_hooks)
@@ -2241,7 +2289,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
         std::vector<const Hooks*> per(static_cast<size_t>(S));
         for (int64_t sg = 0; sg < S; ++sg)
             per[static_cast<size_t>(sg)] = (*per_sequence)[static_cast<size_t>(seq_of[static_cast<size_t>(sg)])];
-        pass_hooks.add_segments(per, rb.offset, rb.len, R);
+        pass_hooks.add_segments(per, rb.offset, rb.len, R, &rb.start);
         hooks = pass_hooks.empty() ? nullptr : &pass_hooks;
     }
     // The rows unembedded, in order: each segment's picked rows, its last, or (none listed) every row.
