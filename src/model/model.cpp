@@ -1024,9 +1024,13 @@ std::vector<std::string> Model::hook_names() const {
         for (const char* n : {"hook_resid_pre", "hook_attn_in", "attn.hook_q", "attn.hook_k", "attn.hook_v",
                               "attn.hook_pattern", "attn.hook_z", "hook_attn_out", "hook_resid_mid"})
             names.push_back(p + n);
-        if (layer_cfgs_[i].has_mlp())
-            for (const char* n : {"hook_mlp_in", "mlp.hook_pre", "mlp.hook_post", "hook_mlp_out"})
-                names.push_back(p + n);
+        if (layer_cfgs_[i].has_mlp()) {
+            names.push_back(p + "hook_mlp_in");
+            names.push_back(p + "mlp.hook_pre");
+            if (!layer_cfgs_[i].plain_mlp()) names.push_back(p + "mlp.hook_up");
+            names.push_back(p + "mlp.hook_post");
+            names.push_back(p + "hook_mlp_out");
+        }
         names.push_back(p + "hook_resid_post");
     }
     names.push_back("hook_final");
@@ -1602,6 +1606,7 @@ Tensor Model::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const deta
         };
         std::vector<Tensor> gate_up = project_many(*this, x, {names(kParamGate), names(kParamUp)}, batch);
         hook(hooks, hook_name(layer, kHookPre), gate_up[0]);
+        hook(hooks, hook_name(layer, kHookUp), gate_up[1]);
         post = std::move(gate_up[0]);
         activate_(post, act);
         post = mul(post, gate_up[1]);

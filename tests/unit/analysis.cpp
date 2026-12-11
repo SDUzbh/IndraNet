@@ -13,6 +13,27 @@ void test_cache_and_hooks(const std::string& name, const Model& m) {
     for (const auto& n : m.hook_names()) CHECK(cache.contains(n));
     CHECK(max_abs_diff(logits, m.forward(t)) == 0.f);
 
+    // In a gated MLP, changing one row of the raw up branch scales the product at that same row.
+    const std::string up = "blocks.0.mlp.hook_up", post = "blocks.0.mlp.hook_post";
+    const bool gated = m.layer_cfg(0).has_mlp() && !m.layer_cfg(0).plain_mlp();
+    CHECK(cache.contains(up) == gated);
+    if (gated) {
+        auto negate_first = [](const std::string&, Tensor& a) {
+            for (int64_t j = 0; j < a.shape.back(); ++j) a.data[j] = -a.data[j];
+        };
+        Hooks edit_up, edit_product;
+        edit_up.add(up, negate_first);
+        edit_product.add(post, negate_first);
+        ActivationCache edited;
+        const Tensor actual = m.run_with_cache(t, edited, nullptr, &edit_up);
+        CHECK(max_abs_diff(actual, m.forward(t, &edit_product)) < 1e-5f);
+        CHECK(max_abs_diff(actual, logits) > 1e-6f);
+        const Tensor& clean = cache.at(post);
+        Tensor expected = clean;
+        negate_first(post, expected);
+        CHECK(max_abs_diff(edited.at(post), expected) < 1e-5f);
+    }
+
     // Causality: changing the last token leaves earlier logits untouched.
     Tokens t2 = t;
     t2.back() = (t2.back() + 1) % m.cfg().vocab_size;

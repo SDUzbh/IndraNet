@@ -38,7 +38,7 @@ class GatedMLP(nn.Module):
 
     The default width is 8/3 * d_model (rounded up to ``mlp_multiple_of``), which
     keeps the parameter count close to a plain 4x MLP. Hook points: hook_pre is the
-    gate pre-activation, hook_post the gated hidden state fed to ``down``.
+    gate pre-activation, hook_up the raw up projection, and hook_post the gated product fed to ``down``.
     """
 
     def __init__(self, cfg, activation: Optional[str] = None):
@@ -49,10 +49,10 @@ class GatedMLP(nn.Module):
         self.act = ACTIVATIONS.build(activation or cfg.activation)
         self.down = nn.Linear(d_mlp, cfg.d_model, bias=cfg.has_bias("mlp"))
         self.down.is_residual_out = True
-        self.hook_pre, self.hook_post = HookPoint(), HookPoint()
+        self.hook_pre, self.hook_up, self.hook_post = HookPoint(), HookPoint(), HookPoint()
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.down(self.hook_post(self.act(self.hook_pre(self.gate(x))) * self.up(x)))
+        return self.down(self.hook_post(self.act(self.hook_pre(self.gate(x))) * self.hook_up(self.up(x))))
 
 
 MLPS.register("swiglu", lambda cfg: GatedMLP(cfg, activation="silu"))

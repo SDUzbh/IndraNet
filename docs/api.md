@@ -122,6 +122,12 @@ pkg-config file: `c++ app.cpp $(pkg-config --cflags --libs tfi)`.
 
 ## Python bindings
 
+For a gated MLP, `blocks.l.mlp.hook_pre` is the gate preactivation,
+`blocks.l.mlp.hook_up` is the up projection, and `blocks.l.mlp.hook_post` is
+`activation(gate) * up` immediately before the down projection. Each has
+`d_mlp` features per token and accepts the usual capture or intervention.
+For a plain MLP, `hook_pre` and `hook_post` bracket its activation.
+
 `pip install git+https://github.com/SDUzbh/IndraNet` (or `pip install .` in a checkout) builds the
 module `tfi` with CMake and [nanobind](https://github.com/wjakob/nanobind) and installs it. To work on
 the bindings, `make python` builds it in place in [python/tfi/](../python/tfi/), where `pytest` finds

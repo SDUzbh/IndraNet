@@ -2,7 +2,7 @@
 //
 // The forward pass is Model::run_with_cache, so activations are exactly forward()'s. The backward
 // pass reads them from the cache and recomputes the few intermediates that are not hook points
-// (pre-norm values, pre-softcap scores, the MLP's up projection). Only activation gradients are
+// (pre-norm values and pre-softcap scores). Only activation gradients are
 // computed, no weight gradients, so it costs about as much as one forward pass.
 #include <algorithm>
 #include <cmath>
@@ -249,15 +249,16 @@ struct Backward {
             return linear_backward(dpre, m.weight(p + "up.weight"));
         }
         // post = act(gate(x)) * up(x)
-        const Tensor& x = act(layer_prefix(layer) + "hook_mlp_in");
-        const Tensor up = linear(x, m.weight(p + "up.weight"), m.weight_or_null(p + "up.bias"));
+        const Tensor& up = act(p + "hook_up");
         Tensor activated = pre;
         detail::activate_(activated, fn);
         activated = stacked(std::move(activated));
         Tensor dpre = mul(mul(dpost, stacked(up)), dact);
         report(p + "hook_pre", dpre);
         Tensor dx = linear_backward(dpre, m.weight(p + "gate.weight"));
-        add_(dx, linear_backward(mul(dpost, activated), m.weight(p + "up.weight")));
+        Tensor dup = mul(dpost, activated);
+        report(p + "hook_up", dup);
+        add_(dx, linear_backward(dup, m.weight(p + "up.weight")));
         return dx;
     }
 

@@ -100,13 +100,14 @@ enum HookPoint {
     kHookPattern,
     kHookZ,
     kHookPre,
+    kHookUp,
     kHookPost,
     kHookPoints
 };
 inline constexpr const char* kHookSuffix[kHookPoints] = {
     "hook_resid_pre",    "hook_attn_in",    "hook_attn_out", "hook_mlp_in",  "hook_mlp_out",
     "hook_resid_mid",    "hook_resid_post", "attn.hook_q",   "attn.hook_k",  "attn.hook_v",
-    "attn.hook_pattern", "attn.hook_z",     "mlp.hook_pre",  "mlp.hook_post"};
+    "attn.hook_pattern", "attn.hook_z",     "mlp.hook_pre",  "mlp.hook_up", "mlp.hook_post"};
 // A block's parameters, in the order of Model::param_names_.
 enum Param {
     kParamQ,

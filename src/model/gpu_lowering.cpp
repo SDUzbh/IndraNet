@@ -568,7 +568,7 @@ struct GpuBlocks {
         if (pre != kGate) s.copy(pre, kGate, n);  // keep the pre-activation
         if (glu) {
             linear(in, ls.up, p + "up");
-            s.glu(kGate, ls.up, n, act);
+            s.glu(kGate, at(p + "hook_up", ls.up, width), n, act);
         } else {
             s.activate(kGate, n, act);
         }
@@ -848,6 +848,7 @@ struct GpuBlocks {
             s.glu_backward(kDPost, ls.pre, ls.up, kDPre, kDUp, n, act);
             report(p + "hook_pre", kDPre, width);
             linear_t(kDPre, kDMlpIn, p + "gate");
+            report(p + "hook_up", kDUp, width);
             linear_t(kDUp, kTmpC, p + "up");
             s.add(kDMlpIn, kTmpC, kDMlpIn, R * d);
         }
@@ -946,7 +947,8 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
     std::vector<int64_t> keep;
     if (last_rows && !batch.kv) {
         bool hooked = false;
-        for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookPost})
+        for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookUp,
+                          kHookPost})
             hooked = hooked || (hooks && hooks->matches(hook_name(L - 1, point)));
         if (!hooked && S < R)
             for (int64_t sg = 0; sg < S; ++sg) keep.push_back(batch.offset[sg] + batch.len[sg] - 1);
