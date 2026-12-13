@@ -135,7 +135,37 @@ covers preparing the prefix mirrors and checking them. If another reader needs a
 different GPU context, the old storage stays alive through the first pass.
 Metal defers recycling superseded FP16 buffers until submitted work completes.
 A hook or capture flush can split the recording. The rest of that block completes
-before a later block can grow its scratch. The Metal kernels are unchanged.
+before a later block can grow its scratch.
+
+## Reducing execution work after the refactor
+
+The follow-up to `4969a11` changes the work performed within a request. It
+keeps the same entry points, planner and public interfaces.
+
+| Work avoided | How the request is executed |
+|---|---|
+| Rebuilding the Python hook-name set for every prompt | Share a lazy name set within the call, scoped to the current model. |
+| Running later blocks for a read-only capture | Stop after the last requested block when there are no logits or external hooks. Keep final normalization for `hook_final`. |
+| Uploading the corrupted K/V at each block of each patch batch | Bind one FP32 copy per job on the device. The CPU path keeps the original observations. |
+| Computing the full vocabulary at every baseline position | Unembed the predictor for patch scoring. Seed attribution there while retaining full backward dependencies. |
+| Delivering complete activations for sparse capture requests | Gather the requested rows on the GPU before asynchronous delivery. Full observers still see the complete activation. |
+
+Residency and fusion are independent. In a local Llama 3.2 1B test, fusing all
+blocks of every parallel head-patching batch increased latency, even though it
+reduced submission counts. Parallel jobs with more batches than workers now
+submit by block with the same resident K/V. The execution-request regression
+compares that schedule with a fused batch at different starting layers.
+
+On seven small configurations in both weight precisions, comparisons against
+`4969a11` matched all 3,996 captured tensors and selected logit outputs and all
+56 mixed-patching site masks byte for byte on each of CPU and Metal. The
+maximum absolute differences in raw effects were 3.73e-7 on CPU and 1.91e-6
+on Metal. For normalized effects they were 4.18e-6 and 8.78e-5. On a 16-token
+Qwen3 4B FP16 example, the largest raw and normalized differences were 1.91e-6
+and 1.60e-4. Predictor-only unembedding changes the matrix shape and can change
+rounding. Comparing the same Qwen example with `3ff2191`, which already used
+predictor-only unembedding, gave byte-identical outputs for residual, head,
+mixed and hybrid patching as well as early and sparse captures.
 
 ## Remaining boundaries
 
@@ -144,8 +174,8 @@ before a later block can grow its scratch. The Metal kernels are unchanged.
   Concurrent suffix readers need separate stores and thread-safe callbacks.
   Writers and direct cache access remain exclusive.
 * Existing token-only APIs continue to start at layer zero. The mixed-layer
-  request is internal. Exact patch jobs still borrow observed FP32 baseline K/V
-  directly and keep their pruning, without an extra prefill.
+  request is internal. Exact patch jobs borrow observed FP32 K/V on the host
+  or share a read-only device copy across batches. Neither needs an extra prefill.
 * A single continuation with a full pattern callback keeps its CPU attention
   path. `rerun_final` still needs only the unembedding. The gradient and Jacobian
   programs retain their own saved activations and backward math.
@@ -157,7 +187,7 @@ before a later block can grow its scratch. The Metal kernels are unchanged.
 * The comparisons below cover this Mac and the tested model configurations.
   They establish no general latency, throughput or memory guarantee.
 
-## Verification
+## Verification of the original refactor
 
 The regression in `tests/unit/analysis.cpp` is selectable with
 `build/tfi_tests --filter "model execution requests"`. It compares joined
@@ -194,7 +224,7 @@ compared with their own output before the GPU workspace and Layer Join changes.
 This comparison covers the existing API. Joined requests are checked against
 separate passes at the project's numerical tolerances.
 
-## Local Metal measurements
+## Local Metal measurements of the original refactor
 
 The fixture used `random_model` from `tests/unit/common.h` with seed 31 and
 `tiny` configured for 6 layers, width 128, 4 query heads, 2 KV heads, vocabulary

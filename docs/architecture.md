@@ -68,9 +68,21 @@ attention, captures, logits and cache writes.
 runs `Model::run_rows` and collects the requested output. Public logits expose every
 row to `hook_final` before selection. Internal patch jobs can ask for just the last
 logits and omit unused work after the last attention if no later hook needs those rows.
-Ablation can take normalized residuals and unembed them later. Capture-only jobs
-skip the unembedding. `forward_rows` and `forward_rows_final` are adapters for
-already stacked residuals.
+Ablation can take normalized residuals and unembed them later. `forward_rows`
+and `forward_rows_final` are adapters for already stacked residuals.
+
+For a read-only `run_batch` with captures, no logits and no external hooks,
+`RowBatch::stop` is the exclusive block limit. An embedding alone runs zero
+blocks. A request for `hook_final` retains the final norm. Later layers' RoPE
+context limits still apply. Prefill and repair always finish every required block.
+
+Exact, mixed and attribution patching truncate their baseline inputs at the
+predictor. They capture full activations and unembed one row. An attribution
+step seeds the backward pass on that row and propagates through all positions.
+Arbitrary `run_with_gradients` callbacks still receive the full logits matrix.
+Computing a one-row matrix product can round differently from selecting a row
+after a full product. A small clean–corrupt gap can amplify that difference in
+normalized patch effects.
 
 `StateView` maps a segment to one source. Its `start` in the row layout limits the
 visible history independently of the source's capacity. Host sources pair `KVRef`
@@ -109,6 +121,15 @@ prefill and generation a size hint. Each pass gets a private `Gpu::Seq` for the
 operation list, scratch buffers and capture slots. Metal retains bound buffers until
 the recording is released and pools scratch separately. A transient `run_batch`
 pass can use the same fused schedule without allocating persistent K/V.
+
+For exact patch jobs with GPU attention, the first batch needing a prefix
+uploads the observed FP32 keys and values once. Other batches in the job bind
+those buffers read-only, each with its own workspace and layer joins. The
+baseline and new rows keep their original precision even with FP16 weights.
+Serial jobs and parallel jobs that fit in one wave can fuse blocks. With more
+batches than workers, parallel jobs submit by block so their work can interleave.
+Both schedules retain last-row pruning. Batches running attention on the CPU
+borrow the original host observations, including in hybrid placement.
 
 Several `forward_after` or prefixed `run_batch` calls can read the same
 `KVBatch` concurrently. A per-batch mutex protects lazy copies between devices
@@ -165,6 +186,18 @@ shared edits and before local edits. Job captures observe the edited segment.
 `Hooks::add_segments` translates local rows and can combine compatible exact-name
 edits across disjoint segments. It preserves the ordering of callbacks, captures,
 masks and edits within each segment.
+
+The Python bindings validate hook dictionaries and capture names against
+one lazy, model-specific name set per call. The GPU can pack sparse rows
+directly into the asynchronous capture slot when the batch collector is the
+only observer at that point in the edit sequence. `CaptureRows` maps the
+selected rows back to each active segment in caller order, including empty
+and repeated selections. Q, K and V are transposed to heads-first on delivery.
+Sparse captures, selected logits and last-block pruning use `Gpu::Seq::gather`.
+It skips empty selections, copies contiguous ranges and uses one Metal dispatch
+for other row lists.
+Callbacks and stores that need the whole activation keep the full path.
+Attention patterns use the separate query-row operation described below.
 
 `run_gradient_batches` reuses the layout and input preparation, then calls
 `gradients_rows` with the activations needed for backward computation.
