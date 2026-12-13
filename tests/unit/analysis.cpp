@@ -2666,12 +2666,18 @@ void test_execution_requests() {
             };
             std::vector<Tensor> last(cfg.n_layers);
             std::vector<ActivationCache> observed(cfg.n_layers);
+            const HalfCounts before_job = m.half_counts();
             detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
                 for (int64_t i = 0; i < b.size(); ++i) {
                     last[b.layer(i)] = rows(out, i, i + 1);
                     observed[b.layer(i)] = std::move(b.captured(i));
                 }
             });
+            if (dev == Device::Gpu && format == WeightFormat::fp16) {
+                // Each planner batch binds the observed FP32 prefix and submits its blocks together.
+                const auto batches = detail::plan_job(m, job.kind, job.items, job.rows).batches;
+                CHECK((m.half_counts() - before_job).runs == std::ssize(batches));
+            }
             for (int64_t l = 0; l < cfg.n_layers; ++l) {
                 const int64_t pos = job.items[l][0];
                 Hooks h;
@@ -2705,6 +2711,24 @@ void test_execution_requests() {
                     }
                 }
             });
+
+            if (dev == Device::Gpu) {
+                // Refuse a prefix outside the observation before a device read. A bad
+                // layer must also fail before partially initialized storage is shared.
+                detail::Job bad = job;
+                bad.pass = [&](int64_t l, int64_t pos) {
+                    auto s = full_pass(l, pos);
+                    s.start = T + 1;
+                    return s;
+                };
+                auto ignore = [](detail::JobBatch&, const Tensor&) {};
+                CHECK_THROWS(detail::run_job(m, bad, ignore));
+                ActivationCache wrong = baseline;
+                wrong.at("blocks.2.attn.hook_v") = Tensor({1, T, 1});
+                bad = job;
+                bad.baseline = &wrong;
+                CHECK_THROWS(detail::run_job(m, bad, ignore));
+            }
 
             // Two suffixes share a region. The batch capture precedes the local edit, the
             // segment's store follows it. Negative/duplicate output rows keep their order.

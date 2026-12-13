@@ -283,6 +283,44 @@ void Forward::use(KVBatch& batch, StateUpdate update) {
     rows.state.update = update;
 }
 
+void LayerKV::check_fp32(int64_t heads, int64_t width) const {
+    if (!k.f || !v.f || k.H != heads || k.D != width || v.H != k.H || v.T != k.T || v.D != k.D)
+        throw std::invalid_argument("forward_rows: prefix keys / values must be float32 (Hkv, T, D) for every layer");
+}
+
+std::shared_ptr<GpuKV> Forward::allocate(const Model& m, std::vector<int64_t> starts, bool half, int64_t first) {
+    auto device = std::make_shared<GpuKV>();
+    device->gpu = m.gpu_.gpu;
+    device->half = half;
+    device->starts = std::move(starts);
+    device->layers.resize(m.cfg().n_layers);
+    for (int64_t l = first; l < m.cfg().n_layers; ++l) {
+        const ModelConfig& c = m.layer_cfg(l);
+        const int64_t n = kv_floats(half, c.kv_heads() * device->positions() * c.head_dim());
+        device->layers[l] = {device->gpu->buffer(n), device->gpu->buffer(n)};
+    }
+    return device;
+}
+
+std::shared_ptr<GpuKV> Forward::observed(const Model& m, std::span<const LayerKV> prefix, int64_t first) {
+    const int64_t T = prefix[first].k.T;
+    for (int64_t l = first; l < m.cfg().n_layers; ++l) {
+        const auto& c = m.layer_cfg(l);
+        prefix[l].check_fp32(c.kv_heads(), c.head_dim());
+        if (prefix[l].k.T != T || T <= 0) throw std::invalid_argument("run_job: inconsistent baseline lengths");
+    }
+    // Observations are float32 even for half-weight models. They already have the
+    // device's head-major layout, and live rows must not acquire cache rounding.
+    auto device = allocate(m, {0, T}, false, first);
+    for (int64_t l = first; l < m.cfg().n_layers; ++l) {
+        const auto& [k, v] = prefix[l];
+        const int64_t n = k.H * T * k.D;
+        std::copy_n(k.f, n, device->layers[l].k->data());
+        std::copy_n(v.f, n, device->layers[l].v->data());
+    }
+    return device;
+}
+
 // Single and batched device copies have the same regions, upload rules and validity.
 // Reserve the full batch (including sequences sitting this pass out), upload only active histories.
 void Forward::prepare_device() {
@@ -304,18 +342,9 @@ void Forward::prepare_device() {
             if (!fresh) cap = std::max(cap, (kind == Kind::sequence ? 2 : 1) * device->room(i));
             starts.push_back(starts.back() + cap);
         }
-        auto next = std::make_shared<GpuKV>();
-        next->gpu = m.gpu_.gpu;
-        next->half = rows.fp16;
-        next->starts = std::move(starts);
-        for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
-            const ModelConfig& cfg = m.layer_cfg(l);
-            const int64_t n = kv_floats(next->half, cfg.kv_heads() * next->positions() * cfg.head_dim());
-            next->layers.push_back({rows.gpu->buffer(n), rows.gpu->buffer(n)});
-        }
         // Publish only after all allocations succeed. A concurrent suffix may still
         // be reading the previous storage through its own StateView.
-        device = std::move(next);
+        device = allocate(m, std::move(starts), rows.fp16, 0);
         for (size_t i = 0; i < caches.size(); ++i) {
             caches[i].gpu_ = device;
             caches[i].region_ = i;

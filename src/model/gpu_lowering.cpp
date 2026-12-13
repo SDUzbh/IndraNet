@@ -999,7 +999,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
     // With only each segment's last row wanted, the last layer needs the others only for attention's keys and values:
     // after attention it runs on the last rows alone, unless a hook there would see the rows.
     std::vector<int64_t> keep;
-    if (last_rows && !batch.fused) {
+    if (last_rows && batch.state.update == detail::StateUpdate::discard) {
         bool hooked = false;
         for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookUp,
                           kHookPost})
@@ -1068,12 +1068,9 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             if (!prefixed) return int64_t(0);
             if (!batch.state.sources.empty())
                 throw std::logic_error("run_rows: staged GPU attention needs a shared baseline");
-            const detail::KVRef& pk = batch.state.at(0, l).k;
-            const detail::KVRef& pv = batch.state.at(0, l).v;
-            if (!pk.f || !pv.f || pk.H != Hkv || pk.D != D || pv.H != pk.H || pv.T != pk.T ||
-                pv.D != pk.D)  // (a cached run's: float32)
-                throw std::invalid_argument(
-                    "forward_rows: prefix keys / values must be float32 (Hkv, T, D) for every layer");
+            const auto& history = batch.state.at(0, l);
+            history.check_fp32(Hkv, D);
+            const auto& [pk, pv] = history;
             const int64_t n = pk.H * pk.T * pk.D;
             std::copy_n(pk.f, n, s.reserve(kPK, n));
             std::copy_n(pv.f, n, s.reserve(kPV, n));

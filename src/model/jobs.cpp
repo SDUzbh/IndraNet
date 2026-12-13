@@ -1,9 +1,13 @@
 #include "model/jobs.h"
 
+#include <algorithm>
+#include <mutex>
 #include <stdexcept>
 
 #include "backend/backend.h"
+#include "model/kv.h"
 #include "model/model_impl.h"
+#include "model/placement.h"
 #include "support/parallel.h"
 
 namespace tfi::detail {
@@ -20,6 +24,10 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
             const std::string p = layer_prefix(i) + "attn.";
             prefix.push_back({&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")});
         }
+    // Only a batch using GPU attention needs a device mirror. CPU attention (also
+    // in hybrid passes) continues to borrow the observations directly.
+    std::once_flag upload;
+    std::shared_ptr<GpuKV> observed;
     parallel_for(std::ssize(plan.batches), [&](int64_t j) {
         const PlanBatch& b = plan.batches[j];
         JobBatch out;
@@ -38,7 +46,20 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
         }
         Forward request{m, passes, job.output};
         request.rows.gpu = plan.gpu;
-        if (job.baseline) request.rows.state.host.push_back(prefix);
+        if (job.baseline && std::ranges::any_of(passes, [](const Segment& s) { return s.start > 0; })) {
+            RowBatch& rows = request.rows;
+            rows.fp16 = m.weight_format() == WeightFormat::fp16;
+            if (blocks_on_gpu(m, rows, b.rows) && batch_attention_on_gpu(m, rows, b.layer)) {
+                std::call_once(upload, [&] {
+                    const int64_t first = std::ranges::min_element(plan.batches, {}, &PlanBatch::layer)->layer;
+                    observed = Forward::observed(m, prefix, first);
+                });
+                for (const Segment& s : passes)
+                    if (s.start > observed->positions()) throw std::invalid_argument("run_job: prefix exceeds baseline");
+                rows.state.device = observed;
+                rows.fused = true;  // private command stream, shared read-only K/V
+            } else rows.state.host.push_back(prefix);
+        }
         if (!job.captures.empty()) request.capture = [&](const std::string& n) { return job.captures.contains(n); };
         out.rb_ = &request.rows;
         done(out, request.run());

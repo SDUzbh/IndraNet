@@ -116,6 +116,7 @@ constexpr int64_t kPullBackRows = 1024;
 // source several times for read-only suffixes. On the device each source is a region of one GpuKV.
 struct LayerKV {
     KVRef k, v;
+    void check_fp32(int64_t heads, int64_t width) const;
 };
 enum class StateUpdate { discard, append, overwrite };
 struct StateView {

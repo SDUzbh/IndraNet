@@ -71,6 +71,9 @@ struct Forward {
     void use(KVBatch& batch, StateUpdate update);
     void prepare_state(Hooks& hooks);
     void prepare_device();
+    // Bind the immutable baseline once for the GPU batches of an exact patch job.
+    static std::shared_ptr<GpuKV> observed(const Model& m, std::span<const LayerKV> prefix, int64_t first);
+    static std::shared_ptr<GpuKV> allocate(const Model& m, std::vector<int64_t> starts, bool half, int64_t first);
     void commit_state();
 
     void layout();
