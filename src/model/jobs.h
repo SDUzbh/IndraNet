@@ -13,43 +13,22 @@
 #include <utility>
 #include <vector>
 
+#include "model/execution.h"
 #include "model/planner.h"
 #include "tfi/model.h"
 
 namespace tfi::detail {
 
-struct RowBatch;
-
-// One pass of a job: an item's rows from its layer to the last.
-struct JobPass {
-    int64_t start = 0;  // its first position (the earlier ones' keys and values come from the job's prefix)
-    int64_t len = 0;    // its rows: positions start .. start + len - 1
-    // Its residual stream where it starts, len rows of d_model: at `input`, which must stay valid until the batch has
-    // run, or (input null) in `own`.
-    const float* input = nullptr;
-    Tensor own{};
-    // Its interventions, by hook name, rows counted from its own first row (none negative; empty: every row of the
-    // pass). Those of a batch's passes at one hook point with the same op and span (offset, and a length > 0) and a
-    // span's values for each row edited (or projections with no values) merge into one; projections when they
-    // share their basis too (the same Intervention::basis).
-    std::vector<std::pair<std::string, Intervention>> edits{};
-};
-
-// What a job's batches give back: each segment's last row's logits (Model::forward_rows; JobBatch::out is
-// (passes, vocab), pass s at row s), every row after the final norm (forward_rows_final; (rows, d_model), pass s at
-// rows first(s) .. first(s) + rows(s) - 1), or nothing beyond the captures.
-enum class JobOutput { last_logits, final_rows, none };
-
 // A job of passes from several layers (a planner JobKind's items).
 struct Job {
     JobKind kind = JobKind::patch_residual;
     std::vector<std::vector<int64_t>> items{};  // per layer: the items whose passes start there
-    ItemRows rows{};                            // each item's rows (JobPass::len), for the planner
+    ItemRows rows{};                            // each item's rows (Segment::len), for the planner
     // Each item's pass, made where its batch runs (so in parallel).
-    std::function<JobPass(int64_t layer, int64_t item)> pass{};
+    std::function<Segment(int64_t layer, int64_t item)> pass{};
     // Borrow the baseline's observed hook_k and hook_v for positions before each pass.
     const ActivationCache* baseline = nullptr;
-    JobOutput output = JobOutput::last_logits;
+    Output output = Output::last_logits;
     // Activations to capture, each pass's rows of them (JobBatch::captured). Names of activations with the rows
     // first (not attn.hook_q, hook_k, hook_v or hook_pattern).
     std::set<std::string> captures{};
@@ -61,7 +40,7 @@ class JobBatch {
     int64_t size() const { return std::ssize(items_); }
     int64_t layer(int64_t s) const { return layers_[static_cast<size_t>(s)]; }  // where pass s started
     int64_t item(int64_t s) const { return items_[static_cast<size_t>(s)]; }
-    int64_t first(int64_t s) const;  // pass s's first row in the batch (JobOutput::final_rows)
+    int64_t first(int64_t s) const;  // pass s's first row in the batch (Output::final_rows)
     int64_t rows(int64_t s) const;   // ... and its rows
     // Rows after the final norm unembedded (and softcapped), placed as this batch's passes were.
     Tensor logits_from_final(const Tensor& normed) const;
@@ -69,7 +48,7 @@ class JobBatch {
     ActivationCache& captured(int64_t s) { return caches_[static_cast<size_t>(s)]; }
 
   private:
-    friend struct JobRunner;
+    friend void run_job(const Model&, const Job&, const std::function<void(JobBatch&, const Tensor&)>&);
     const Model* m_ = nullptr;
     const RowBatch* rb_ = nullptr;
     std::vector<int64_t> items_, layers_;
@@ -83,7 +62,7 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
 // Attribution patching's GPU batches of steps (plan_gradient_steps' gpu_batches), one after another: each step a
 // whole sequence (pass(step), starting at position 0) with the metric's gradient on its logits (dlogits), the
 // gradients the filter names handed to done(step, gradients).
-void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::function<JobPass(int64_t step)>& pass,
+void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::function<Segment(int64_t step)>& pass,
                           const std::function<Tensor(int64_t step, const Tensor& logits)>& dlogits,
                           const NameFilter& filter, const std::function<void(int64_t step, ActivationCache&&)>& done);
 

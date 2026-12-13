@@ -2411,18 +2411,18 @@ void test_projections(const Model& m) {
         job.items = {{0, 1, 2}};
         job.rows = [&](int64_t, int64_t) { return T; };
         job.pass = [&](int64_t, int64_t item) {
-            detail::JobPass p;
+            detail::Segment p;
             p.len = T;
             p.input = cache.at("blocks.0.hook_resid_pre").ptr();
             if (item != 1) {  // the middle one unedited
                 Intervention e = one;  // shares the basis
-                p.edits.emplace_back(mid, std::move(e));
+                p.hooks.add_intervention(mid, std::move(e));
             }
             return p;
         };
         std::vector<Tensor> got(3);
         std::mutex mu;
-        job.output = detail::JobOutput::last_logits;
+        job.output = detail::Output::last_logits;
         detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
             std::scoped_lock lock(mu);
             for (int64_t s = 0; s < b.size(); ++s) {

@@ -584,12 +584,12 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
     // A pass per site (layer i, position t): the corrupted residual stream at layer i, positions t..pos, its first row
     // patched there to the clean activation at t.
     job.pass = [&](int64_t i, int64_t t) {
-        detail::JobPass p{.start = t, .len = P - t, .input = start[i]->ptr() + t * d};
+        detail::Segment p{.start = t, .len = P - t, .input = start[i]->ptr() + t * d};
         Intervention e;
         e.rows = {0};
         e.length = d;
         e.values.assign(src[i]->ptr() + t * d, src[i]->ptr() + (t + 1) * d);
-        p.edits.emplace_back(hook_name(i), std::move(e));
+        p.hooks.add_intervention(hook_name(i), std::move(e));
         return p;
     };
     job.baseline = &p.corrupt_cache;
@@ -655,11 +655,11 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
     // output at each of them set to the clean run's.
     job.pass = [&](int64_t i, int64_t h) {
         const int64_t Hl = m.layer_cfg(i).n_heads, D = m.layer_cfg(i).head_dim(), t0 = first[i][h];
-        detail::JobPass p{.start = t0, .len = P - t0, .input = start[i]->ptr() + t0 * d};
+        detail::Segment p{.start = t0, .len = P - t0, .input = start[i]->ptr() + t0 * d};
         std::vector<float> values;
         for (int64_t t = t0; t < P; ++t)
             values.insert(values.end(), src[i]->ptr() + (t * Hl + h) * D, src[i]->ptr() + (t * Hl + h + 1) * D);
-        p.edits.emplace_back(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
+        p.hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
         return p;
     };
     job.baseline = &p.corrupt_cache;
@@ -809,7 +809,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
                 m, plan,
                 [&](int64_t k) {  // step k: the interpolated embedding, the whole sequence
                     const Hooks h = interpolate(k);
-                    return detail::JobPass{.start = 0, .len = P, .own = m.embed(x, &h)};
+                    return detail::Segment{.start = 0, .len = P, .own = m.embed(x, &h)};
                 },
                 [&](int64_t, const Tensor& logits) { return metric_dlogits(logits, 0, target, other); }, only(names),
                 [&](int64_t k, ActivationCache&& g) { step_grads[k] = std::move(g); });
@@ -994,10 +994,10 @@ HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64
     detail::Job job{.kind = JobKind::ablation,
                     .items = {all},
                     .rows = [&](int64_t, int64_t n) { return std::ssize(reference[n]); }};
-    job.pass = [&](int64_t, int64_t n) {  // reference n, embedded
-        return detail::JobPass{.start = 0, .len = std::ssize(reference[n]), .own = m.embed(reference[n])};
+    job.pass = [&](int64_t, int64_t n) {  // reference n
+        return detail::Segment{.start = 0, .len = std::ssize(reference[n]), .tokens = &reference[n]};
     };
-    job.output = detail::JobOutput::none;
+    job.output = detail::Output::none;
     for (int64_t i = 0; i < L; ++i) job.captures.insert(lp(i) + "attn.hook_z");
     std::vector<std::vector<Tensor>> zs(R, std::vector<Tensor>(L));  // reference n, layer i: (len, H, D)
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor&) {
@@ -1104,16 +1104,16 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
     // each set to its replacement.
     job.pass = [&](int64_t i, int64_t h) {
         const int64_t D = m.layer_cfg(i).head_dim();
-        detail::JobPass p{.start = 0, .len = T, .input = start[i]->ptr()};
+        detail::Segment p{.start = 0, .len = T, .input = start[i]->ptr()};
         std::vector<float> values;
         for (int64_t t = 0; t < T; ++t) {
             const float* src = replacement(i, h, t);
             values.insert(values.end(), src, src + D);
         }
-        p.edits.emplace_back(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
+        p.hooks.add_intervention(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
         return p;
     };
-    job.output = detail::JobOutput::final_rows;
+    job.output = detail::Output::final_rows;
     // Logits are unembedded a few passes at a time: at most this many floats at once.
     constexpr int64_t kMaxLogits = int64_t(1) << 23;
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& fin) {

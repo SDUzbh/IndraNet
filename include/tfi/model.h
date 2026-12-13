@@ -22,6 +22,7 @@
 namespace tfi {
 
 namespace detail {
+struct Forward;        // internal (src/model/execution.h)
 struct RowBatch;       // internal (src/model/ops.h)
 struct GradientOptions;  // internal (src/model/ops.h)
 struct PullBackOptions;  // internal (src/model/ops.h)
@@ -189,6 +190,7 @@ class Hooks {
         std::shared_ptr<Intervention> edit = nullptr;  // add_intervention's (fn unused)
         int64_t segment = -1;                 // a mask's or pattern rows' segment (add_segments)
         std::shared_ptr<const std::vector<int64_t>> positions = nullptr;  // add_pattern_rows' (not run() by run)
+        std::string name{};  // exact-name interventions can be combined across disjoint segments
     };
     std::vector<Entry> entries_;
 };
@@ -487,6 +489,7 @@ class Model {
     Tensor embed(const Tokens& tokens, const Hooks* hooks = nullptr, int64_t start = 0) const;
 
   private:
+    friend struct detail::Forward;
     Model(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format);
     void check_shapes();
 

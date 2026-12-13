@@ -130,7 +130,9 @@ std::vector<detail::MaskedKeys> detail::masked_keys(const Hooks* hooks, const st
 }
 
 Hooks& Hooks::add_intervention(const std::string& name, Intervention edit) {
-    return add_intervention([name](const std::string& n) { return n == name; }, std::move(edit));
+    add_intervention([name](const std::string& n) { return n == name; }, std::move(edit));
+    entries_.back().name = name;
+    return *this;
 }
 
 Hooks& Hooks::add_intervention(NameFilter filter, Intervention edit) {
@@ -375,70 +377,6 @@ std::vector<Hooks::PatternRowsStep> Hooks::pattern_rows(const std::string& name)
     for (const auto& e : entries_)
         if (e.positions && (!e.filter || e.filter(name))) out.push_back({e.positions.get(), &e.fn, e.segment});
     return out;
-}
-
-Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vector<int64_t>& offset,
-                           const std::vector<int64_t>& len, int64_t rows, const std::vector<int64_t>* start) {
-    if (per.size() != offset.size() || per.size() != len.size() || (start && start->size() != per.size()))
-        throw std::logic_error("Hooks::add_segments: one hooks, offset and length per segment");
-    for (size_t sg = 0; sg < per.size(); ++sg) {
-        if (!per[sg]) continue;
-        const int64_t off = offset[sg], n = len[sg];
-        Hooks placed;  // interventions given positions, as rows of the segment
-        const Hooks* own = per[sg];
-        if (own->has_positions()) {
-            placed = own->at_positions(start ? (*start)[sg] : 0, n);
-            own = &placed;
-        }
-        for (const Entry& e : own->entries_) {
-            if ((e.edit && e.edit->op == Intervention::Op::mask) || e.positions) {  // positions: kept to the segment
-                Entry m = e;
-                m.segment = static_cast<int64_t>(sg);
-                entries_.push_back(std::move(m));
-            } else if (e.edit) {  // rows of the segment's (negative from its end): rows of the pass
-                auto moved = std::make_shared<Intervention>(*e.edit);
-                std::vector<int64_t> at;
-                if (moved->rows.empty())
-                    for (int64_t r = 0; r < n; ++r) at.push_back(off + r);
-                for (int64_t q : moved->rows) {
-                    const int64_t r = q < 0 ? q + n : q;
-                    if (r < 0 || r >= n)
-                        throw std::invalid_argument(
-                            std::format("intervention: position {} of a sequence given {} tokens", q, n));
-                    at.push_back(off + r);
-                }
-                moved->rows = std::move(at);
-                entries_.push_back({e.filter, nullptr, false, nullptr, std::move(moved)});
-            } else {  // a hook function, capture or store: on a copy of the segment's rows
-                auto one = std::make_shared<Hooks>();
-                one->entries_.push_back(e);
-                const bool write = !e.capture && !e.store;
-                entries_.push_back({e.filter,
-                                    [one, off, n, rows, write](const std::string& name, Tensor& act) {
-                                        const int dim = detail::heads_first_hook(name) ? 1 : 0;
-                                        if (act.dim() <= dim || act.shape[dim] != rows)
-                                            throw std::logic_error(name + ": not the batched pass's rows");
-                                        const int64_t outer = dim ? act.shape[0] : 1;
-                                        const int64_t inner = act.numel() / (outer * rows);
-                                        Shape shape = act.shape;
-                                        shape[dim] = n;
-                                        Tensor part(shape);
-                                        for (int64_t o = 0; o < outer; ++o)
-                                            std::copy_n(act.ptr() + (o * rows + off) * inner, n * inner,
-                                                        part.ptr() + o * n * inner);
-                                        one->run(name, part);
-                                        if (!write) return;
-                                        if (part.shape != shape)
-                                            throw std::runtime_error(name + ": a hook changed the activation's shape");
-                                        for (int64_t o = 0; o < outer; ++o)
-                                            std::copy_n(part.ptr() + o * n * inner, n * inner,
-                                                        act.ptr() + (o * rows + off) * inner);
-                                    },
-                                    !write});
-            }
-        }
-    }
-    return *this;
 }
 
 bool Hooks::matches(const std::string& name) const {
@@ -2481,24 +2419,6 @@ HalfCounts Model::half_counts() const {
     std::scoped_lock lock(g_gpu_mutex);
     if (gpu_.gpu) return gpu_.gpu->half_counts();
     return {};
-}
-
-namespace {
-void check_rows(const Model& m, int64_t layer, const Tensor& x, const detail::RowBatch& batch) {
-    if (layer < 0 || layer >= m.cfg().n_layers) throw std::out_of_range("forward_rows: layer out of range");
-    if (x.dim() != 2 || x.shape[1] != m.cfg().d_model || x.shape[0] != batch.rows())
-        throw std::invalid_argument("forward_rows: residual must be (rows, d_model), got " + shape_str(x.shape));
-}
-}  // namespace
-
-Tensor Model::forward_rows_final(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks) const {
-    check_rows(*this, layer, x, batch);
-    return final_norm(run_rows(layer, std::move(x), batch, hooks));
-}
-
-Tensor Model::forward_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks) const {
-    check_rows(*this, layer, x, batch);
-    return logits_from_final(final_norm(run_rows(layer, std::move(x), batch, hooks, /*last_rows=*/true)));
 }
 
 Tensor Model::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter,
