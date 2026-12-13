@@ -6,6 +6,7 @@
 #include <future>
 #include <mutex>
 
+#include "model/model_impl.h"
 #include "model/jobs.h"  // internal: the job executor
 
 void test_cache_and_hooks(const std::string& name, const Model& m) {
@@ -2777,5 +2778,229 @@ void test_execution_requests() {
             check_close(m.forward_cached({t[0]}, c), m.forward_cached({t[0]}, reference));
         }
     }
+    set_device(before);
+}
+
+// Joined execution from resident histories. Compare with independent continuations
+// and single-row repairs, including both the untouched and the overwritten KV.
+void test_cached_join() {
+    using detail::Forward;
+    using detail::Output;
+    using detail::Segment;
+    using detail::StateUpdate;
+    const Device before = device();
+    const bool tiled_before = detail::gpu_attention_tiled();
+    const ModelConfig cfg = tiny([](ModelConfig& c) {
+        c.n_layers = 5;
+        c.d_model = 32;
+        c.n_kv_heads = 2;
+        c.max_seq_len = 128;
+    });
+    const auto site = [](int64_t l) { return std::format("blocks.{}.hook_resid_pre", l); };
+    const std::vector<Tokens> prompts = {seq(8, 131), seq(10, 132), seq(12, 133)};
+    const std::vector<Tokens> suffix = {seq(2, 141), seq(35, 142), seq(3, 143)};
+    for (auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        const Model m = random_model(cfg, 27, format);
+        const HalfTolerance tolerance(m);
+        for (Device dev : {Device::Cpu, Device::Gpu}) {
+            if (dev == Device::Gpu && !m.gpu()) continue;
+            set_device(dev);
+            KVBatch prefix = prefill(m, prompts);
+            const KVBatch saved = prefix;
+            for (bool tiled : {false, true}) {
+                if (dev == Device::Cpu && tiled) continue;
+                detail::set_gpu_attention_tiled(tiled);
+                std::vector<Segment> segments(3);
+                std::vector<Tensor> got(3), want(3);
+                std::vector<ActivationCache> captured(3), expected(3);
+                auto capture = [](const std::string& n) {
+                    return n.ends_with("hook_k") || n.ends_with("hook_v") || n.ends_with("hook_resid_pre") ||
+                           n.ends_with("hook_pattern") || n == "hook_final";
+                };
+                for (int i = 0; i < 3; ++i) {
+                    Segment& s = segments[i];
+                    s.source = i == 1 ? 0 : 1;  // share a region, use different prefix lengths
+                    s.start = i == 0 ? prefix[s.source].size() : 2 + i;
+                    s.layer = 2 * i;
+                    s.len = std::ssize(suffix[i]);
+                    s.result = &got[i];
+                    s.captured = &captured[i];
+                    s.pick = {s.len - 1, 0, s.len - 1};
+                    KVCache cache = saved[s.source];
+                    cache.truncate(s.start);
+                    ActivationCache input;
+                    Hooks ref;
+                    ref.add_store([&](const std::string& n) { return n == site(s.layer); }, input);
+                    Intervention e = Intervention::add(std::vector<float>(cfg.d_model, 0.01f * (i + 1)));
+                    e.rows = {-1};
+                    // A filter matching earlier layers must wait for this segment's rows.
+                    s.hooks.add_intervention([](const std::string& n) { return n.ends_with("hook_resid_pre"); }, e);
+                    if (i) s.hooks.add_intervention(site(0), e);
+                    for (int64_t l = s.layer; l < cfg.n_layers; ++l) ref.add_intervention(site(l), e);
+                    const auto mask = Intervention::mask({{s.start, s.start + s.len, 0, 2}}, {0});
+                    const std::string pattern = std::format("blocks.{}.attn.hook_pattern", s.layer);
+                    s.hooks.add_intervention(pattern, mask);
+                    ref.add_intervention(pattern, mask);
+                    ref.add_store([&](const std::string& n) {
+                        return n == "hook_final" || (capture(n) && !n.ends_with("hook_pattern") &&
+                               detail::hook_layer(n) >= s.layer);
+                    }, expected[i]);
+                    std::vector<int64_t> positions;
+                    for (int64_t r = 0; r < s.len; ++r) positions.push_back(s.start + r);
+                    ref.add_pattern_rows([&](const std::string& n) {
+                        return n.ends_with("hook_pattern") && detail::hook_layer(n) >= s.layer;
+                    }, positions, [&](const std::string& n, Tensor& a) { expected[i][n] = a; });
+                    want[i] = m.forward_cached(suffix[i], cache, &ref);
+                    if (i == 0) s.tokens = &suffix[i];
+                    else s.own = std::move(input.at(site(s.layer)));
+                }
+                Forward request{m, segments, Output::logits};
+                request.use(prefix, StateUpdate::discard);
+                request.capture = capture;
+                request.patterns = true;
+                const HalfCounts counts = m.half_counts();
+                request.run();
+                CHECK(segments[0].hooks.pattern_rows("blocks.0.attn.hook_pattern").empty());
+                CHECK(segments[2].hooks.matches(site(0)));  // request filters never escape to the next pass
+                CHECK(request.rows.rows_at(0) == 2 && request.rows.rows_at(2) == 37 && request.rows.rows_at(4) == 40);
+                CHECK(request.rows.fused == (dev == Device::Gpu));
+                if (dev == Device::Gpu && format == WeightFormat::fp16)
+                    CHECK((m.half_counts() - counts).runs == 1);
+                for (int i = 0; i < 3; ++i) {
+                    for (int r = 0; r < 3; ++r) {
+                        const int64_t at = (*segments[i].pick)[r];
+                        check_close(rows(got[i], r, r + 1), rows(want[i], at, at + 1));
+                    }
+                    CHECK(captured[i].size() == expected[i].size());
+                    for (const auto& [name, a] : expected[i]) check_close(captured[i].at(name), a);
+                    for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                        CHECK(same_values(prefix[i].keys(l), saved[i].keys(l)));
+                        CHECK(same_values(prefix[i].values(l), saved[i].values(l)));
+                    }
+                }
+            }
+
+            // Repair different layers and positions of three independent histories.
+            // Compare a multi-row overwrite with single-row replay, then replay the tail.
+            std::vector<KVCache> refs(3);
+            std::vector<ActivationCache> inputs(3);
+            for (int i = 0; i < 3; ++i) {
+                Hooks save;
+                save.add_store([&](const std::string& n) { return n == site(2 * i); }, inputs[i]);
+                m.forward_cached(prompts[i], refs[i], &save);
+            }
+            auto repairs = [&](int64_t offset, int64_t len) {
+                std::vector<Segment> segs(3);
+                for (int i = 0; i < 3; ++i) {
+                    Segment& s = segs[i];
+                    s.layer = 2 * i;
+                    s.start = refs[i].size() - 4 + offset;
+                    s.len = len;
+                    s.source = i;
+                    s.own = rows(inputs[i].at(site(s.layer)), s.start, s.start + len);
+                    if (!offset) s.own.data[0] += 0.7f;
+                }
+                return segs;
+            };
+            auto execute = [&](std::vector<Segment> segs, StateUpdate update, const Hooks* hooks = nullptr) {
+                std::vector<Tensor> outputs(segs.size());
+                for (size_t i = 0; i < segs.size(); ++i) segs[i].result = &outputs[i];
+                Forward request{m, segs, Output::logits};
+                request.use(prefix, update);
+                request.shared = hooks;
+                request.run();
+                return outputs;
+            };
+            auto invalid = repairs(0, 1);
+            CHECK_THROWS(execute(invalid, StateUpdate::append));
+            invalid[1].source = 0;
+            CHECK_THROWS(execute(invalid, StateUpdate::overwrite));
+            invalid[1].start = 100;
+            CHECK_THROWS(execute(invalid, StateUpdate::discard));
+            Hooks fail;
+            fail.add("hook_final", [](const std::string&, Tensor&) { throw std::runtime_error("late failure"); });
+            CHECK_THROWS(execute(repairs(0, 1), StateUpdate::overwrite, &fail));
+            if (dev == Device::Gpu)
+                for (int i = 0; i < 3; ++i) {
+                    KVCache copy = prefix[i];
+                    CHECK_THROWS(m.forward_cached({1}, copy));
+                }
+            for (int offset : {0, 2}) {
+                auto segs = repairs(offset, 2);
+                const auto outputs = execute(segs, StateUpdate::overwrite);
+                for (int i = 0; i < 3; ++i) {
+                    const Segment& s = segs[i];
+                    for (int r = 0; r < 2; ++r)
+                        check_close(rows(outputs[i], r, r + 1),
+                                    m.rerun_cached(s.layer, s.start + r, rows(s.own, r, r + 1), refs[i]));
+                    for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                        check_close(prefix[i].keys(l), refs[i].keys(l));
+                        check_close(prefix[i].values(l), refs[i].values(l));
+                        if (l < s.layer) {
+                            CHECK(same_values(prefix[i].keys(l), saved[i].keys(l)));
+                            CHECK(same_values(prefix[i].values(l), saved[i].values(l)));
+                        }
+                    }
+                }
+                if (offset == 0) {
+                    CHECK_THROWS(m.forward_cached(prompts, prefix));
+                    CHECK_THROWS(execute(repairs(3, 1), StateUpdate::overwrite));
+                    auto high = repairs(2, 1);
+                    ++high[1].layer;
+                    CHECK_THROWS(execute(high, StateUpdate::overwrite));
+                }
+            }
+            const auto next = m.forward_cached({{2}, {3}, {4}}, prefix);
+            for (int i = 0; i < 3; ++i) check_close(next[i], m.forward_cached({i + 2}, refs[i]));
+        }
+    }
+    // Force retry after a late entry. Also stop inside a block before a join, so
+    // the next recording must preserve the earlier recording's scratch inputs.
+    ModelConfig bare = cfg;
+    bare.norm = bare.mlp = "none";
+    const Model m = random_model(bare, 42, WeightFormat::fp16);
+    if (m.gpu()) {
+        set_device(Device::Cpu);
+        const KVBatch base = prefill(m, prompts);
+        for (bool split : {false, true}) {
+            KVBatch batch = base;
+            std::vector<Segment> segments(3);
+            std::vector<Tensor> actual(3), expected(3);
+            std::vector<KVCache> refs(3);
+            set_device(Device::Cpu);
+            for (int i = 0; i < 3; ++i) {
+                Segment& s = segments[i];
+                s.len = 1;
+                s.start = base[i].size() - 1;
+                s.source = i;
+                s.layer = 2 * i;
+                s.own = Tensor({1, cfg.d_model});
+                for (int64_t j = 0; j < cfg.d_model; ++j)
+                    s.own.data[j] = 2e5f * std::sin(float(i + j));
+                s.result = &actual[i];
+                refs[i] = base[i];
+                expected[i] = m.rerun_cached(s.layer, s.start, s.own, refs[i]);
+            }
+            set_device(Device::Gpu);
+            Hooks stop;
+            if (split) stop.add("blocks.1.hook_attn_out", [](const std::string&, Tensor&) {});
+            Forward pass{m, segments, Output::logits};
+            pass.use(batch, StateUpdate::overwrite);
+            pass.shared = &stop;
+            const HalfCounts counts = m.half_counts();
+            pass.run();
+            const HalfCounts delta = m.half_counts() - counts;
+            CHECK(delta.fell_back > 0);
+            CHECK(split ? delta.runs > 1 : delta.runs == 1);
+            for (int i = 0; i < 3; ++i) {
+                check_close(actual[i], expected[i]);
+                for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                    check_close(batch[i].keys(l), refs[i].keys(l));
+                    check_close(batch[i].values(l), refs[i].values(l));
+                }
+            }
+        }
+    }
+    detail::set_gpu_attention_tiled(tiled_before);
     set_device(before);
 }

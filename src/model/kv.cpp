@@ -27,17 +27,9 @@ struct KVHook {
     bool value = false;
 };
 KVHook kv_hook(std::string_view n) {
-    constexpr std::string_view head = "blocks.", tail = ".attn.hook_";
-    if (n.size() < head.size() + 1 + tail.size() + 1 || (n.back() != 'k' && n.back() != 'v')) return {};
-    const bool value = n.back() == 'v';
-    n.remove_suffix(1);  // "blocks.<l>.attn.hook_"
-    if (!n.starts_with(head) || !n.ends_with(tail)) return {};
-    int64_t layer = 0;
-    for (char d : n.substr(head.size(), n.size() - head.size() - tail.size())) {
-        if (d < '0' || d > '9' || layer > (int64_t(1) << 40)) return {};
-        layer = layer * 10 + (d - '0');
-    }
-    return {layer, value};
+    const bool value = n.ends_with(".attn.hook_v");
+    if (!value && !n.ends_with(".attn.hook_k")) return {};
+    return {detail::hook_layer(n), value};
 }
 
 void add_kv_rounding(Hooks& h, int64_t layers) {
@@ -408,7 +400,7 @@ void Forward::commit_state() {
     if (!rows.state.device) {
         // Validate every layer before making any part of the pass visible.
         for (int64_t l = first; l < L; ++l) {
-            const Shape want{m.layer_cfg(l).kv_heads(), rows.rows(), m.layer_cfg(l).head_dim()};
+            const Shape want{m.layer_cfg(l).kv_heads(), rows.rows_at(l), m.layer_cfg(l).head_dim()};
             if (k[l].shape != want || v[l].shape != want)
                 throw std::runtime_error(std::format("forward_cached: {}attn's keys or values are not {}",
                                                      layer_prefix(l), shape_str(want)));
@@ -424,7 +416,7 @@ void Forward::commit_state() {
             c.gpu_len_ = std::max(c.len_, end);
         } else {
             c.reserve_cpu(end);
-            for (int64_t l = first; l < L; ++l) {
+            for (int64_t l = s.layer; l < L; ++l) {
                 c.put(c.k_[l], k[l], rows.offset[i], s.len, s.start);
                 c.put(c.v_[l], v[l], rows.offset[i], s.len, s.start);
             }
@@ -432,7 +424,7 @@ void Forward::commit_state() {
             c.cpu_len_ = std::max(c.len_, end);
         }
         if (update == StateUpdate::append) c.len_ = end;
-        else if (!rows.state.device) c.invalidate(s.start, first);
+        else if (!rows.state.device) c.invalidate(s.start, s.layer);
         c.valid_ = end;
         c.check();
     }

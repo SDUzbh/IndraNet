@@ -455,7 +455,19 @@ struct GpuBlocks {
         zs = a.z;
         lse = a.lse;
     }
-    int64_t n_positions = 0;  // the longest sequence write_rows wrote: positions 0 .. n_positions - 1
+    int64_t n_positions = 0;  // longest sequence active at this layer
+    // Row metadata and tiles are in segment order. Each layer sees an immutable
+    // prefix of both tables, even when later layers are in the same submission.
+    struct Limit {
+        int64_t positions, blocks;
+    };
+    std::vector<Limit> limits;
+    void select_segments(size_t count) {
+        if (limits.empty()) return;
+        const Limit& active = limits.at(count - 1);
+        n_positions = active.positions;
+        blocks = active.blocks;
+    }
     // For attention on the GPU: each row's position, segment start, segment's first row and
     // segment's rows (kMeta), and blocks of rows for the tiled kernel (kBlocks, unless `tiled` is false).
     void write_rows(const detail::RowBatch& batch, bool tiled) {
@@ -463,10 +475,12 @@ struct GpuBlocks {
         uint32_t* meta = reinterpret_cast<uint32_t*>(s.reserve(kMeta, 4 * R));
         std::vector<uint32_t> blk;
         n_positions = 0;
+        limits.clear();
         for (int64_t sg = 0; sg < S; ++sg) {
             const auto off = static_cast<uint32_t>(batch.offset[sg]), start = static_cast<uint32_t>(batch.start[sg]);
             const auto len = static_cast<uint32_t>(batch.len[sg]);
             n_positions = std::max<int64_t>(n_positions, int64_t(start) + len);
+            if (!batch.join.empty()) limits.push_back({n_positions, 0});
             for (uint32_t r = 0; r < len; ++r) {
                 uint32_t* row = meta + 4 * (off + r);
                 row[0] = start + r;
@@ -483,6 +497,7 @@ struct GpuBlocks {
             const auto off = static_cast<uint32_t>(batch.offset[sg]), start = static_cast<uint32_t>(batch.start[sg]);
             const auto len = static_cast<uint32_t>(batch.len[sg]);
             for (uint32_t r = 0; r < len; r += br) blk.insert(blk.end(), {off + r, std::min(br, len - r), start, off});
+            if (tiled && !limits.empty()) limits[sg].blocks = static_cast<int64_t>(blk.size() / 4);
         }
         blocks = tiled ? static_cast<int64_t>(blk.size() / 4) : 0;
         if (blocks) std::ranges::copy(blk, reinterpret_cast<uint32_t*>(s.reserve(kBlocks, blk.size())));
@@ -661,7 +676,7 @@ struct GpuBlocks {
         if (!hooks || hooks->masks(name).empty()) return;
         const int64_t H = m.layer_cfg(layer).n_heads;
         std::map<std::pair<int64_t, int64_t>, std::vector<uint32_t>> keys;  // (row, head) -> its spans' ends
-        for (size_t sg = 0; sg < b.start.size(); ++sg)
+        for (size_t sg = 0, count = b.segments_at(layer); sg < count; ++sg)
             for (const detail::MaskedKeys& mk :
                  detail::masked_keys(hooks, name, static_cast<int64_t>(sg), b.start[sg], b.len[sg], H)) {
                 std::vector<uint32_t>& ks = keys[{b.offset[sg] + mk.row, mk.head}];
@@ -696,7 +711,7 @@ struct GpuBlocks {
         std::vector<Part> parts;
         std::vector<uint32_t> items;
         int64_t total = 0;
-        for (size_t sg = 0; sg < b.start.size(); ++sg) {
+        for (size_t sg = 0, count = b.segments_at(layer); sg < count; ++sg) {
             const int64_t first = b.start[sg], n = b.len[sg], nk = first + n;
             for (const Hooks::PatternRowsStep& w : want) {
                 if (w.segment >= 0 && w.segment != static_cast<int64_t>(sg)) continue;
@@ -991,6 +1006,8 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         };
         const bool whole_run = !batch.fused && batch.whole && gpu_attention && !prefixed && !stops_pass();
         const bool single_run = batch.fused || whole_run;
+        const bool joins = !batch.join.empty();
+        if (joins && batch.whole) throw std::logic_error("run_rows: a whole sequence cannot join another segment");
         // q, k, v alternate between two sets of slots by layer, so that a run never overwrites the
         // slots its attention reads (Gpu::Seq::run may repeat a run).
         const int qkv[2][3] = {{kQ, kK, kV}, {kQ2, kK2, kV2}};
@@ -1039,8 +1056,10 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             gb.kbase = kKBase;
         }
         if (single_run)  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
-            for (int64_t l = layer; l < L; ++l)
+            for (int64_t l = layer; l < L; ++l) {
+                gb.select_segments(batch.segments_at(l));
                 gb.write_layer_inputs(l, inv_freq_slot(l), slopes_slot(l));
+            }
         auto other = [](int slot) { return slot == kResid0 ? static_cast<int>(kResid1) : static_cast<int>(kResid0); };
         // Where a layer writes the residual stream, given the one it reads (cur_slot): with a run per layer, the
         // other of kResid0 and kResid1. In a single run, one of kResid0 to kResid3 that the run it is in may have
@@ -1066,14 +1085,12 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             for (int slot : {kResid2, kResid3}) s.reserve(slot, R * d);
         // Segments joining later (RowBatch::join): a layer runs on the rows joined by it (gb.R), the later ones'
         // inputs waiting in kJoin until they join, copied in after the layer before.
-        const bool joins = !batch.join.empty();
-        if (joins && single_run) throw std::logic_error("run_rows: segments joining a cached or whole pass");
         auto rows_at = [&](int64_t l) { return joins ? batch.rows_at(l) : R; };
         std::copy_n(x.ptr(), R * d, s.reserve(kResid0, R * d));
         if (joins) std::copy_n(x.ptr(), R * d, s.reserve(kJoin, R * d));
         gb.R = rows_at(layer);
         gb.R_most = R;
-        if (joins && gpu_attention) {  // attention runs on every row (below): its inputs' slots hold them all
+        if (joins && gpu_attention) {  // avoid growing an input slot across a hook or capture flush
             int64_t widest = 0;
             for (int64_t l = layer; l < L; ++l) widest = std::max(widest, layer_cfgs_[l].n_heads * layer_cfgs_[l].head_dim());
             for (int slot : {kQ, kK, kV, kQ2, kK2, kV2, kQn, kKn, kQr, kKr, kZ}) s.reserve(slot, R * widest);
@@ -1085,6 +1102,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             joined = batch.joined(l);
             return *joined;
         };
+        int64_t block_run = gb.runs;
         int cur = kResid0;
         LayerSlots ls = inference_slots(layer_cfgs_[layer], layer, cur, out_slot(cur));
         use_qkv(layer);
@@ -1097,35 +1115,33 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             const int q0 = qkv[l & 1][0], k0 = qkv[l & 1][1], v0 = qkv[l & 1][2];
             int z = kZ;
             if (gpu_attention) {
-                // One run per block: q, k, v never leave the GPU unless a hook asks for them.
+                const size_t active = batch.segments_at(l);
+                gb.select_segments(active);
                 const int64_t Tp = attention_inputs(l);  // the previous run has finished with these slots
                 auto [q, k] = gb.qk(l, q0, k0);
                 q = gb.at(p + "hook_q", q, H * D, GpuBlocks::View::Heads, D);
                 k = gb.at(p + "hook_k", k, Hkv * D, GpuBlocks::View::Heads, D);
                 const int v = gb.at(p + "hook_v", v0, Hkv * D, GpuBlocks::View::Heads, D);
                 if (batch.round_kv) {  // an fp16 cache: the new rows rounded as stored, before attention reads them
-                    s.round_half(k, R * Hkv * D);
-                    s.round_half(v, R * Hkv * D);
+                    s.round_half(k, gb.R * Hkv * D);
+                    s.round_half(v, gb.R * Hkv * D);
                 }
                 // The pattern made for a hook (a whole sequence's; masks with it there), or masks made on z.
                 const bool pattern = batch.whole && hooks && hooks->matches_unmasked(p + "hook_pattern");
                 gb.lse = pattern ? static_cast<int>(kLse) : -1;
-                const int64_t rows_now = gb.R;
-                gb.R = R;  // every row, as write_rows described them: a segment not joined yet reads only its own rows
                 gb.attention(l, q, k, v, Tp);
                 if (!pattern) gb.attention_masks(l, q, k, v, Tp, batch);
                 gb.attention_rows(l, q, k, Tp, batch);
                 gb.lse = -1;
                 if (device_kv && batch.state.update != detail::StateUpdate::discard) {
                     const int64_t Tp_all = device_kv->positions();
-                    for (int64_t sg = 0; sg < S; ++sg) {
+                    for (size_t sg = 0; sg < active; ++sg) {
                         const int64_t at = device_kv->base(batch.state.source(sg)) + batch.start[sg];
                         s.kv_append(k, gb.pk, batch.len[sg], Hkv, D, Tp_all, at, batch.offset[sg], device_kv->half);
                         s.kv_append(v, gb.pv, batch.len[sg], Hkv, D, Tp_all, at, batch.offset[sg], device_kv->half);
                     }
                 }
                 if (pattern) gb.pattern_hook(l, q, k, kLse, v, kZ, kPattern);
-                gb.R = rows_now;
                 z = gb.at(p + "hook_z", kZ, H * D, GpuBlocks::View::RowsHeads, D);
             } else {  // attention on the CPU, reading q, k, v and writing z in the GPU's slots
                 float* zp = s.reserve(kZ, R * H * D);
@@ -1153,6 +1169,10 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 gb.R = S;
             }
             cur = gb.after_attention(l, ls, z);
+            // A callback or a full capture bank split the block. Finish its outstanding
+            // reads before a later block can grow/reuse scratch needed for fp32 retry.
+            if (joins && single_run && gb.runs != block_run && l + 1 < L) gb.run();
+            block_run = gb.runs;
             if (l + 1 < L && joins && rows_at(l + 1) > gb.R) {  // segments joining at the next layer
                 const int64_t from = rows_at(l), to = rows_at(l + 1);
                 s.copy(kJoin, cur, (to - from) * d, from * d, from * d);

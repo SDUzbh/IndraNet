@@ -1969,10 +1969,11 @@ struct MetalSeq final : Gpu::SeqBackend {
         return p;
     }
 
-    // Slot i's fp16 buffer, for an operation that writes its first n values there itself (plan_half_outputs).
+    // A later layer may use more rows of this slot in the same submission. Size the
+    // half copy for the recorded capacity, and retain earlier buffers through completion.
     id<MTLBuffer> half_out(int i, int64_t n) {
         Slot& s = slot(i);
-        const size_t bytes = static_cast<size_t>(n) * sizeof(__fp16);
+        const size_t bytes = static_cast<size_t>(std::max(n, s.floats)) * sizeof(__fp16);
         if (s.half && s.half.length < bytes) {
             retired.push_back(s.half);  // earlier command buffers of this attempt may still read it
             s.half = nil;
@@ -2051,12 +2052,7 @@ struct MetalSeq final : Gpu::SeqBackend {
     id<MTLBuffer> half_copy(int i, int64_t n) {
         Slot& s = slot(i);
         if (half_valid[i]) return s.half;
-        const size_t bytes = static_cast<size_t>(n) * sizeof(__fp16);
-        if (s.half && s.half.length < bytes) {
-            g.release(s.half);
-            s.half = nil;
-        }
-        if (!s.half) s.half = g.acquire(bytes);
+        half_out(i, n);
         const uint32_t cnt = u32(n);
         id<MTLComputeCommandEncoder> e = compute();
         [e setComputePipelineState:g.half_k];

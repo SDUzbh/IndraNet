@@ -183,6 +183,8 @@ class Hooks {
                         const std::vector<int64_t>& len, int64_t rows, const std::vector<int64_t>* start = nullptr);
 
   private:
+    friend struct detail::Forward;
+    void from_layer(int64_t layer);  // skip per-segment hooks until the segment joins
     struct Entry {
         NameFilter filter;
         HookFn fn;

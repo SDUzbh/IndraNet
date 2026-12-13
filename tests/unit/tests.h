@@ -106,3 +106,4 @@ void test_save_safetensors();
 void test_gpu_forward_cached_long();
 void test_gpu_forward_cached_batch_long();
 void test_execution_requests();
+void test_cached_join();

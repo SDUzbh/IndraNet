@@ -54,6 +54,18 @@ bool combine(Intervention& a, const Intervention& b) {
 
 }  // namespace
 
+// Keep an edit on a late segment out of earlier blocks, even when its filter
+// matches every layer. Drop exact names before add_segments coalesces their rows.
+void Hooks::from_layer(int64_t layer) {
+    auto active = [layer](const std::string& n) { return n == "hook_final" || detail::hook_layer(n) >= layer; };
+    std::erase_if(entries_, [&](const Entry& e) { return !e.name.empty() && !active(e.name); });
+    for (Entry& e : entries_)
+        if (e.name.empty())
+            e.filter = [active, match = std::move(e.filter)](const std::string& n) {
+                return active(n) && (!match || match(n));
+            };
+}
+
 Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vector<int64_t>& offset,
                            const std::vector<int64_t>& len, int64_t rows, const std::vector<int64_t>* start) {
     if (per.size() != offset.size() || per.size() != len.size() || (start && start->size() != per.size()))
@@ -143,18 +155,28 @@ void Forward::layout() {
     const int64_t first = segments.front().layer;
     int64_t layer = first;
     if (single && segments.size() != 1) throw std::logic_error("forward: one segment expected");
-    if (rows.state.update == StateUpdate::append && first != 0)
-        throw std::logic_error("forward: append requires every block");
+    const StateUpdate update = rows.state.update;
+    std::vector<bool> written;
+    if (storage && !single && update != StateUpdate::discard) written.resize(caches.size());
     for (Segment& s : segments) {
         if (storage) {
             if (s.source < 0 || s.source >= std::ssize(caches)) throw std::out_of_range("forward: cache index");
             KVCache& c = caches[s.source];
             m.check_cache(c);
-            if (rows.state.update == StateUpdate::overwrite) {
-                if (!single || s.len != 1 || s.start >= c.len_ || s.start > c.valid_ ||
-                    (s.start == c.valid_ && s.layer > c.stale_from_))
+            if (!written.empty()) {
+                if (written[s.source]) throw std::invalid_argument("forward: two writers for one cache region");
+                written[s.source] = true;
+            }
+            if (update == StateUpdate::overwrite) {
+                // The untouched blocks must already have KV at each repaired position.
+                if (s.tokens || s.start < 0 || s.start > c.valid_ || s.len > c.len_ - s.start ||
+                    (s.len > c.valid_ - s.start && s.layer > c.stale_from_))
                     throw std::invalid_argument("rerun_cached: repair stale rows in order from the affected block");
+            } else if (update == StateUpdate::discard && !s.tokens) {
+                // A residual patch may read a shorter prefix of an existing source.
+                if (s.start > c.valid_) throw std::invalid_argument("forward: prefix exceeds valid cache");
             } else {
+                if (s.layer != 0) throw std::logic_error("forward: append requires every block");
                 if (c.valid_ != c.len_)
                     throw std::invalid_argument("forward_cached: replay or truncate stale positions before continuing");
                 s.start = c.len_;
@@ -176,7 +198,6 @@ void Forward::layout() {
         layer = s.layer;
         rows.add(s.start, s.len);
     }
-    if (storage && layer != first) throw std::logic_error("forward: cannot join persistent cache segments");
     if (layer != first && kind != Kind::planned) throw std::logic_error("forward: joins need a planned batch");
     if (layer != first)
         for (const Segment& s : segments) rows.join.push_back(s.layer);
@@ -187,26 +208,35 @@ void Forward::layout() {
 
 Tensor Forward::input(const Hooks* hooks) const {
     const int64_t d = m.cfg().d_model;
-    if (segments.front().tokens) {
+    // Tokens enter at layer zero. Later entrants bring residuals, which do not
+    // participate in the embedding hooks. Preserve the homogeneous fast paths.
+    const auto first_residual = std::ranges::find_if(segments, [](const Segment& s) { return !s.tokens; });
+    const size_t nt = static_cast<size_t>(first_residual - segments.begin());
+    Tensor embedded;
+    if (nt) {
         if (segments.size() == 1) return m.embed(*segments[0].tokens, hooks, segments[0].start);
         Tokens all;
         std::vector<int64_t> positions;
-        all.reserve(rows.rows());
-        positions.reserve(rows.rows());
-        for (const Segment& s : segments) {
-            if (!s.tokens) throw std::logic_error("forward: mixed tokens and residuals");
+        const int64_t count = nt == segments.size() ? rows.rows() : rows.offset[nt];
+        all.reserve(count);
+        positions.reserve(count);
+        for (const Segment& s : segments.first(nt)) {
             all.insert(all.end(), s.tokens->begin(), s.tokens->end());
             for (int64_t r = 0; r < s.len; ++r) positions.push_back(s.start + r);
         }
-        return m.embed_at(all, positions, hooks);
+        embedded = m.embed_at(all, positions, hooks);
+        if (nt == segments.size()) return embedded;
+        if (embedded.shape != Shape{count, d})
+            throw std::runtime_error("forward: a hook changed the embedded rows");
     }
     if (segments.size() == 1 && !segments[0].input && segments[0].own.shape == Shape{rows.rows(), d})
         return std::move(segments[0].own);
     Tensor x = tensor_to_fill({rows.rows(), d});
-    for (size_t i = 0; i < segments.size(); ++i) {
+    if (nt) std::copy_n(embedded.ptr(), rows.offset[nt] * d, x.ptr());
+    for (size_t i = nt; i < segments.size(); ++i) {
         const Segment& s = segments[i];
-        if (s.tokens || (!s.input && s.own.numel() != s.len * d))
-            throw std::logic_error("forward: wrong residual size");
+        if (s.tokens || (nt && !s.layer) || (!s.input && s.own.numel() != s.len * d))
+            throw std::logic_error("forward: expected residual rows after token inputs");
         std::copy_n(s.input ? s.input : s.own.ptr(), s.len * d, x.ptr() + rows.offset[i] * d);
     }
     return x;
@@ -248,21 +278,32 @@ Tensor Forward::run() {
         // Prompt captures are shared hooks, before the prompt's edits. A job observes the edited rows.
         if (kind == Kind::prompts) collect();
         std::vector<const Hooks*> per;
-        for (Segment& s : segments) {
+        std::vector<Hooks> local;
+        if (patterns || !rows.join.empty()) local.reserve(segments.size());
+        for (const Segment& s : segments) {
+            const bool late = s.layer > first.layer && !s.hooks.empty();
+            if (!patterns && !late) {
+                per.push_back(s.hooks.empty() ? nullptr : &s.hooks);
+                continue;
+            }
+            // Filters and capture closures belong to this pass. Never leave a
+            // reference to its mutex or an old join layer in a reusable segment.
+            Hooks& own = local.emplace_back(s.hooks);
             if (patterns) {
                 std::vector<int64_t> at;
                 if (s.capture_rows)
                     for (int64_t t : *s.capture_rows) at.push_back(s.start + t);
                 else
                     for (int64_t t = 0; t < s.len; ++t) at.push_back(s.start + t);
-                s.hooks.add_pattern_rows(
+                own.add_pattern_rows(
                     [this](const std::string& n) { return n.ends_with("hook_pattern") && capture(n); },
                     std::move(at), [dest = s.captured, &mu](const std::string& n, Tensor& a) {
                         std::scoped_lock lock(mu);
                         (*dest)[n] = std::move(a);
                     });
             }
-            per.push_back(s.hooks.empty() ? nullptr : &s.hooks);
+            if (s.layer > first.layer) own.from_layer(s.layer);
+            per.push_back(&own);
         }
         hooks.add_segments(per, rows.offset, rows.len, rows.rows(), &rows.start);
         if (kind == Kind::planned) collect();
@@ -272,9 +313,11 @@ Tensor Forward::run() {
     if (rows.state.device && rows.state.update == StateUpdate::overwrite) {
         // A later hook can throw after earlier blocks have written their device slots. Even
         // then no continuation may observe a partially repaired position as valid.
-        KVCache& c = caches[first.source];
-        c.invalidate(first.start, first.layer);
-        c.cpu_len_ = std::min(c.cpu_len_, first.start);
+        for (const Segment& s : segments) {
+            KVCache& c = caches[s.source];
+            c.invalidate(s.start, s.layer);
+            c.cpu_len_ = std::min(c.cpu_len_, s.start);
+        }
     }
     Tensor out = blocks(m, first.layer, std::move(x), rows, active, output, segments);
     commit_state();

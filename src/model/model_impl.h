@@ -2,11 +2,13 @@
 // parameter names, and the GPU route of run_with_gradients. Internal.
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <format>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "support/vmath.h"
 #include "tfi/model.h"
@@ -18,6 +20,15 @@ inline void hook(const Hooks* hooks, const std::string& name, Tensor& act) {
 }
 
 inline std::string layer_prefix(int64_t layer) { return std::format("blocks.{}.", layer); }
+
+// A named block hook, or -1 for the embedding and final hooks.
+inline int64_t hook_layer(std::string_view name) {
+    if (!name.starts_with("blocks.")) return -1;
+    int64_t layer;
+    const char* end = name.data() + name.size();
+    const auto parsed = std::from_chars(name.data() + 7, end, layer);
+    return parsed.ec == std::errc{} && parsed.ptr != end && *parsed.ptr == '.' ? layer : -1;
+}
 
 // The final logit softcap (ModelConfig::final_logit_softcap), in place: logits = cap * tanh(logits / cap). Nothing
 // without one.

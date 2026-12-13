@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
     }
     run("analysis", "model execution requests: joins, ordered captures, immutable prefixes and replay",
         test_execution_requests);
+    run("analysis", "cached layer join: shared prefixes, masks, captures, repairs and retries", test_cached_join);
     run("analysis", "KV cache: 12 layers (two-digit hook names), float32 and fp16, clamped values",
         test_forward_cached_many_layers);
     run("core", "CPU attention in blocks = the whole pattern: windows, ALiBi, softcaps, GQA",
