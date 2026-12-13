@@ -99,9 +99,6 @@ Generation controls replay, truncation, sampling and the `PromptCache` lifecycle
 A change confined to `hook_final` uses `rerun_final` to unembed one row and
 leaves every cache entry valid.
 
-See the [execution audit and call graphs](model-execution.md) for the migration
-and remaining special cases.
-
 ## GPU backends
 
 The model and the analyses reach a GPU through [backend.h](../src/backend/backend.h).
