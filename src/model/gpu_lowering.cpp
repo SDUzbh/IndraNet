@@ -15,6 +15,7 @@
 
 #include "backend/backend.h"
 #include "core/buffers.h"
+#include "model/kv.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
 #include "model/placement.h"
@@ -128,7 +129,11 @@ constexpr int kHand0 = kLayerSlots, kHandSlots = 32;
 constexpr int kCapture0 = kHand0 + kHandSlots, kCaptureSlots = 64;
 // With captures handed over on another thread (GpuBlocks::async_captures), a second bank of capture slots, which the
 // next run's captures use while the first is handed over.
-static_assert(kCapture0 + 2 * kCaptureSlots <= detail::GpuKV::kSlot0 - 4);
+// Per-pass workspace, also used in a transient fused pass without persistent KV.
+constexpr int kKBase = detail::GpuKV::kSlot0 - 4, kFinal = kKBase + 1, kFinalLast = kKBase + 2, kLogits = kKBase + 3;
+static_assert(kCapture0 + 2 * kCaptureSlots <= kKBase);
+int inv_freq_slot(int64_t layer) { return detail::GpuKV::keys(layer) + 2; }
+int slopes_slot(int64_t layer) { return detail::GpuKV::keys(layer) + 3; }
 
 // Where one block's activations go.
 struct LayerSlots {
@@ -946,7 +951,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
     // With only each segment's last row wanted, the last layer needs the others only for attention's keys and values:
     // after attention it runs on the last rows alone, unless a hook there would see the rows.
     std::vector<int64_t> keep;
-    if (last_rows && !device_kv) {
+    if (last_rows && !batch.fused) {
         bool hooked = false;
         for (int point : {kHookAttnOut, kHookMlpIn, kHookMlpOut, kHookResidMid, kHookResidPost, kHookPre, kHookUp,
                           kHookPost})
@@ -980,8 +985,8 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                     if (stops(hook_name(l, point), point == kHookPattern)) return true;
             return stops("hook_final", false);
         };
-        const bool whole_run = !device_kv && batch.whole && gpu_attention && !prefixed && !stops_pass();
-        const bool single_run = device_kv != nullptr || whole_run;
+        const bool whole_run = !batch.fused && batch.whole && gpu_attention && !prefixed && !stops_pass();
+        const bool single_run = batch.fused || whole_run;
         // q, k, v alternate between two sets of slots by layer, so that a run never overwrites the
         // slots its attention reads (Gpu::Seq::run may repeat a run).
         const int qkv[2][3] = {{kQ, kK, kV}, {kQ2, kK2, kV2}};
@@ -997,8 +1002,8 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             const ModelConfig& c = layer_cfgs_[l];
             const int64_t Hkv = c.kv_heads(), D = c.head_dim();
             if (single_run) {  // the layer's own slots, written before the pass (below): nothing to copy
-                gb.inv_freq = detail::GpuKV::inv_freq(l);
-                gb.slopes = detail::GpuKV::slopes(l);
+                gb.inv_freq = inv_freq_slot(l);
+                gb.slopes = slopes_slot(l);
                 if (!device_kv) return int64_t(0);  // (a whole sequence: no earlier positions)
                 gb.pk = detail::GpuKV::keys(l);
                 gb.pv = detail::GpuKV::values(l);
@@ -1023,15 +1028,15 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         gb.fp16 = batch.fp16;
         if (device_kv) gb.half_prefix = device_kv->half;
         if (device_kv && !batch.state.sources.empty()) {  // each row's sequence's region start, for attention
-            uint32_t* kb = reinterpret_cast<uint32_t*>(s.reserve(detail::GpuKV::kKBase, R));
+            uint32_t* kb = reinterpret_cast<uint32_t*>(s.reserve(kKBase, R));
             for (int64_t sg = 0; sg < S; ++sg)
                 for (int64_t r = 0; r < batch.len[sg]; ++r)
                     kb[batch.offset[sg] + r] = static_cast<uint32_t>(device_kv->base(batch.state.source(sg)));
-            gb.kbase = detail::GpuKV::kKBase;
+            gb.kbase = kKBase;
         }
         if (single_run)  // every layer's RoPE frequencies and ALiBi slopes, into its own slots
             for (int64_t l = layer; l < L; ++l)
-                gb.write_layer_inputs(l, detail::GpuKV::inv_freq(l), detail::GpuKV::slopes(l));
+                gb.write_layer_inputs(l, inv_freq_slot(l), slopes_slot(l));
         auto other = [](int slot) { return slot == kResid0 ? static_cast<int>(kResid1) : static_cast<int>(kResid0); };
         // Where a layer writes the residual stream, given the one it reads (cur_slot): with a run per layer, the
         // other of kResid0 and kResid1. In a single run, one of kResid0 to kResid3 that the run it is in may have
@@ -1058,7 +1063,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         // Segments joining later (RowBatch::join): a layer runs on the rows joined by it (gb.R), the later ones'
         // inputs waiting in kJoin until they join, copied in after the layer before.
         const bool joins = !batch.join.empty();
-        if (joins && (device_kv || whole_run)) throw std::logic_error("run_rows: segments joining a cached or whole pass");
+        if (joins && single_run) throw std::logic_error("run_rows: segments joining a cached or whole pass");
         auto rows_at = [&](int64_t l) { return joins ? batch.rows_at(l) : R; };
         std::copy_n(x.ptr(), R * d, s.reserve(kResid0, R * d));
         if (joins) std::copy_n(x.ptr(), R * d, s.reserve(kJoin, R * d));
@@ -1094,7 +1099,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 q = gb.at(p + "hook_q", q, H * D, GpuBlocks::View::Heads, D);
                 k = gb.at(p + "hook_k", k, Hkv * D, GpuBlocks::View::Heads, D);
                 const int v = gb.at(p + "hook_v", v0, Hkv * D, GpuBlocks::View::Heads, D);
-                if (device_kv && device_kv->half) {  // an fp16 cache: the new rows rounded as stored, before attention reads them
+                if (batch.round_kv) {  // an fp16 cache: the new rows rounded as stored, before attention reads them
                     s.round_half(k, R * Hkv * D);
                     s.round_half(v, R * Hkv * D);
                 }
@@ -1107,7 +1112,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 if (!pattern) gb.attention_masks(l, q, k, v, Tp, batch);
                 gb.attention_rows(l, q, k, Tp, batch);
                 gb.lse = -1;
-                if (device_kv && batch.state.update != detail::StateUpdate::discard) {  // the new positions' keys and values (as hooks left them) join it
+                if (device_kv && batch.state.update != detail::StateUpdate::discard) {
                     const int64_t Tp_all = device_kv->positions();
                     for (int64_t sg = 0; sg < S; ++sg) {
                         const int64_t at = device_kv->base(batch.state.source(sg)) + batch.start[sg];
@@ -1160,30 +1165,30 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         if (single_run && logits) {  // the final norm (every row, for hook_final) and the unembedding, in the same run
             const int fin =
                 gb.at("hook_final",
-                      cfg_.post_norm() ? cur : gb.norm("ln_final", cfg_, cur, detail::GpuKV::kFinal), d);
+                      cfg_.post_norm() ? cur : gb.norm("ln_final", cfg_, cur, kFinal), d);
             int src = fin;
             n_logits = logit_rows ? std::ssize(*logit_rows) : R;  // the rows asked for, or every row
             bool every = n_logits == R;  // the rows in order (e.g. one row each): unembed `fin` itself
             for (int64_t i = 0; logit_rows && every && i < n_logits; ++i)
                 every = (*logit_rows)[static_cast<size_t>(i)] == i;
             if (logit_rows && !every) {
-                s.reserve(detail::GpuKV::kFinalLast, std::max<int64_t>(1, n_logits) * d);
+                s.reserve(kFinalLast, std::max<int64_t>(1, n_logits) * d);
                 for (int64_t i = 0; i < n_logits; ++i) {
                     const int64_t r = (*logit_rows)[static_cast<size_t>(i)];
                     if (r < 0 || r >= R) throw std::logic_error("run_rows: a logit row outside the batch");
-                    s.copy(fin, detail::GpuKV::kFinalLast, d, r * d, i * d);
+                    s.copy(fin, kFinalLast, d, r * d, i * d);
                 }
-                src = detail::GpuKV::kFinalLast;
+                src = kFinalLast;
             }
             if (n_logits > 0) {
-                s.reserve(detail::GpuKV::kLogits, n_logits * cfg_.vocab_size);
-                s.linear(src, detail::GpuKV::kLogits, n_logits, unembed(), nullptr);
+                s.reserve(kLogits, n_logits * cfg_.vocab_size);
+                s.linear(src, kLogits, n_logits, unembed(), nullptr);
             }
         }
         if (single_run) gb.run();
         gb.finish();  // every capture handed over
         if (n_logits >= 0) {
-            const float* lp = n_logits ? s.data(detail::GpuKV::kLogits) : nullptr;
+            const float* lp = n_logits ? s.data(kLogits) : nullptr;
             *logits = Tensor({n_logits, cfg_.vocab_size},
                              n_logits ? std::vector<float>(lp, lp + n_logits * cfg_.vocab_size) : std::vector<float>{});
         }

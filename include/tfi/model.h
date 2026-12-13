@@ -30,7 +30,7 @@ struct LayerKV;
 struct KVRef;          // internal (src/model/ops.h): earlier keys or values for attention
 struct TokenizerSlot;  // a stored tokenizer.json and, once parsed, the Tokenizer (src/model/model.cpp)
 class Gpu;             // internal (src/backend/backend.h)
-struct GpuKV;          // internal (src/backend/backend.h): a KVCache's copy on the GPU
+struct GpuKV;          // internal (src/model/kv.h): a KVCache's copy on the GPU
 
 // A model's GPU context, created on first use. Copies start empty: each model has its own context
 // (a copy shares the weights' memory, which each context uses in place).
@@ -240,6 +240,7 @@ class KVCache {
 
   private:
     friend class Model;
+    friend struct detail::Forward;
     friend class KVBatch;
     // One layer's keys or values on the CPU, (H, cap, D): room to grow without copying each step. float32 (f),
     // or for an fp16 cache fp16 bit patterns (h): half the memory, as the GPU's copy.
@@ -251,6 +252,9 @@ class KVCache {
     // Per layer. Mutable: reading the CPU side brings it up to date from the GPU first.
     mutable std::vector<Store> k_, v_;
     int64_t len_ = 0;
+    // Physical rows after an overwrite remain available to replay. Only [0, valid_) can
+    // supply a continuation. The next stale row must restart no higher than stale_from_.
+    int64_t valid_ = 0, stale_from_ = 0;
     mutable int64_t cpu_len_ = 0;
     // The GPU's copy, if any (its region `region_` of the buffers: a KVBatch keeps every sequence's in one).
     std::shared_ptr<detail::GpuKV> gpu_;
@@ -266,12 +270,10 @@ class KVCache {
     void prefix_refs(std::vector<detail::LayerKV>& layers) const;
     Tensor read(int64_t layer, bool values) const;  // keys() or values()
     // Rows n of the CPU copy from position `at` (every head), from float32 values (fp16 ones, for an fp16 cache).
-    void put(Store& s, const float* src, int64_t n, int64_t at) const;
-    void append(const std::vector<Tensor>& k, const std::vector<Tensor>& v,
-                int64_t n);             // on the CPU, which is up to date
+    void put(Store& s, const Tensor& src, int64_t offset, int64_t n, int64_t at) const;
     void sync_cpu() const;              // [cpu_len_, size()) from the GPU
     void reserve_cpu(int64_t n) const;  // CPU capacity for n positions, keeping [0, cpu_len_)
-    void shapes(const std::vector<int64_t>& heads, const std::vector<int64_t>& dims);  // per-layer shapes, if none yet
+    void shapes(const Model& m);  // per-layer shapes, if none yet
     void check() const;  // with TFI_CHECK_KV set: the invariant, and both sides equal where both hold
 };
 
@@ -299,6 +301,7 @@ class KVBatch {
 
   private:
     friend class Model;
+    friend struct detail::Forward;
     std::vector<KVCache> caches_;
     std::vector<int64_t> room_;
     std::shared_ptr<detail::GpuKV> gpu_;  // every sequence's keys and values on the GPU, a region each
@@ -371,8 +374,8 @@ class Model {
     // Internal, for speculative decoding: position `pos` (< cache.size()) computed again from block `layer`
     // on, `resid` (1, d_model) being its input to that block (what blocks.<layer>.hook_resid_pre sees).
     // Blocks before `layer` keep the keys and values the cache has at `pos`; later blocks get new ones
-    // there, so their later positions, if any, are left stale for the caller to compute again or
-    // truncate. Returns that position's logits, (1, vocab). Hooks see blocks layer.. and hook_final. On
+    // there. Later positions stay stored but stale. Replay them in order from that block or
+    // earlier, or truncate before continuing. Returns that position's logits, (1, vocab). Hooks see blocks layer.. and hook_final. On
     // the GPU under forward_cached's rules for one token.
     Tensor rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache, const Hooks* hooks = nullptr) const;
     // Internal, for speculative decoding: position `pos`'s logits, (1, vocab), from `final_out` (1, d_model),
@@ -541,13 +544,6 @@ class Model {
     Tensor positional_embedding_at(const std::vector<int64_t>& positions) const;  // one row per position
     // embed() with each token's own position (several sequences stacked, each at its own place).
     Tensor embed_at(const Tokens& tokens, const std::vector<int64_t>& positions, const Hooks* hooks) const;
-    // forward_from, with only the last row unembedded when last_only (hook_final still sees every row).
-    Tensor run_from(int64_t layer, Tensor resid, const Hooks* hooks, bool last_only) const;
-    // Whether a cached pass of T new rows goes to the GPU (forward_cached's rules); if so, sets up
-    // the cache's GPU copy with room for `need` positions, uploads what only the CPU holds below
-    // `upload_to`, and points rb at it.
-    void use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64_t need, int64_t upload_to,
-                       const Hooks* hooks) const;
     void check_cache(const KVCache& cache) const;  // the cache, if not empty, is this model's
 };
 

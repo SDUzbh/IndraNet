@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "core/buffers.h"
+#include "model/kv.h"
 #include "model/model_impl.h"
 #include "model/placement.h"
 
@@ -119,18 +120,43 @@ void Forward::layout() {
     if (segments.empty()) throw std::logic_error("forward: empty pass");
     const int64_t first = segments.front().layer;
     int64_t layer = first;
-    for (const Segment& s : segments) {
-        if (s.layer < layer || s.layer >= m.cfg().n_layers || s.layer < 0)
+    if (single && segments.size() != 1) throw std::logic_error("forward: one segment expected");
+    for (Segment& s : segments) {
+        if (storage) {
+            if (s.source < 0 || s.source >= std::ssize(caches)) throw std::out_of_range("forward: cache index");
+            KVCache& c = caches[s.source];
+            m.check_cache(c);
+            if (rows.state.update == StateUpdate::overwrite) {
+                if (!single || s.len != 1 || s.start >= c.len_ || s.start > c.valid_ ||
+                    (s.start == c.valid_ && s.layer > c.stale_from_))
+                    throw std::invalid_argument("rerun_cached: repair stale rows in order from the affected block");
+            } else {
+                if (c.valid_ != c.len_)
+                    throw std::invalid_argument("forward_cached: replay or truncate stale positions before continuing");
+                s.start = c.len_;
+            }
+            if (!single) rows.state.sources.push_back(s.source);
+        }
+        if (s.layer < layer || s.layer > m.cfg().n_layers || s.layer < 0 ||
+            (s.layer == m.cfg().n_layers && (!single || storage)))
             throw std::out_of_range("forward: invalid layer join");
         if (s.start < 0 || s.len <= 0) throw std::invalid_argument("forward: invalid segment");
         if (s.tokens && (s.layer || s.len != std::ssize(*s.tokens)))
             throw std::logic_error("forward: tokens require a layer-zero segment of the same length");
+        if (s.pick)
+            for (int64_t r : *s.pick)
+                if (r < 0 || r >= s.len)
+                    throw std::invalid_argument(std::format("forward_cached: row {} of a sequence given {} tokens",
+                                                            r, s.len));
         layer = s.layer;
         rows.add(s.start, s.len);
     }
+    if (storage && layer != first) throw std::logic_error("forward: cannot join persistent cache segments");
     if (layer != first)
         for (const Segment& s : segments) rows.join.push_back(s.layer);
     rows.fp16 = m.weight_format() == WeightFormat::fp16;
+    if (storage)
+        for (const Segment& s : segments) caches[s.source].half_ = rows.fp16;
 }
 
 Tensor Forward::input(const Hooks* hooks) const {
@@ -185,34 +211,114 @@ static Tensor take_rows(const Tensor& a, int64_t offset, int64_t n, const std::v
 
 Tensor Forward::run() {
     layout();
+    const Segment& first = segments.front();
     Hooks hooks;
-    std::vector<const Hooks*> per;
-    for (const Segment& s : segments) per.push_back(s.hooks.empty() ? nullptr : &s.hooks);
-    hooks.add_segments(per, rows.offset, rows.len, rows.rows(), &rows.start);
+    const Hooks* active = &hooks;
     std::mutex mu;  // captures may arrive from the GPU's delivery thread
-    if (capture)
-        hooks.add_capture(capture, [&](const std::string& name, Tensor& a) {
-            const bool heads = heads_first_hook(name);
-            for (size_t i = 0; i < segments.size(); ++i) {
-                const Segment& s = segments[i];
-                if (rows.offset[i] >= a.size(heads ? 1 : 0)) break;  // not joined yet
-                Tensor part = take_rows(a, rows.offset[i], s.len, s.capture_rows, heads);
-                std::scoped_lock lock(mu);
-                (*s.captured)[name] = std::move(part);
+    if (single) {
+        // Plain forward uses the caller's hook functions in place. Cached steps run copies.
+        if (first.tokens && shared && shared->has_positions()) hooks = shared->at_positions(first.start, first.len);
+        else if (!storage) active = shared;
+        else if (shared) hooks.extend(*shared);
+        if (!storage) {
+            rows.whole = true;
+            if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len);
+        }
+    } else {
+        if (shared) hooks.extend(*shared);
+        auto collect = [&] {
+            if (!capture) return;
+            hooks.add_capture(
+                [this](const std::string& name) { return !name.ends_with("hook_pattern") && capture(name); },
+                [&](const std::string& name, Tensor& a) {
+                    const bool heads = heads_first_hook(name);
+                    for (size_t i = 0; i < segments.size(); ++i) {
+                        const Segment& s = segments[i];
+                        if (rows.offset[i] >= a.size(heads ? 1 : 0)) break;  // not joined yet
+                        const auto* pick = s.capture_rows ? &*s.capture_rows : nullptr;
+                        Tensor part = take_rows(a, rows.offset[i], s.len, pick, heads);
+                        std::scoped_lock lock(mu);
+                        (*s.captured)[name] = std::move(part);
+                    }
+                });
+        };
+        // Prompt captures are shared hooks, before the prompt's edits. A job observes the edited rows.
+        if (output == Output::logits) collect();
+        std::vector<const Hooks*> per;
+        for (Segment& s : segments) {
+            if (patterns) {
+                std::vector<int64_t> at;
+                if (s.capture_rows)
+                    for (int64_t t : *s.capture_rows) at.push_back(s.start + t);
+                else
+                    for (int64_t t = 0; t < s.len; ++t) at.push_back(s.start + t);
+                s.hooks.add_pattern_rows(
+                    [this](const std::string& n) { return n.ends_with("hook_pattern") && capture(n); },
+                    std::move(at), [dest = s.captured, &mu](const std::string& n, Tensor& a) {
+                        std::scoped_lock lock(mu);
+                        (*dest)[n] = std::move(a);
+                    });
             }
-        });
-    return blocks(m, segments.front().layer, input(&hooks), rows, &hooks, output);
+            per.push_back(s.hooks.empty() ? nullptr : &s.hooks);
+        }
+        hooks.add_segments(per, rows.offset, rows.len, rows.rows(), &rows.start);
+        if (output != Output::logits) collect();
+    }
+    if (storage || (!single && output == Output::logits)) prepare_state(hooks);
+    Tensor x = input(active);
+    Tensor out = blocks(m, first.layer, std::move(x), rows, active, output, segments);
+    commit_state();
+    return out;
 }
 
-Tensor Forward::blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks, Output output) {
-    if (layer < 0 || layer >= m.cfg().n_layers) throw std::out_of_range("forward_rows: layer out of range");
+Tensor Forward::blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks, Output output,
+                       std::span<const Segment> segments) {
+    if (layer < 0 || layer > m.cfg().n_layers || (layer == m.cfg().n_layers && !rows.whole))
+        throw std::out_of_range("forward_rows: layer out of range");
     if (x.dim() != 2 || x.shape[1] != m.cfg().d_model || x.shape[0] != rows.rows())
         throw std::invalid_argument("forward_rows: residual must be (rows, d_model), got " + shape_str(x.shape));
-    x = m.run_rows(layer, std::move(x), rows, hooks, output != Output::final_rows);
+
+    const bool logits = output == Output::logits;
+    const bool prune = output == Output::last_logits || output == Output::none;
+    // Only a fused unembedding needs a global selection. The CPU retains the individual
+    // multiply shapes of the original passes, including a zero-row result with no multiply.
+    Tensor fused;
+    std::vector<int64_t> select;
+    const bool picked = logits && segments.front().pick.has_value();
+    if (picked && rows.gpu)
+        for (size_t i = 0; i < segments.size(); ++i)
+            for (int64_t r : segments[i].pick.value()) select.push_back(rows.offset[i] + r);
+    x = m.run_rows(layer, std::move(x), rows, hooks, prune, logits ? &fused : nullptr, picked ? &select : nullptr);
     if (output == Output::none) return {};
-    Tensor f = m.final_norm(x);
-    if (output == Output::final_rows) return f;
-    return m.logits_from_final(f);
+
+    Tensor f;
+    if (!fused.shape.empty()) final_softcap_(m.cfg(), fused);
+    else {
+        f = m.final_norm(x);
+        if (output == Output::final_rows) return f;
+        if (output == Output::last_logits) return m.logits_from_final(f);
+        hook(hooks, "hook_final", f);
+    }
+    int64_t offset = 0;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const Segment& s = segments[i];
+        const int64_t n = s.pick ? std::ssize(*s.pick) : s.len;
+        Tensor part;
+        if (!fused.shape.empty()) {
+            if (segments.size() == 1) part = std::move(fused);
+            else part = take_rows(fused, offset, n, nullptr, false);
+        } else if (!n) part = Tensor({0, m.cfg().vocab_size});
+        else {
+            Tensor local = segments.size() == 1 && !s.pick
+                               ? std::move(f)
+                               : take_rows(f, rows.offset[i], s.len, s.pick ? &*s.pick : nullptr, false);
+            part = m.logits_from_final(local, &rows);
+        }
+        if (s.result) *s.result = std::move(part);
+        else if (segments.size() == 1) return part;
+        offset += n;
+    }
+    return {};
 }
 
 }  // namespace detail
@@ -223,6 +329,53 @@ Tensor Model::forward_rows_final(int64_t layer, Tensor x, const detail::RowBatch
 
 Tensor Model::forward_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks) const {
     return detail::Forward::blocks(*this, layer, std::move(x), batch, hooks, detail::Output::last_logits);
+}
+
+namespace {
+Tensor single_pass(const Model& m, detail::Segment s, const Hooks* hooks, bool last_only, KVCache* cache = nullptr) {
+    if (last_only) s.pick = {s.len - 1};
+    detail::Forward request{m, {&s, 1}, detail::Output::logits};
+    request.single = true;
+    request.shared = hooks;
+    if (cache) request.use(*cache, s.tokens ? detail::StateUpdate::append : detail::StateUpdate::overwrite);
+    return request.run();
+}
+}  // namespace
+
+Tensor Model::forward(const Tokens& tokens, const Hooks* hooks, bool last_only) const {
+    return single_pass(*this, {.len = std::ssize(tokens), .tokens = &tokens}, hooks, last_only);
+}
+
+Tensor Model::forward_from(int64_t layer, Tensor x, const Hooks* hooks) const {
+    if (x.dim() != 2 || x.shape[1] != cfg_.d_model)
+        throw std::invalid_argument("forward_from: residual must be (T, d_model), got " + shape_str(x.shape));
+    return single_pass(*this, {.len = x.shape[0], .own = std::move(x), .layer = layer}, hooks, false);
+}
+
+Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks, bool last_only) const {
+    return single_pass(*this, {.len = std::ssize(tokens), .tokens = &tokens}, hooks, last_only, &cache);
+}
+
+Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache, const Hooks* hooks) const {
+    if (layer < 0 || layer >= cfg_.n_layers)
+        throw std::invalid_argument(std::format("rerun_cached: layer {} is not in 0..{}", layer, cfg_.n_layers - 1));
+    if (resid.shape != Shape{1, cfg_.d_model}) throw std::invalid_argument("rerun_cached: resid must be (1, d_model)");
+    return single_pass(*this, {.start = pos, .len = 1, .own = std::move(resid), .layer = layer}, hooks, false, &cache);
+}
+
+Tensor Model::rerun_final(int64_t pos, const Tensor& final_out, const KVCache& cache) const {
+    if (pos < 0 || pos >= cache.valid_)
+        throw std::invalid_argument(std::format("rerun_final: position {} is not in the cache", pos));
+    if (final_out.shape != Shape{1, cfg_.d_model})
+        throw std::invalid_argument("rerun_final: final_out must be (1, d_model)");
+    check_cache(cache);
+    detail::RowBatch rb;
+    if (cache.gpu_ && cache.gpu_len_ > pos) {
+        rb.gpu = cache.gpu_->gpu.get();
+        rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
+        rb.whole = true;                          // on the GPU whatever the rows, as the pass was
+    }
+    return logits_from_final(final_out, rb.gpu ? &rb : nullptr);
 }
 
 }  // namespace tfi

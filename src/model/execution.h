@@ -1,6 +1,7 @@
 // One planner batch, one prompt or one decoding step. Internal to the model layer.
 #pragma once
 
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -19,10 +20,15 @@ struct Segment {
     Hooks hooks{};
     int64_t layer = 0;
     ActivationCache* captured = nullptr;
-    const std::vector<int64_t>* capture_rows = nullptr;  // local, null for all
+    int64_t source = 0;  // cache index, independent of segment and result order
+    Tensor* result = nullptr;
+    // Local rows in the requested order. Absent means all, empty means none.
+    std::optional<std::vector<int64_t>> pick{}, capture_rows{};
 };
 
-enum class Output { last_logits, final_rows, none };
+// Public passes expose hook_final on all rows before selection. Internal last_logits can
+// prune the last block after attention when its hooks allow it.
+enum class Output { logits, last_logits, final_rows, none };
 
 // The request owns the layout for the duration of the call, including asynchronous capture delivery.
 // Preparation is also used by the gradient batches, which run their own mathematical program.
@@ -31,7 +37,23 @@ struct Forward {
     std::span<Segment> segments;
     Output output;
     RowBatch rows{};
+    const Hooks* shared = nullptr;
     NameFilter capture{};
+    bool patterns = false;
+    bool single = false;  // full attention pattern and single-sequence placement
+
+    // Persistent storage is borrowed. A CPU write stages K/V until the pass (including hooks)
+    // succeeds. On the GPU the slots belong to the cache and only validity needs committing.
+    std::span<KVCache> caches{};
+    std::shared_ptr<GpuKV>* storage = nullptr;
+    std::span<const int64_t> room{};
+    std::vector<Tensor> k{}, v{};
+
+    void use(KVCache& cache, StateUpdate update);
+    void use(KVBatch& batch, StateUpdate update);
+    void prepare_state(Hooks& hooks);
+    void prepare_device();
+    void commit_state();
 
     void layout();
     Tensor input(const Hooks* hooks) const;
@@ -39,7 +61,7 @@ struct Forward {
 
     // Compatibility entry for a caller that already has stacked residuals and a layout.
     static Tensor blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
-                         Output output);
+                         Output output, std::span<const Segment> segments = {});
 };
 
 }  // namespace tfi::detail

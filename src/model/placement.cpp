@@ -95,7 +95,7 @@ Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T) {
 }
 
 Gpu* cached_pass_gpu(const Model& m, int64_t rows, bool fresh) {
-    if (!may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
+    if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
     if (gpu_only() || rows >= gpu_rows(m, fp16_passes(m)) || block_weights(m) >= knob(Knob::decode_weights))
         return m.gpu();
@@ -121,7 +121,7 @@ bool unembed_on_gpu(const Model& m, const RowBatch* batch, const Tensor& normed)
 
 // A single pass (batch.whole) comes here only if single_pass_on_gpu chose the GPU for it.
 bool blocks_on_gpu(const Model& m, const RowBatch& batch, int64_t R) {
-    return g_gpu_resident.load() && batch.gpu && (batch.whole || batch.state.device || R >= gpu_rows(m, batch.fp16));
+    return g_gpu_resident.load() && batch.gpu && (batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16));
 }
 
 // The CPU's attention is faster only while it overlaps the GPU's work on other batches; a single pass has none to
@@ -129,7 +129,7 @@ bool blocks_on_gpu(const Model& m, const RowBatch& batch, int64_t R) {
 // CPU to fall back on: the GPU says why it can't). So does a pass reading a KV cache on the GPU (forward_cached
 // checks the head sizes).
 bool batch_attention_on_gpu(const Model& m, const RowBatch& batch, int64_t layer) {
-    return gpu_only() || batch.state.device || ((g_gpu_attention.load() || batch.whole) && gpu_attention_fits(m, layer));
+    return gpu_only() || batch.fused || ((g_gpu_attention.load() || batch.whole) && gpu_attention_fits(m, layer));
 }
 
 bool gradient_attention_on_gpu(const Model& m, Gpu& gpu) {
