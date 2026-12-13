@@ -211,6 +211,25 @@ void test_gpu_seq() {
         if (std::isnan(want)) CHECK(std::isnan(got));
         else CHECK_NEAR(got, want, tol * std::max(1.f, std::fabs(want)));
     };
+    {  // Batched row gathers: empty, contiguous, sparse and larger than Metal's inline list.
+        const auto g = detail::Gpu::create();
+        detail::Gpu::Seq s(*g);
+        constexpr int64_t rows = 37, width = 17;
+        float* x = s.reserve(0, rows * width);
+        for (int64_t i = 0; i < rows * width; ++i) x[i] = nd(rng);
+        s.reserve(1, 1025 * width);
+        for (int64_t n : {0, 1, 6, 1025}) {
+            std::vector<int64_t> pick;
+            for (int64_t i = 0; i < n; ++i) pick.push_back(n == 6 ? i + 3 : (i * 31 + 7) % rows);
+            s.gather(0, 1, rows, width, pick);
+            s.run(true);
+            for (int64_t i = 0; i < n; ++i)
+                CHECK(std::equal(x + pick[i] * width, x + (pick[i] + 1) * width, s.data(1) + i * width));
+        }
+        CHECK_THROWS(s.gather(0, 1, rows, width, std::vector<int64_t>{0, rows}));
+        CHECK_THROWS(s.gather(0, 1, rows, width, std::vector<int64_t>{-1}));
+        CHECK_THROWS(s.gather(0, 0, rows, width, std::vector<int64_t>{2, 1}));
+    }
     {  // Activations: the same polynomials as the CPU (vmath.h), over a wide range and NaN.
         Tensor xs({4002});
         for (int64_t i = 0; i < 4001; ++i) xs.data[i] = -20.f + 0.01f * static_cast<float>(i);

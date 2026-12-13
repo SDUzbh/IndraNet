@@ -184,6 +184,13 @@ kernel void copy_k(device const float* x [[buffer(0)]], device float* y [[buffer
     if (i < n) y[i] = x[i];
 }
 
+// One dispatch for a sparse row selection. Copy bits, including signed zeros.
+kernel void gather_k(device const uint* x [[buffer(0)]], device uint* y [[buffer(1)]],
+                     device const uint* rows [[buffer(2)]], constant uint& width [[buffer(3)]],
+                     uint2 at [[thread_position_in_grid]]) {
+    y[ulong(at.y) * width + at.x] = x[ulong(rows[at.y]) * width + at.x];
+}
+
 // An intervention (Gpu::Seq::edit): x (rows, width) in place, one thread per (span value j, listed row i).
 struct EditArgs { uint width, offset, length, n_rows, op, values_per, listed; };
 kernel void edit_k(device float* x [[buffer(0)]], device const uint* rows [[buffer(1)]], device const float* v [[buffer(2)]],
@@ -1583,7 +1590,7 @@ struct MetalImpl {
     // ... with earlier positions' keys and values in fp16 (a KV cache kept in fp16), and the rounding to it
     id<MTLComputePipelineState> kv_append_k_h, attn_k_h, attn_split_k_h, round_half_k;
     id<MTLComputePipelineState> segment_sum_k, edit_k, project_gather_k, project_apply_k;
-    id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
+    id<MTLComputePipelineState> act_k, glu_k, add_k, copy_k, gather_k, bias_k, half_k, norm_k, norm_bwd_k, act_bwd_k, glu_bwd_k,
         block_sumsq_k, row_argmax_k, rope_k, rope_pass_k, attn_k, attn_mask_k, attn_mask_k_h, attn_rows_k,
         attn_rows_k_h, attn_delta_k,
         attn_bwd_dq_k, attn_bwd_dkv_k, attn_pattern_k, attn_apply_k, attn_dpattern_k, attn_dscore_k, attn_apply_t_k;
@@ -1680,6 +1687,7 @@ struct MetalImpl {
                 glu_k = make("glu_k");
                 add_k = make("add_k");
                 copy_k = make("copy_k");
+                gather_k = make("gather_k");
                 segment_sum_k = make("segment_sum_k");
                 edit_k = make("edit_k");
                 project_gather_k = make("project_gather_k");
@@ -2752,6 +2760,33 @@ struct MetalSeq final : Gpu::SeqBackend {
         pattern_k(g.attn_apply_t_k, {o.P, in.dz, o.dv}, args, T, nkv);  // dv = P^T dz
     }
 
+    // Short lists fit inline. Keep larger buffers alive through this attempt.
+    void bind_list(id<MTLComputeCommandEncoder> e, const void* p, size_t bytes, NSUInteger index) {
+        static const uint32_t none = 0;
+        if (bytes == 0) [e setBytes:&none length:sizeof none atIndex:index];
+        else if (bytes <= 4096) [e setBytes:p length:bytes atIndex:index];
+        else {
+            id<MTLBuffer> b = g.acquire(bytes);
+            std::memcpy(b.contents, p, bytes);
+            retired.push_back(b);
+            [e setBuffer:b offset:0 atIndex:index];
+        }
+    }
+
+    void encode_op(const S::Gather& o, bool) {
+        const uint32_t width = u32(o.width), n = u32(std::ssize(*o.indices));
+        need(o.x, o.rows * o.width);
+        need(o.y, n * o.width);
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:g.gather_k];
+        [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
+        [e setBuffer:slot(o.y).buf offset:0 atIndex:1];
+        bind_list(e, o.indices->data(), o.indices->size() * sizeof(uint32_t), 2);
+        [e setBytes:&width length:sizeof width atIndex:3];
+        const NSUInteger tg = std::min<NSUInteger>(256, g.gather_k.maxTotalThreadsPerThreadgroup);
+        [e dispatchThreads:MTLSizeMake(width, n, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
     void encode_op(const S::Edit& o, bool) {
         need(o.x, o.rows * o.width);
         const int64_t n_rows = o.rows_listed->empty() ? o.rows : std::ssize(*o.rows_listed);
@@ -2762,21 +2797,8 @@ struct MetalSeq final : Gpu::SeqBackend {
         id<MTLComputeCommandEncoder> e = compute();
         [e setComputePipelineState:g.edit_k];
         [e setBuffer:slot(o.x).buf offset:0 atIndex:0];
-        // Small lists go inline; larger ones in pooled buffers, released once this attempt's command
-        // buffers have finished.
-        auto bind = [&](const void* p, size_t bytes, NSUInteger index) {
-            static const uint32_t none = 0;
-            if (bytes == 0) [e setBytes:&none length:sizeof none atIndex:index];
-            else if (bytes <= 4096) [e setBytes:p length:bytes atIndex:index];
-            else {
-                id<MTLBuffer> b = g.acquire(bytes);
-                std::memcpy(b.contents, p, bytes);
-                retired.push_back(b);
-                [e setBuffer:b offset:0 atIndex:index];
-            }
-        };
-        bind(o.rows_listed->data(), o.rows_listed->size() * sizeof(uint32_t), 1);
-        bind(o.values->data(), o.values->size() * sizeof(float), 2);
+        bind_list(e, o.rows_listed->data(), o.rows_listed->size() * sizeof(uint32_t), 1);
+        bind_list(e, o.values->data(), o.values->size() * sizeof(float), 2);
         [e setBytes:args length:sizeof args atIndex:3];
         const NSUInteger tg = std::min<NSUInteger>(256, g.edit_k.maxTotalThreadsPerThreadgroup);
         [e dispatchThreads:MTLSizeMake(NSUInteger(o.length), NSUInteger(n_rows), 1)

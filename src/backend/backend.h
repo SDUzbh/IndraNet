@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <variant>
 #include <vector>
@@ -124,6 +125,8 @@ class Gpu::Seq {
     void add(int a, int b, int out, int64_t n);         // out = a + b; out may be a or b
     void copy(int x, int y, int64_t n, int64_t x_offset = 0,
               int64_t y_offset = 0);  // y[y_offset..][0, n) = x[x_offset..][0, n)
+    // Copy selected rows of x (rows, width) into y in order, including repeats.
+    void gather(int x, int y, int64_t rows, int64_t width, std::span<const int64_t> indices);
     // An edit of x (rows, width) in place: in each row listed (every row when rows_listed is empty), values
     // offset .. offset + length - 1 become x + v, x * v or v (op 0, 1, 2), v being values[0] (values_per 0),
     // values[j] (1: one span for every row) or values[i * length + j] (2: a span per row edited).
@@ -316,6 +319,11 @@ class Gpu::Seq {
         int x, y;
         int64_t n, x_offset, y_offset;
     };
+    struct Gather {
+        int x, y;
+        int64_t rows, width;
+        std::shared_ptr<const std::vector<uint32_t>> indices;
+    };
     struct Edit {  // edit()'s, in place; op 0 add, 1 multiply, 2 set; values_per as edit() takes it
         int x;
         int64_t rows, width;
@@ -388,7 +396,7 @@ class Gpu::Seq {
         int P, dP, dS, delta, dq, dk, dv;
         AttnShape shape;
     };
-    using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Edit, Project,
+    using Op = std::variant<Linear, LinearT, Norm, NormBwd, Act, Glu, ActBwd, GluBwd, Add, Copy, Gather, Edit, Project,
                             KvAppend, RoundHalf, SegSum, Rope, Attention, AttentionMask, AttentionRows, AttentionBwd,
                             Pattern, Apply, DPattern, PatternBwd>;
     // The slots an operation reads and those it writes (an in-place one's in both), for backends' scheduling.

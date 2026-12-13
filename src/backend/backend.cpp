@@ -126,6 +126,21 @@ void Gpu::Seq::copy(int x, int y, int64_t n, int64_t x_offset, int64_t y_offset)
     ops_.push_back(Copy{x, y, n, x_offset, y_offset});
 }
 
+void Gpu::Seq::gather(int x, int y, int64_t rows, int64_t width, std::span<const int64_t> indices) {
+    if (x == y || rows < 0 || width <= 0 || rows > UINT32_MAX || width > UINT32_MAX ||
+        rows > INT64_MAX / width || std::ssize(indices) > INT64_MAX / width)
+        throw std::invalid_argument("Gpu::Seq: invalid gather shape or slots");
+    if (indices.empty()) return;
+    bool contiguous = true;
+    for (int64_t i = 0; i < std::ssize(indices); ++i) {
+        if (indices[i] < 0 || indices[i] >= rows) throw std::invalid_argument("Gpu::Seq: gather row outside input");
+        contiguous = contiguous && indices[i] == indices.front() + i;
+    }
+    if (contiguous) return copy(x, y, std::ssize(indices) * width, indices.front() * width);
+    ops_.push_back(Gather{x, y, rows, width,
+                          std::make_shared<const std::vector<uint32_t>>(indices.begin(), indices.end())});
+}
+
 void Gpu::Seq::edit(int x, int64_t rows, int64_t width, int op_kind, int64_t offset, int64_t length,
                     std::vector<uint32_t> rows_listed, std::vector<float> values, int values_per) {
     if (op_kind < 0 || op_kind > 2 || values_per < 0 || values_per > 2 || offset < 0 || length < 0 ||
@@ -295,6 +310,7 @@ std::vector<int> Gpu::Seq::reads(const Op& op) {
             [](const S::GluBwd& o) { return slots_of({o.dpost, o.pre, o.up}); },
             [](const S::Add& o) { return slots_of({o.a, o.b}); },
             [](const S::Copy& o) { return slots_of({o.x}); },
+            [](const S::Gather& o) { return slots_of({o.x}); },
             [](const S::Edit& o) { return slots_of({o.x}); },
             [](const S::Project& o) { return slots_of({o.x}); },
             [](const S::KvAppend& o) { return slots_of({o.src}); },
@@ -332,6 +348,7 @@ std::vector<int> Gpu::Seq::writes(const Op& op) {
                           [](const S::GluBwd& o) { return slots_of({o.dpre, o.dup}); },
                           [](const S::Add& o) { return slots_of({o.out}); },
                           [](const S::Copy& o) { return slots_of({o.y}); },
+                          [](const S::Gather& o) { return slots_of({o.y}); },
                           [](const S::Edit& o) { return slots_of({o.x}); },
                           [](const S::Project& o) { return slots_of({o.x}); },
                           [](const S::KvAppend& o) { return slots_of({o.dst}); },

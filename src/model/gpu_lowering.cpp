@@ -409,13 +409,7 @@ struct GpuBlocks {
         const int64_t count = plan.starts[active];
         if (count >= R) return false;
         const int dst = capture_slot(std::max<int64_t>(1, count * width));
-        for (int64_t i = 0; i < count;) {
-            const int64_t row = plan.indices[i];
-            int64_t n = 1;
-            while (i + n < count && plan.indices[i + n] == row + n) ++n;
-            s.copy(src, dst, n * width, row * width, i * width);
-            i += n;
-        }
+        s.gather(src, dst, R, width, std::span(plan.indices).first(count));
         Capture c{name, dst, {}, view, width, D, count};
         c.deliver = [&plan, active, name, width, view, D](const float* data) {
             for (size_t i = 0; i < active; ++i) {
@@ -1185,15 +1179,9 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 s.reserve(kZLast, S * Hd);
                 s.reserve(kXLast, S * d);
                 if (par) s.reserve(kParLast, S * d);
-                for (int64_t sg = 0; sg < S;) {  // runs of adjacent rows (one-row segments) in one copy each
-                    const int64_t r = keep[static_cast<size_t>(sg)];
-                    int64_t n = 1;
-                    while (sg + n < S && keep[static_cast<size_t>(sg + n)] == r + n) ++n;
-                    s.copy(z, kZLast, n * Hd, r * Hd, sg * Hd);
-                    s.copy(ls.x, kXLast, n * d, r * d, sg * d);
-                    if (par) s.copy(gb.par_out, kParLast, n * d, r * d, sg * d);
-                    sg += n;
-                }
+                s.gather(z, kZLast, R, Hd, keep);
+                s.gather(ls.x, kXLast, R, d, keep);
+                if (par) s.gather(gb.par_out, kParLast, R, d, keep);
                 z = kZLast;
                 ls.x = kXLast;
                 if (par) gb.par_out = kParLast;
@@ -1228,11 +1216,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 every = (*logit_rows)[static_cast<size_t>(i)] == i;
             if (logit_rows && !every) {
                 s.reserve(kFinalLast, std::max<int64_t>(1, n_logits) * d);
-                for (int64_t i = 0; i < n_logits; ++i) {
-                    const int64_t r = (*logit_rows)[static_cast<size_t>(i)];
-                    if (r < 0 || r >= R) throw std::logic_error("run_rows: a logit row outside the batch");
-                    s.copy(fin, kFinalLast, d, r * d, i * d);
-                }
+                s.gather(fin, kFinalLast, R, d, *logit_rows);
                 src = kFinalLast;
             }
             if (n_logits > 0) {
