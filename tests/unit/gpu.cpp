@@ -20,6 +20,28 @@ void test_backend_registry() {
         ::setenv("TFI_BACKEND", c.name, 1);
         const std::unique_ptr<detail::Gpu> same = detail::Gpu::create();
         CHECK(same && std::string(same->caps().name) == c.name);
+
+        // One persistent allocation, two private slot tables. A reader cannot
+        // overwrite the binding or return its storage to the scratch pool.
+        auto history = g->buffer(4);
+        {
+            detail::Gpu::Seq writer(*g);
+            writer.bind(0, *history, true);
+            std::fill_n(writer.reserve(1, 4), 4, 3.f);
+            writer.copy(1, 0, 4);
+            writer.run(false);
+        }
+        detail::Gpu::Seq reader(*g);
+        reader.bind(0, *history);
+        CHECK_THROWS(reader.bind(0, *history));
+        CHECK_THROWS(reader.reserve(0, 8));
+        reader.reserve(1, 4);
+        reader.copy(1, 0, 4);
+        CHECK_THROWS(reader.run(false));
+        CHECK(history->data()[3] == 3.f);
+        reader.copy(0, 1, 4);
+        reader.run(false);
+        CHECK(reader.data(1)[3] == 3.f);
     }
     if (env) ::setenv("TFI_BACKEND", saved.c_str(), 1);
     else ::unsetenv("TFI_BACKEND");

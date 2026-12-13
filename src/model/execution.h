@@ -48,6 +48,7 @@ struct Forward {
     // succeeds. On the GPU the slots belong to the cache and only validity needs committing.
     std::span<KVCache> caches{};
     std::shared_ptr<GpuKV>* storage = nullptr;
+    std::mutex* prepare = nullptr;  // shared prefix batches only, never held during execution
     std::span<const int64_t> room{};
     std::vector<Tensor> k{}, v{};
 

@@ -1732,6 +1732,7 @@ class MetalGpu final : public Gpu {
                                     const std::vector<const Weight*>& bs, bool fp16) override;
     HalfCounts half_counts() const override;
     void count_half(bool fell_back) override;
+    std::unique_ptr<Buffer> buffer(int64_t floats) override;
     std::unique_ptr<SeqBackend> new_seq() override;
     std::unique_ptr<BatchBackend> new_batch() override;
 };
@@ -1871,11 +1872,29 @@ std::vector<Tensor> MetalGpu::linear_many(const Tensor& x, const std::vector<con
 
 // --- Gpu::Seq ---------------------------------------------------------------------------
 
+// Persistent allocations never enter the scratch pool. ARC keeps the allocation
+// alive for the lifetime of every recording that binds it.
+struct MetalBuffer final : Gpu::Buffer {
+    id<MTLBuffer> buf;
+    explicit MetalBuffer(id<MTLBuffer> b) : buf(b) {}
+    float* data() const override { return static_cast<float*>(buf.contents); }
+};
+
+std::unique_ptr<Gpu::Buffer> MetalGpu::buffer(int64_t floats) {
+    if (floats < 0 || floats > caps_.max_buffer_bytes / 4)
+        throw std::length_error("GPU: invalid persistent buffer size");
+    const NSUInteger bytes = static_cast<NSUInteger>(std::max<int64_t>(floats, 1)) * sizeof(float);
+    id<MTLBuffer> b = [impl_->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b) throw std::runtime_error("GPU: could not allocate a persistent buffer");
+    return std::make_unique<MetalBuffer>(b);
+}
+
 struct MetalSeq final : Gpu::SeqBackend {
     MetalImpl& g;
     struct Slot {
         id<MTLBuffer> buf = nil, half = nil;  // half: fp16 copy for half-precision multiplies
         int64_t floats = 0;
+        bool bound = false, writable = true;
     };
     using S = Gpu::Seq;
     using Op = S::Op;
@@ -1900,6 +1919,7 @@ struct MetalSeq final : Gpu::SeqBackend {
     ~MetalSeq() override;
     float* reserve(int slot, int64_t floats) override;
     float* data(int slot) override;
+    void bind(int slot, const Gpu::Buffer& buffer, bool writable) override;
     void run(std::vector<Op>& recorded, bool fp16) override;
 
     Slot& slot(int i) {
@@ -1929,7 +1949,7 @@ struct MetalSeq final : Gpu::SeqBackend {
 
     // y (m, n) = x (m, k) W^T, W (n, k); or without trans_w, y = x W, W (k, n).
     // The multiply kernel for a shape, made once per thread and device and shared by every Seq on the
-    // thread: a KV cache's Seq is new for each generation, and making kernels costs more than a token's
+    // thread: each pass has its own Seq, and making kernels costs more than a token's
     // pass. (MPS kernels are not shared across threads; each holds its device, so a device's address can't
     // be reused while its kernels are kept.)
     MPSMatrixMultiplication* mm(int64_t m, int64_t n, int64_t k, bool trans_w = true) {
@@ -2863,9 +2883,12 @@ struct MetalSeq final : Gpu::SeqBackend {
     }
 
     void encode(const Op& op, bool fp16) {
+        const auto outputs = S::writes(op);
+        for (int i : outputs)
+            if (!slot(i).writable) throw std::logic_error("Gpu::Seq: write to a read-only buffer");
         std::visit([&](const auto& o) { encode_op(o, fp16); }, op);
         // Whatever the operation wrote no longer matches its fp16 copy.
-        for (const int i : S::writes(op)) half_valid[static_cast<size_t>(i)] = false;
+        for (const int i : outputs) half_valid[static_cast<size_t>(i)] = false;
         if (out_plan & kHalfOut) {  // it wrote its fp16 copy itself (plan_half_outputs)
             half_valid[static_cast<size_t>(multiply_input(op).first)] = true;
             count_half_output((out_plan & kSkipF32) != 0);
@@ -2938,7 +2961,7 @@ MetalSeq::~MetalSeq() {
         if (b) s.g.release(b);
     };
     for (Slot& slot : s.slots) {
-        give(slot.buf);
+        if (!slot.bound) give(slot.buf);
         give(slot.half);
     }
     give(s.flag);
@@ -2951,12 +2974,25 @@ float* MetalSeq::reserve(int slot, int64_t floats) {
     MetalSeq& s = *this;
     if (static_cast<size_t>(slot) >= s.slots.size()) s.slots.resize(static_cast<size_t>(slot) + 1);
     Slot& sl = s.slots[slot];
+    if (sl.bound) throw std::logic_error("Gpu::Seq: scratch overlaps a bound buffer");
     if (!sl.buf || sl.floats < floats) {
         if (sl.buf) s.g.release(sl.buf);
         sl.buf = s.g.acquire(static_cast<size_t>(std::max<int64_t>(floats, 1)) * sizeof(float));
         sl.floats = floats;
     }
     return static_cast<float*>(sl.buf.contents);
+}
+
+void MetalSeq::bind(int i, const Gpu::Buffer& b, bool writable) {
+    const auto* storage = dynamic_cast<const MetalBuffer*>(&b);
+    if (!storage || storage->buf.device != g.device) throw std::invalid_argument("Gpu::Seq: foreign buffer");
+    if (static_cast<size_t>(i) >= slots.size()) slots.resize(static_cast<size_t>(i) + 1);
+    Slot& sl = slots[i];
+    if (sl.buf) throw std::logic_error("Gpu::Seq: slot already occupied");
+    sl.buf = storage->buf;
+    sl.floats = static_cast<int64_t>(sl.buf.length / sizeof(float));
+    sl.bound = true;
+    sl.writable = writable;
 }
 
 float* MetalSeq::data(int i) { return static_cast<float*>(slot(i).buf.contents); }

@@ -127,13 +127,13 @@ constexpr int kHand0 = kLayerSlots, kHandSlots = 32;
 // Activations that only capture hooks want (GpuBlocks::defer), copied on the GPU and handed over
 // after each run: next to the hooked ones.
 constexpr int kCapture0 = kHand0 + kHandSlots, kCaptureSlots = 64;
-// With captures handed over on another thread (GpuBlocks::async_captures), a second bank of capture slots, which the
-// next run's captures use while the first is handed over.
-// Per-pass workspace, also used in a transient fused pass without persistent KV.
-constexpr int kKBase = detail::GpuKV::kSlot0 - 4, kFinal = kKBase + 1, kFinalLast = kKBase + 2, kLogits = kKBase + 3;
-static_assert(kCapture0 + 2 * kCaptureSlots <= kKBase);
-int inv_freq_slot(int64_t layer) { return detail::GpuKV::keys(layer) + 2; }
-int slopes_slot(int64_t layer) { return detail::GpuKV::keys(layer) + 3; }
+// Two banks of asynchronous captures, then pass-wide and per-layer slots.
+// Fused passes bind persistent K/V here alongside their private RoPE and ALiBi inputs.
+constexpr int kKBase = kCapture0 + 2 * kCaptureSlots, kFinal = kKBase + 1, kFinalLast = kKBase + 2, kLogits = kKBase + 3;
+int key_slot(int64_t layer) { return kLogits + 1 + 4 * static_cast<int>(layer); }
+int value_slot(int64_t layer) { return key_slot(layer) + 1; }
+int inv_freq_slot(int64_t layer) { return key_slot(layer) + 2; }
+int slopes_slot(int64_t layer) { return key_slot(layer) + 3; }
 
 // Where one block's activations go.
 struct LayerSlots {
@@ -937,7 +937,7 @@ struct GpuBlocks {
 Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows,
                        Tensor* logits, const std::vector<int64_t>* logit_rows) const {
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, S = std::ssize(batch.start);
-    detail::GpuKV* device_kv = batch.state.device;
+    const detail::GpuKV* device_kv = batch.state.device.get();
     // Each segment's last row of a (rows, d) residual stream at `src`.
     auto lasts = [&](const float* src) {
         Tensor out({S, d});
@@ -960,17 +960,21 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             for (int64_t sg = 0; sg < S; ++sg) keep.push_back(batch.offset[sg] + batch.len[sg] - 1);
     }
     if (detail::blocks_on_gpu(*this, batch, R)) {
-        // A KV cache on the GPU brings its own Gpu::Seq, whose slots hold it; otherwise one for this pass.
-        std::optional<detail::Gpu::Seq> own;
-        if (!device_kv) own.emplace(*batch.gpu);
-        detail::Gpu::Seq& s = device_kv ? *device_kv->seq : *own;
+        detail::Gpu::Seq s(*batch.gpu);
+        if (device_kv) {
+            const bool write = batch.state.update != detail::StateUpdate::discard;
+            for (int64_t l = layer; l < L; ++l) {
+                const auto& history = device_kv->layers.at(l);
+                s.bind(key_slot(l), *history.k, write);
+                s.bind(value_slot(l), *history.v, write);
+            }
+        }
         GpuBlocks gb{*this, s, R, d};
         gb.async_captures = true;
         // A KV cache pass is one submission for every layer, and so is a whole sequence's pass with attention on the
         // GPU (a single pass, forward()). The residual stream rotates through kResid0 to kResid3 (out_slot, below),
         // so no run overwrites a slot it read before writing it, and fp16's repeat of a run in fp32 finds its inputs
-        // intact; each layer's RoPE frequencies and ALiBi slopes have slots of their own (detail::GpuKV's numbers,
-        // free in this pass's own Seq). No waiting for the GPU between layers.
+        // intact; each layer's RoPE frequencies and ALiBi slopes have slots of their own. No waiting for the GPU between layers.
         const bool gpu_attention = detail::batch_attention_on_gpu(*this, batch, layer);
         const bool prefixed = std::ranges::any_of(batch.start, [](int64_t st) { return st > 0; });
         // (Not when a hook function stops the pass: the next run would read what the CPU or the previous run left
@@ -1005,8 +1009,8 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
                 gb.inv_freq = inv_freq_slot(l);
                 gb.slopes = slopes_slot(l);
                 if (!device_kv) return int64_t(0);  // (a whole sequence: no earlier positions)
-                gb.pk = detail::GpuKV::keys(l);
-                gb.pv = detail::GpuKV::values(l);
+                gb.pk = key_slot(l);
+                gb.pv = value_slot(l);
                 return prefixed ? device_kv->positions() : int64_t(0);
             }
             gb.write_layer_inputs(l);

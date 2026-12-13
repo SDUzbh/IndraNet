@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -303,6 +304,8 @@ class KVBatch {
   private:
     friend class Model;
     friend struct detail::Forward;
+    // Concurrent suffixes share the lazy upload or CPU sync, then run independently.
+    std::unique_ptr<std::mutex> prepare_ = std::make_unique<std::mutex>();
     std::vector<KVCache> caches_;
     std::vector<int64_t> room_;
     std::shared_ptr<detail::GpuKV> gpu_;  // every sequence's keys and values on the GPU, a region each
@@ -366,8 +369,8 @@ class Model {
     // their positions (masks and Hooks::add_pattern_rows take positions in the sequence, prefix included). The
     // prefix's work is done once (forward_cached, e.g. with no logits), the suffixes many times: patches, cuts and
     // captures at the last rows, each costing its own rows only. On the GPU as forward_cached, reading the batch's
-    // copy there (one is made if none, held with the batch, as are the pass's working buffers). Not from two
-    // threads at once on one batch.
+    // copy there (one is made if none). Several suffix passes can read one batch concurrently.
+    // Keep other uses of the batch, including updates and direct cache access, exclusive.
     std::vector<Tensor> forward_after(const std::vector<Tokens>& suffixes, const std::vector<int64_t>& prefix_of,
                                       KVBatch& batch, const Hooks* hooks = nullptr, bool last_only = false,
                                       const std::vector<std::vector<int64_t>>* pick = nullptr,

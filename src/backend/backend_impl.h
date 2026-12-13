@@ -16,6 +16,7 @@ struct Gpu::SeqBackend {
     virtual ~SeqBackend() = default;
     virtual float* reserve(int slot, int64_t floats) = 0;  // as Seq::reserve
     virtual float* data(int slot) = 0;                     // as Seq::data
+    virtual void bind(int slot, const Buffer& buffer, bool writable) = 0;
     // Run `ops` as Seq::run describes, then clear them.
     virtual void run(std::vector<Seq::Op>& ops, bool fp16) = 0;
 };

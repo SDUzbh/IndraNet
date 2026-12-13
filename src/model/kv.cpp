@@ -50,15 +50,15 @@ void add_kv_rounding(Hooks& h, int64_t layers) {
 }
 // Floats a KV slot needs for n values: n, or for fp16 values half that.
 int64_t kv_floats(bool half, int64_t n) { return half ? (n + 1) / 2 : n; }
-// Positions [from, to) of a CPU cache layer (H, c, D: float32 f, or for an fp16 cache fp16 bits h) into GPU slot
-// `slot` (H, Tp, D) at position base + j, copied as they are (both copies hold the cache's type).
-void upload_rows(detail::GpuKV& kv, int slot, const float* f, const uint16_t* bits, int64_t H, int64_t c, int64_t D,
+// Positions [from, to) of a CPU cache layer (H, c, D: float32 f, or for an fp16 cache fp16 bits h) into a GPU
+// buffer (H, Tp, D) at position base + j, copied as they are (both copies hold the cache's type).
+void upload_rows(detail::Gpu::Buffer& buffer, bool half, const float* f, const uint16_t* bits, int64_t H, int64_t c, int64_t D,
                  int64_t Tp, int64_t base, int64_t from, int64_t to) {
     const int64_t n = (to - from) * D;
     for (int64_t h = 0; h < H; ++h) {
         const int64_t src = (h * c + from) * D, at = (h * Tp + base + from) * D;
-        if (kv.half) std::copy_n(bits + src, n, reinterpret_cast<uint16_t*>(kv.seq->data(slot)) + at);
-        else std::copy_n(f + src, n, kv.seq->data(slot) + at);
+        if (half) std::copy_n(bits + src, n, reinterpret_cast<uint16_t*>(buffer.data()) + at);
+        else std::copy_n(f + src, n, buffer.data() + at);
     }
 }
 
@@ -174,21 +174,20 @@ void KVCache::sync_cpu() const {
     if (!gpu_ || gpu_len_ < len_) throw std::logic_error("KVCache: positions held on neither side");
     reserve_cpu(len_);
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
-    auto gpu_halves = [&](int slot) { return reinterpret_cast<const uint16_t*>(gpu_->seq->data(slot)); };
     for (size_t l = 0; l < k_.size(); ++l) {
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t from = (h * Tp + base + cpu_len_) * D, n = (len_ - cpu_len_) * D, to = (h * c + cpu_len_) * D;
             if (gpu_->half) {  // fp16 on both sides: copied as they are
-                const uint16_t* gk = gpu_halves(detail::GpuKV::keys(static_cast<int64_t>(l))) + from;
-                const uint16_t* gv = gpu_halves(detail::GpuKV::values(static_cast<int64_t>(l))) + from;
+                const uint16_t* gk = reinterpret_cast<const uint16_t*>(gpu_->layers[l].k->data()) + from;
+                const uint16_t* gv = reinterpret_cast<const uint16_t*>(gpu_->layers[l].v->data()) + from;
                 std::copy_n(gk, n, k_[l].h.data() + to);
                 std::copy_n(gv, n, v_[l].h.data() + to);
             } else {
                 float* dk = k_[l].f.data() + to;
                 float* dv = v_[l].f.data() + to;
-                const float* gk = gpu_->seq->data(detail::GpuKV::keys(static_cast<int64_t>(l)));
-                const float* gv = gpu_->seq->data(detail::GpuKV::values(static_cast<int64_t>(l)));
+                const float* gk = gpu_->layers[l].k->data();
+                const float* gv = gpu_->layers[l].v->data();
                 std::copy_n(gk + from, n, dk);
                 std::copy_n(gv + from, n, dv);
             }
@@ -219,19 +218,18 @@ void KVCache::check() const {
     const int64_t both = std::min(cpu_len_, gpu_len_);
     if (!gpu_ || both == 0) return;
     const int64_t Tp = gpu_->positions(), base = gpu_->base(region_);
-    auto gpu_halves = [&](int slot) { return reinterpret_cast<const uint16_t*>(gpu_->seq->data(slot)); };
     for (size_t l = 0; l < k_.size(); ++l) {
         const int64_t H = k_[l].H, c = k_[l].cap, D = k_[l].D;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t from = (h * Tp + base) * D, to = h * c * D, n = both * D;
             bool same;
             if (gpu_->half) {  // bit for bit
-                const uint16_t* gk = gpu_halves(detail::GpuKV::keys(static_cast<int64_t>(l))) + from;
-                const uint16_t* gv = gpu_halves(detail::GpuKV::values(static_cast<int64_t>(l))) + from;
+                const uint16_t* gk = reinterpret_cast<const uint16_t*>(gpu_->layers[l].k->data()) + from;
+                const uint16_t* gv = reinterpret_cast<const uint16_t*>(gpu_->layers[l].v->data()) + from;
                 same = std::equal(gk, gk + n, k_[l].h.data() + to) && std::equal(gv, gv + n, v_[l].h.data() + to);
             } else {
-                const float* gk = gpu_->seq->data(detail::GpuKV::keys(static_cast<int64_t>(l))) + from;
-                const float* gv = gpu_->seq->data(detail::GpuKV::values(static_cast<int64_t>(l))) + from;
+                const float* gk = gpu_->layers[l].k->data() + from;
+                const float* gv = gpu_->layers[l].v->data() + from;
                 same = std::equal(gk, gk + n, k_[l].f.data() + to) && std::equal(gv, gv + n, v_[l].f.data() + to);
             }
             if (!same) throw std::logic_error(std::format("KVCache: the CPU and GPU copies differ in layer {}", l));
@@ -288,6 +286,7 @@ void Forward::use(KVCache& cache, StateUpdate update) {
 void Forward::use(KVBatch& batch, StateUpdate update) {
     caches = batch.caches_;
     storage = &batch.gpu_;
+    if (update == StateUpdate::discard) prepare = batch.prepare_.get();
     room = batch.room_;
     rows.state.update = update;
 }
@@ -313,24 +312,23 @@ void Forward::prepare_device() {
             if (!fresh) cap = std::max(cap, (kind == Kind::sequence ? 2 : 1) * device->room(i));
             starts.push_back(starts.back() + cap);
         }
-        if (fresh) {
-            device = std::make_shared<GpuKV>();
-            device->gpu = m.gpu_.gpu;
-            device->seq = std::make_unique<Gpu::Seq>(*rows.gpu);
-            device->half = rows.fp16;
+        auto next = std::make_shared<GpuKV>();
+        next->gpu = m.gpu_.gpu;
+        next->half = rows.fp16;
+        next->starts = std::move(starts);
+        for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
+            const ModelConfig& cfg = m.layer_cfg(l);
+            const int64_t n = kv_floats(next->half, cfg.kv_heads() * next->positions() * cfg.head_dim());
+            next->layers.push_back({rows.gpu->buffer(n), rows.gpu->buffer(n)});
         }
+        // Publish only after all allocations succeed. A concurrent suffix may still
+        // be reading the previous storage through its own StateView.
+        device = std::move(next);
         for (size_t i = 0; i < caches.size(); ++i) {
             caches[i].gpu_ = device;
             caches[i].region_ = i;
             caches[i].gpu_len_ = 0;
         }
-        for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
-            const ModelConfig& cfg = m.layer_cfg(l);
-            const int64_t n = kv_floats(device->half, cfg.kv_heads() * starts.back() * cfg.head_dim());
-            device->seq->reserve(GpuKV::keys(l), n);
-            device->seq->reserve(GpuKV::values(l), n);
-        }
-        device->starts = std::move(starts);
     }
     for (const Segment& s : segments) {
         KVCache& c = caches[s.source];
@@ -338,16 +336,16 @@ void Forward::prepare_device() {
         // A repair also needs the position itself at unchanged earlier layers, and any later
         // rows retained for replay. Whenever the GPU lacks rows, the CPU has all of them.
         for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
-            auto upload = [&](int slot, const KVCache::Store& src) {
-                upload_rows(*device, slot, src.f.data(), src.h.data(), src.H, src.cap, src.D, device->positions(),
+            auto upload = [&](Gpu::Buffer& buffer, const KVCache::Store& src) {
+                upload_rows(buffer, device->half, src.f.data(), src.h.data(), src.H, src.cap, src.D, device->positions(),
                             device->base(s.source), c.gpu_len_, c.len_);
             };
-            upload(GpuKV::keys(l), c.k_[l]);
-            upload(GpuKV::values(l), c.v_[l]);
+            upload(*device->layers[l].k, c.k_[l]);
+            upload(*device->layers[l].v, c.v_[l]);
         }
         c.gpu_len_ = c.len_;
     }
-    rows.state.device = device.get();
+    rows.state.device = device;
 }
 
 // Select placement before adding storage hooks. A first step with an arbitrary pattern hook
@@ -361,6 +359,10 @@ void Forward::prepare_state(Hooks& hooks) {
     const bool fresh = single && caches.front().empty();
     rows.gpu = pattern ? nullptr : cached_pass_gpu(m, rows.rows(), fresh);
     rows.fused = rows.gpu != nullptr;
+    // Only preparing the mirrors mutates a shared prefix. Callbacks, GPU recording,
+    // execution and capture delivery all run outside this lock.
+    std::unique_lock<std::mutex> lock;
+    if (prepare) lock = std::unique_lock(*prepare);
     if (rows.fused) {
         rows.round_kv = rows.fp16;
         if (storage) prepare_device();
@@ -397,7 +399,13 @@ void Forward::commit_state() {
     if (!storage) return;
     const StateUpdate update = rows.state.update;
     const int64_t first = segments.front().layer, L = m.cfg().n_layers;
-    if (update != StateUpdate::discard && !rows.state.device) {
+    if (update == StateUpdate::discard) {
+        std::unique_lock<std::mutex> lock;
+        if (prepare) lock = std::unique_lock(*prepare);
+        for (const Segment& s : segments) caches[s.source].check();
+        return;
+    }
+    if (!rows.state.device) {
         // Validate every layer before making any part of the pass visible.
         for (int64_t l = first; l < L; ++l) {
             const Shape want{m.layer_cfg(l).kv_heads(), rows.rows(), m.layer_cfg(l).head_dim()};
@@ -409,25 +417,23 @@ void Forward::commit_state() {
     for (size_t i = 0; i < segments.size(); ++i) {
         const Segment& s = segments[i];
         KVCache& c = caches[s.source];
-        if (update != StateUpdate::discard) {
-            c.shapes(m);
-            const int64_t end = s.start + s.len;
-            if (rows.state.device) {
-                c.cpu_len_ = std::min(c.cpu_len_, s.start);
-                c.gpu_len_ = std::max(c.len_, end);
-            } else {
-                c.reserve_cpu(end);
-                for (int64_t l = first; l < L; ++l) {
-                    c.put(c.k_[l], k[l], rows.offset[i], s.len, s.start);
-                    c.put(c.v_[l], v[l], rows.offset[i], s.len, s.start);
-                }
-                c.gpu_len_ = std::min(c.gpu_len_, s.start);
-                c.cpu_len_ = std::max(c.len_, end);
+        c.shapes(m);
+        const int64_t end = s.start + s.len;
+        if (rows.state.device) {
+            c.cpu_len_ = std::min(c.cpu_len_, s.start);
+            c.gpu_len_ = std::max(c.len_, end);
+        } else {
+            c.reserve_cpu(end);
+            for (int64_t l = first; l < L; ++l) {
+                c.put(c.k_[l], k[l], rows.offset[i], s.len, s.start);
+                c.put(c.v_[l], v[l], rows.offset[i], s.len, s.start);
             }
-            if (update == StateUpdate::append) c.len_ = end;
-            else if (!rows.state.device) c.invalidate(s.start, first);
-            c.valid_ = end;
+            c.gpu_len_ = std::min(c.gpu_len_, s.start);
+            c.cpu_len_ = std::max(c.len_, end);
         }
+        if (update == StateUpdate::append) c.len_ = end;
+        else if (!rows.state.device) c.invalidate(s.start, first);
+        c.valid_ = end;
         c.check();
     }
 }

@@ -181,7 +181,7 @@ void Forward::layout() {
     if (layer != first)
         for (const Segment& s : segments) rows.join.push_back(s.layer);
     rows.fp16 = m.weight_format() == WeightFormat::fp16;
-    if (storage)
+    if (storage && rows.state.update != StateUpdate::discard)
         for (const Segment& s : segments) caches[s.source].half_ = rows.fp16;
 }
 

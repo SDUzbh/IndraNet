@@ -99,6 +99,11 @@ float* Gpu::Seq::reserve(int slot, int64_t floats) {
 }
 float* Gpu::Seq::data(int slot) { return impl_->data(slot); }
 
+void Gpu::Seq::bind(int slot, const Buffer& buffer, bool writable) {
+    if (slot < 0) throw std::invalid_argument("Gpu::Seq: negative slot");
+    impl_->bind(slot, buffer, writable);
+}
+
 void Gpu::Seq::linear(int x, int y, int64_t rows, const Weight& W, const Weight* b) {
     if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
     if (b && b->is_fp16()) throw std::invalid_argument("Gpu::Seq: linear biases must be float32");

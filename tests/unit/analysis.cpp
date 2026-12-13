@@ -1,6 +1,9 @@
 // Unit tests, group "analysis": the analysis tools: lens, attribution, patching, ablation, circuits.
 #include "tests.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <future>
 #include <mutex>
 
 #include "model/jobs.h"  // internal: the job executor
@@ -2697,6 +2700,50 @@ void test_execution_requests() {
                 for (int64_t l = 0; l < cfg.n_layers; ++l) {
                     CHECK(same_values(prefix[i].keys(l), saved[i].keys(l)));
                     CHECK(same_values(prefix[i].values(l), saved[i].values(l)));
+                }
+
+            // A cold shared prefix. Force both passes to be in flight at a mutable hook,
+            // then consume the same history with different inputs and capture destinations.
+            KVBatch cold = saved;
+            std::mutex lock;
+            std::condition_variable ready;
+            int arrived = 0;
+            auto reader = [&](int i) {
+                Hooks pause;
+                pause.add(site(1), [&](const std::string&, Tensor&) {
+                    std::unique_lock guard(lock);
+                    ++arrived;
+                    ready.notify_all();
+                    if (!ready.wait_for(guard, std::chrono::seconds(10), [&] { return arrived == 2; }))
+                        throw std::runtime_error("prefix readers did not overlap");
+                });
+                BatchOptions b;
+                b.prefix = &cold;
+                b.prefix_of = {1, 0, 1};
+                b.logits = b.capture_rows = BatchRows::all;
+                b.capture = [](const std::string& n) { return n.ends_with("hook_k") || n == "hook_final"; };
+                b.hooks = &pause;
+                return run_batch(m, {suffix[i], suffix[1], suffix[2 - i]}, b);
+            };
+            auto one = std::async(std::launch::async, reader, 0);
+            auto two = std::async(std::launch::async, reader, 2);
+            for (int i : {0, 2}) {
+                const BatchResult actual = i ? two.get() : one.get();
+                const auto expected = m.forward_after({suffix[i], suffix[1], suffix[2 - i]}, {1, 0, 1}, prefix);
+                for (int j = 0; j < 3; ++j) {
+                    check_close(actual.logits[j], expected[j]);
+                    KVCache copy = saved[opt.prefix_of[j]];
+                    ActivationCache ref;
+                    Hooks h;
+                    h.add_store([](const std::string& n) { return n.ends_with("hook_k") || n == "hook_final"; }, ref);
+                    m.forward_cached(suffix[i ? 2 - j : j], copy, &h);
+                    for (const auto& [name, a] : ref) check_close(actual.activations[j].at(name), a);
+                }
+            }
+            for (int64_t i = 0; i < cold.size(); ++i)
+                for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                    CHECK(same_values(cold[i].keys(l), saved[i].keys(l)));
+                    CHECK(same_values(cold[i].values(l), saved[i].values(l)));
                 }
 
             // Repair a speculative row in place, then replay the tail. Both replay and truncation

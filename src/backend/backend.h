@@ -29,6 +29,14 @@ class Gpu {
     class Seq;
     class Batch;
 
+    // Persistent storage, independent of a command recorder. Several passes may bind
+    // one buffer for reading. A writer must have exclusive access to its region.
+    struct Buffer {
+        virtual ~Buffer() = default;
+        virtual float* data() const = 0;
+    };
+    virtual std::unique_ptr<Buffer> buffer(int64_t floats) = 0;
+
     // The backend named by TFI_BACKEND ("metal", or "none" for no GPU; unset: the first one available), or
     // nullptr when there is none: none built, no device (e.g. some virtual machines), or "none". Callers then use
     // the CPU.
@@ -103,6 +111,8 @@ class Gpu::Seq {
     // Make `slot` hold at least `floats` values and return it. It only grows; growing loses the contents.
     float* reserve(int slot, int64_t floats);
     float* data(int slot);  // a reserved slot's values
+    // Bind persistent storage to an unused slot for this pass. No allocation or copy.
+    void bind(int slot, const Buffer& buffer, bool writable = false);
 
     // Record operations; sizes are checked against the slots when run() encodes them.
     void linear(int x, int y, int64_t rows, const Weight& W, const Weight* b);  // y = x W^T (+ b)

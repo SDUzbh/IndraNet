@@ -3,6 +3,7 @@
 // Not part of the public API.
 #pragma once
 
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -120,7 +121,7 @@ struct StateView {
     StateUpdate update = StateUpdate::discard;
     std::vector<int64_t> sources;  // empty: one source, shared
     std::vector<std::vector<LayerKV>> host;  // [source][layer], only on the CPU
-    GpuKV* device = nullptr;                // resident instead of host references
+    std::shared_ptr<GpuKV> device{};        // pins the resident history for this pass
 
     int64_t source(size_t s) const { return sources.empty() ? 0 : sources.at(s); }
     const LayerKV& at(size_t s, int64_t layer) const { return host.at(source(s)).at(layer); }
