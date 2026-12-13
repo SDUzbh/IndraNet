@@ -62,6 +62,7 @@ attention, captures, logits and cache writes.
 | Exact or mixed patching | Residuals starting at the affected layer and token | Read observed baseline K/V through the preceding position |
 | Ablation and means | Residuals or reference tokens | Discard |
 | `rerun_cached` | One residual row | Overwrite that position from the selected block onward |
+| Internal planned pass with `Forward::use` and a `KVBatch` | Segments in entry-layer order | Read shared prefixes of independent lengths or repair distinct regions |
 
 `Forward::run` maps hooks, prepares storage and calls `Forward::blocks`. That function
 runs `Model::run_rows` and collects the requested output. Public logits expose every
@@ -91,40 +92,62 @@ and remaining special cases.
 
 ## GPU backends
 
-The model and the analyses reach a GPU only through `src/backend/backend.h`:
-- `Gpu`: a backend's matrix multiplies (`linear`, `linear_many`) and what it offers (`caps()`, which attention
-  kernels a head size can use);
-- `Gpu::Seq`: an op program of whole layers (linear, norm, activation, RoPE, attention and their backward passes,
-  KV appends), recorded backend-neutrally and handed to the backend to run as one submission, the residual
-  stream staying on the device in slots the CPU reads and writes between runs. Each operation is a struct of its
-  own with named slots (`Gpu::Seq::Op`, a `std::variant`), and `Gpu::Seq::reads` / `writes` give the slots it
-  reads and writes, for a backend's scheduling (Metal plans its fp16 outputs from them);
-- `Gpu::Batch`: independent multiplies and reductions, run in chunks (`chunks.h`).
+The model and the analyses reach a GPU through [backend.h](../src/backend/backend.h).
 
-The model owns GPU cache layout in `src/model/kv.h`. `GpuKV` reserves one
-region per sequence with the same start offsets for every layer. `KVBatch::reserve`
-gives prefill and generation a size hint. A transient `run_batch` pass can use
-the same fused schedule without allocating persistent K/V. The per-pass `GpuBlocks`
-and the lowering own the recording logic and scratch-slot layout. Persistent and
-scratch buffers share a `Gpu::Seq` because a submission addresses slots in a
-single sequence. A cached batch needs exclusive access even for read-only suffixes.
-Layer joins use per-block submissions and remain disallowed on fused cache passes.
+- `Gpu` provides matrix multiplies (`linear` and `linear_many`) and reports
+  device capabilities, including support for different attention head sizes.
+- `Gpu::Buffer` holds persistent device data. A pass binds it to a free slot with
+  `Gpu::Seq::bind`. A read-only binding rejects writes by recorded operations.
+- `Gpu::Seq` records operations for a submission, including normalization,
+  attention, backward operations and KV writes. Each `Gpu::Seq::Op` names the
+  slots it uses. Metal uses `Gpu::Seq::reads` and `writes` to plan FP16 outputs.
+- `Gpu::Batch` runs independent multiplies and reductions in chunks.
 
-A whole sequence's pass (forward, run_with_cache), and a KV cache's, with attention on the device is one submission,
-the final norm and unembedding included: the residual stream rotates through four slots, a layer never writing one
-that the run it is in read first (a run ends early when a hook function stops the pass or the capture slots fill),
-so a run repeated in float32 (fp16 out of range) finds what it read. Other passes run a submission per block, the
-CPU's attention or hooks in between. Suffixes (`Model::forward_after`, `run_batch` with a prefix from `prefill`) are
-a `KVBatch` pass that reads the batch and appends nothing: several segments may read one sequence's region, each
-computing only its own rows.
+The model owns GPU cache layout in [kv.h](../src/model/kv.h). `GpuKV` holds K/V buffers
+for each layer and one region-offset table for all layers. `KVBatch::reserve` gives
+prefill and generation a size hint. Each pass gets a private `Gpu::Seq` for the
+operation list, scratch buffers and capture slots. Metal retains bound buffers until
+the recording is released and pools scratch separately. A transient `run_batch`
+pass can use the same fused schedule without allocating persistent K/V.
 
-A backend implements the side in `backend_impl.h` in a folder of its own. Metal (`src/backend/metal/`) is the
-only one so far; `Gpu::create` picks the first one built that finds a device (`TFI_BACKEND` names one, or
-`none`), and with none every pass runs on the CPU. Only a backend's folder may include its GPU API's headers
-(`tools/check_layers.py` checks it), and only `src/backend/` and the CPU's linear algebra (`src/core/tensor.cpp`)
-may test the platform macros (`TFI_WITH_METAL`, `TFI_USE_ACCELERATE`): the rest asks at runtime (`Gpu::create`,
-`Gpu::any_built`). The CPU is the reference every backend is tested against: a backend passes the `gpu` group
-(`TFI_BACKEND=<name> build/tfi_tests --group gpu`), which skips its GPU tests in a build without one.
+Several `forward_after` or prefixed `run_batch` calls can read the same
+`KVBatch` concurrently. A per-batch mutex protects lazy copies between devices
+and consistency checks. Each pass pins its selected storage in `StateView` and
+runs outside that lock. Give each pass its own capture destinations. Updates,
+resizing, copying and direct access to the underlying caches require exclusive
+access. A standalone `KVCache` retains its single-caller contract.
+
+### Cached Layer Join
+
+A planned request can read existing histories at different positions or overwrite
+stored rows starting at different blocks. Each layer uses the active prefix of
+the ordered segments. That prefix controls RoPE length checks, QKV, FP16 rounding,
+attention tiles, masks, pattern captures and writeback. The GPU copies late
+residuals from `kJoin` immediately before their entry block. One uninterrupted
+cached pass records all blocks and the requested logits in a single submission.
+Hook callbacks and full capture banks can split a pass. An interrupted joined
+block finishes before a later block can reuse scratch needed for FP32 retry.
+
+A read-only request can refer to the same region repeatedly. An overwrite
+requires one writer per region and existing KV at every affected position.
+Each writer invalidates its own tail before device writes. Only successfully
+completed rows become valid. CPU fallback stages the active rows at each layer
+and writes each segment from its entry layer onward. A new position still needs
+KV from every block, so ordinary append starts at block zero.
+
+### Backend selection and verification
+
+Backends implement [backend_impl.h](../src/backend/backend_impl.h) in their own
+folders. Metal (`src/backend/metal/`) is the current implementation. `Gpu::create`
+selects a device at runtime. Set `TFI_BACKEND` to its name or `none` for CPU.
+Only a backend's folder may include its GPU API's headers. Only `src/backend/`
+and the CPU linear algebra in `src/core/tensor.cpp` may test `TFI_WITH_METAL`
+or `TFI_USE_ACCELERATE`. The layer checker enforces these boundaries.
+
+`TFI_BACKEND=<name> build/tfi_tests --group gpu` checks the backend against CPU
+results. GPU tests are skipped when a device is unavailable. The analysis group
+also exercises shared prefixes, cached joins and speculative repair on each
+available device.
 
 ## The planner and the job executor
 
