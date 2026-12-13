@@ -2603,3 +2603,132 @@ void test_interventions(const Model& m) {
     detail::set_gpu_min_rows(0);
     detail::set_gpu_min_work(0);
 }
+
+// Exercise the execution policies together. Reference passes use the same model and precision,
+// with one sequence or site at a time. Compare actual activations, cache entries and logits.
+void test_execution_requests() {
+    const Device before = device();
+    const ModelConfig cfg = tiny([](ModelConfig& c) {
+        c.n_layers = 3;
+        c.n_kv_heads = 2;
+    });
+    const Tokens t = seq(9, 723);
+    const int64_t T = std::ssize(t);
+    for (auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        const Model m = random_model(cfg, 13, format);
+        const HalfTolerance tol(m);
+        for (Device dev : {Device::Cpu, Device::Gpu}) {
+            if (dev == Device::Gpu && !m.gpu()) continue;
+            set_device(dev);
+            ActivationCache baseline;
+            const Tensor plain = m.run_with_cache(t, baseline);
+            check_close(m.forward_from(cfg.n_layers, baseline.at("blocks.2.hook_resid_post")), plain);
+
+            // Mixed starts, one baseline. Captures at early blocks must exclude segments still waiting to join.
+            detail::Job job;
+            job.items = {{1}, {3}, {6}};
+            job.baseline = &baseline;
+            job.rows = [&](int64_t, int64_t pos) { return T - pos; };
+            auto site = [](int64_t l) { return std::format("blocks.{}.hook_resid_pre", l); };
+            for (int64_t l = 0; l < cfg.n_layers; ++l) job.captures.insert(site(l));
+            auto edit = [&](int64_t row) {
+                Intervention e = Intervention::add(std::vector<float>(cfg.d_model, 0.25f));
+                e.rows = {row};
+                return e;
+            };
+            job.pass = [&](int64_t layer, int64_t pos) {
+                detail::Segment s{.start = pos, .len = T - pos,
+                                  .input = baseline.at(site(layer)).ptr() + pos * cfg.d_model};
+                s.hooks.add_intervention(site(layer), edit(0));
+                return s;
+            };
+            std::vector<Tensor> last(cfg.n_layers);
+            std::vector<ActivationCache> observed(cfg.n_layers);
+            detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
+                for (int64_t i = 0; i < b.size(); ++i) {
+                    last[b.layer(i)] = rows(out, i, i + 1);
+                    observed[b.layer(i)] = std::move(b.captured(i));
+                }
+            });
+            for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                const int64_t pos = job.items[l][0];
+                Hooks h;
+                h.add_intervention(site(l), edit(pos));
+                ActivationCache ref;
+                check_close(last[l], m.run_with_cache(t, ref, {}, &h, true));
+                CHECK(std::ssize(observed[l]) == cfg.n_layers - l);
+                for (int64_t j = l; j < cfg.n_layers; ++j)
+                    check_close(observed[l].at(site(j)), rows(ref.at(site(j)), pos, T));
+            }
+
+            // Two suffixes share a region. The batch capture precedes the local edit, the
+            // segment's store follows it. Negative/duplicate output rows keep their order.
+            KVBatch prefix = prefill(m, {seq(3, 50), seq(5, 51)}, 4);
+            const KVBatch saved = prefix;
+            const std::vector<Tokens> suffix = {seq(3, 101), seq(2, 102), seq(4, 103)};
+            BatchOptions opt;
+            opt.prefix = &prefix;
+            opt.prefix_of = {1, 0, 1};
+            opt.logits = opt.capture_rows = BatchRows::positions;
+            opt.positions = {{-1, 0, -1}, {0}, {-1, 1}};
+            opt.capture = [&](const std::string& n) { return n == site(0); };
+            std::vector<Hooks> own(suffix.size());
+            std::vector<ActivationCache> post(suffix.size());
+            for (size_t i = 0; i < suffix.size(); ++i) {
+                own[i].add_intervention(site(0), edit(-1)).add_store(opt.capture, post[i]);
+                opt.prompt_hooks.push_back(&own[i]);
+            }
+            const BatchResult result = run_batch(m, suffix, opt);
+            for (size_t i = 0; i < suffix.size(); ++i) {
+                KVCache copy = saved[opt.prefix_of[i]];
+                ActivationCache pre, after;
+                Hooks h;
+                h.add_store(opt.capture, pre).add_intervention(site(0), edit(-1)).add_store(opt.capture, after);
+                const Tensor logits = m.forward_cached(suffix[i], copy, &h);
+                check_close(post[i].at(site(0)), after.at(site(0)));
+                for (int64_t j = 0; j < std::ssize(opt.positions[i]); ++j) {
+                    int64_t r = opt.positions[i][j];
+                    if (r < 0) r += std::ssize(suffix[i]);
+                    check_close(rows(result.logits[i], j, j + 1), rows(logits, r, r + 1));
+                    check_close(rows(result.activations[i].at(site(0)), j, j + 1), rows(pre.at(site(0)), r, r + 1));
+                }
+            }
+            for (int64_t i = 0; i < prefix.size(); ++i)
+                for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                    CHECK(same_values(prefix[i].keys(l), saved[i].keys(l)));
+                    CHECK(same_values(prefix[i].values(l), saved[i].values(l)));
+                }
+
+            // Repair a speculative row in place, then replay the tail. Both replay and truncation
+            // have to agree with a fresh continuation. A copy must remember which rows are stale.
+            KVCache c;
+            m.forward_cached(t, c);
+            KVCache reference = c;
+            reference.truncate(4);
+            Hooks change;
+            change.add_intervention(site(0), edit(0));
+            const Tensor want = m.forward_cached({t[4]}, reference, &change);
+            auto input = [&](int64_t i) { return rows(baseline.at(site(0)), i, i + 1); };
+            check_close(m.rerun_cached(0, 4, input(4), c, &change), want);
+            CHECK(c.size() == T);
+            CHECK_THROWS(m.forward_cached({t[0]}, c));
+            CHECK_THROWS(m.rerun_cached(0, 6, input(6), c));
+            CHECK_THROWS(m.rerun_cached(1, 5, input(5), c));
+            CHECK_THROWS(m.rerun_final(5, rows(baseline.at("hook_final"), 5, 6), c));
+            KVCache truncated = c;
+            CHECK_THROWS(m.forward_cached({t[0]}, truncated));
+            truncated.truncate(5);
+            for (int64_t i = 5; i < T; ++i) {
+                const Tensor next = m.forward_cached({t[i]}, reference);
+                check_close(m.rerun_cached(0, i, input(i), c), next);
+                check_close(m.forward_cached({t[i]}, truncated), next);
+            }
+            for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                check_close(c.keys(l), reference.keys(l));
+                check_close(c.values(l), reference.values(l));
+            }
+            check_close(m.forward_cached({t[0]}, c), m.forward_cached({t[0]}, reference));
+        }
+    }
+    set_device(before);
+}

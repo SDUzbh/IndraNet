@@ -273,6 +273,7 @@ class KVCache {
     void put(Store& s, const Tensor& src, int64_t offset, int64_t n, int64_t at) const;
     void sync_cpu() const;              // [cpu_len_, size()) from the GPU
     void reserve_cpu(int64_t n) const;  // CPU capacity for n positions, keeping [0, cpu_len_)
+    void invalidate(int64_t pos, int64_t layer);  // before overwriting a speculative row
     void shapes(const Model& m);  // per-layer shapes, if none yet
     void check() const;  // with TFI_CHECK_KV set: the invariant, and both sides equal where both hold
 };
@@ -375,8 +376,8 @@ class Model {
     // on, `resid` (1, d_model) being its input to that block (what blocks.<layer>.hook_resid_pre sees).
     // Blocks before `layer` keep the keys and values the cache has at `pos`; later blocks get new ones
     // there. Later positions stay stored but stale. Replay them in order from that block or
-    // earlier, or truncate before continuing. Returns that position's logits, (1, vocab). Hooks see blocks layer.. and hook_final. On
-    // the GPU under forward_cached's rules for one token.
+    // earlier, or truncate before continuing. Returns that position's logits, (1, vocab).
+    // Hooks see blocks layer.. and hook_final. On the GPU under forward_cached's rules for one token.
     Tensor rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache, const Hooks* hooks = nullptr) const;
     // Internal, for speculative decoding: position `pos`'s logits, (1, vocab), from `final_out` (1, d_model),
     // what hook_final put out there, the blocks' work at pos standing: the unembedding (and final softcap)
@@ -529,8 +530,8 @@ class Model {
     void attend_into(int64_t layer, const float* q, const float* k, const float* v, int64_t T, const Hooks* hooks,
                      const detail::RowBatch* batch, float* z_out) const;
     // Blocks layer..n_layers-1 of a batched pass; returns the residual stream after the last one:
-    // every row, or with last_rows only each segment's last row, (segments, d_model). With a KV cache on
-    // the GPU (batch.state.device) and `logits`, the final norm (hook_final, every row) and the unembedding (of the
+    // every row, or with last_rows only each segment's last row, (segments, d_model). With a fused
+    // GPU submission and `logits`, the final norm (hook_final, every row) and the unembedding (of the
     // rows listed in logit_rows, in that order, or of every row without it) run in the same GPU submission, into
     // *logits, before any final softcap.
     Tensor run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows = false,

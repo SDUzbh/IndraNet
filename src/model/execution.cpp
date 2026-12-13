@@ -14,6 +14,29 @@ namespace tfi {
 
 namespace {
 
+// A contiguous segment or its selected local rows, keeping order and duplicates. Queries, keys
+// and values are heads-first. This also separates a segment's final rows or logits.
+Tensor take_rows(const Tensor& a, int64_t offset, int64_t n, const std::vector<int64_t>* pick, bool heads) {
+    const int dim = heads ? 1 : 0;
+    if (a.dim() <= dim || (heads && a.dim() != 3)) throw std::logic_error("forward: expected activation rows");
+    const int64_t outer = heads ? a.shape[0] : 1, R = a.shape[dim], count = pick ? std::ssize(*pick) : n;
+    if (offset + n > R) throw std::logic_error("forward: missing segment rows");
+    Shape shape = a.shape;
+    shape[dim] = count;
+    Tensor out = detail::tensor_to_fill(std::move(shape));
+    if (!count) return out;
+    const int64_t width = a.numel() / (outer * R);
+    for (int64_t h = 0; h < outer; ++h) {
+        const float* src = a.ptr() + (h * R + offset) * width;
+        float* dst = out.ptr() + h * count * width;
+        if (!pick) std::copy_n(src, n * width, dst);
+        else
+            for (int64_t j = 0; j < count; ++j)
+                std::copy_n(src + (*pick)[j] * width, width, dst + j * width);
+    }
+    return out;
+}
+
 bool per_row(const Intervention& e) {
     return e.length > 0 && (std::ssize(e.values) == std::ssize(e.rows) * e.length ||
                             (e.op == Intervention::Op::project && e.values.empty()));
@@ -88,23 +111,21 @@ Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vect
                 entries_.push_back({e.filter,
                                     [one, off, n, rows, write](const std::string& name, Tensor& act) {
                                         const int dim = detail::heads_first_hook(name) ? 1 : 0;
-                                        if (act.dim() <= dim || act.shape[dim] != rows)
+                                        if (act.dim() <= dim || act.shape[dim] > rows)
                                             throw std::logic_error(name + ": not the batched pass's rows");
-                                        const int64_t outer = dim ? act.shape[0] : 1;
-                                        const int64_t inner = act.numel() / (outer * rows);
-                                        Shape shape = act.shape;
-                                        shape[dim] = n;
-                                        Tensor part(shape);
-                                        for (int64_t o = 0; o < outer; ++o)
-                                            std::copy_n(act.ptr() + (o * rows + off) * inner, n * inner,
-                                                        part.ptr() + o * n * inner);
+                                        const int64_t active = act.shape[dim];
+                                        if (off >= active) return;  // this segment joins later
+                                        Tensor part = take_rows(act, off, n, nullptr, dim == 1);
+                                        const Shape shape = part.shape;
                                         one->run(name, part);
                                         if (!write) return;
                                         if (part.shape != shape)
                                             throw std::runtime_error(name + ": a hook changed the activation's shape");
+                                        const int64_t outer = dim ? act.shape[0] : 1;
+                                        const int64_t inner = act.numel() / (outer * active);
                                         for (int64_t o = 0; o < outer; ++o)
                                             std::copy_n(part.ptr() + o * n * inner, n * inner,
-                                                        act.ptr() + (o * rows + off) * inner);
+                                                        act.ptr() + (o * active + off) * inner);
                                     },
                                     !write});
             }
@@ -117,10 +138,13 @@ Hooks& Hooks::add_segments(const std::vector<const Hooks*>& per, const std::vect
 namespace detail {
 
 void Forward::layout() {
+    const bool single = kind == Kind::sequence;
     if (segments.empty()) throw std::logic_error("forward: empty pass");
     const int64_t first = segments.front().layer;
     int64_t layer = first;
     if (single && segments.size() != 1) throw std::logic_error("forward: one segment expected");
+    if (rows.state.update == StateUpdate::append && first != 0)
+        throw std::logic_error("forward: append requires every block");
     for (Segment& s : segments) {
         if (storage) {
             if (s.source < 0 || s.source >= std::ssize(caches)) throw std::out_of_range("forward: cache index");
@@ -143,15 +167,17 @@ void Forward::layout() {
         if (s.start < 0 || s.len <= 0) throw std::invalid_argument("forward: invalid segment");
         if (s.tokens && (s.layer || s.len != std::ssize(*s.tokens)))
             throw std::logic_error("forward: tokens require a layer-zero segment of the same length");
-        if (s.pick)
-            for (int64_t r : *s.pick)
-                if (r < 0 || r >= s.len)
-                    throw std::invalid_argument(std::format("forward_cached: row {} of a sequence given {} tokens",
-                                                            r, s.len));
+        if (capture && !s.captured) throw std::logic_error("forward: missing activation destination");
+        for (const auto* selection : {&s.pick, &s.capture_rows})
+            if (*selection)
+                for (int64_t r : **selection)
+                    if (r < 0 || r >= s.len)
+                        throw std::invalid_argument(std::format("forward: row {} of a segment of length {}", r, s.len));
         layer = s.layer;
         rows.add(s.start, s.len);
     }
     if (storage && layer != first) throw std::logic_error("forward: cannot join persistent cache segments");
+    if (layer != first && kind != Kind::planned) throw std::logic_error("forward: joins need a planned batch");
     if (layer != first)
         for (const Segment& s : segments) rows.join.push_back(s.layer);
     rows.fp16 = m.weight_format() == WeightFormat::fp16;
@@ -186,36 +212,13 @@ Tensor Forward::input(const Hooks* hooks) const {
     return x;
 }
 
-// A contiguous segment or its selected local rows, keeping order and duplicates. Queries, keys
-// and values are heads-first. This also separates a segment's final rows or logits.
-static Tensor take_rows(const Tensor& a, int64_t offset, int64_t n, const std::vector<int64_t>* pick, bool heads) {
-    const int dim = heads ? 1 : 0;
-    if (a.dim() <= dim || (heads && a.dim() != 3)) throw std::logic_error("forward: expected activation rows");
-    const int64_t outer = heads ? a.shape[0] : 1, R = a.shape[dim], count = pick ? std::ssize(*pick) : n;
-    if (offset + n > R) throw std::logic_error("forward: missing segment rows");
-    Shape shape = a.shape;
-    shape[dim] = count;
-    Tensor out = tensor_to_fill(std::move(shape));
-    if (!count) return out;
-    const int64_t width = a.numel() / (outer * R);
-    for (int64_t h = 0; h < outer; ++h) {
-        const float* src = a.ptr() + (h * R + offset) * width;
-        float* dst = out.ptr() + h * count * width;
-        if (!pick) std::copy_n(src, n * width, dst);
-        else
-            for (int64_t j = 0; j < count; ++j)
-                std::copy_n(src + (*pick)[j] * width, width, dst + j * width);
-    }
-    return out;
-}
-
 Tensor Forward::run() {
     layout();
     const Segment& first = segments.front();
     Hooks hooks;
     const Hooks* active = &hooks;
     std::mutex mu;  // captures may arrive from the GPU's delivery thread
-    if (single) {
+    if (kind == Kind::sequence) {
         // Plain forward uses the caller's hook functions in place. Cached steps run copies.
         if (first.tokens && shared && shared->has_positions()) hooks = shared->at_positions(first.start, first.len);
         else if (!storage) active = shared;
@@ -243,7 +246,7 @@ Tensor Forward::run() {
                 });
         };
         // Prompt captures are shared hooks, before the prompt's edits. A job observes the edited rows.
-        if (output == Output::logits) collect();
+        if (kind == Kind::prompts) collect();
         std::vector<const Hooks*> per;
         for (Segment& s : segments) {
             if (patterns) {
@@ -262,10 +265,17 @@ Tensor Forward::run() {
             per.push_back(s.hooks.empty() ? nullptr : &s.hooks);
         }
         hooks.add_segments(per, rows.offset, rows.len, rows.rows(), &rows.start);
-        if (output != Output::logits) collect();
+        if (kind == Kind::planned) collect();
     }
-    if (storage || (!single && output == Output::logits)) prepare_state(hooks);
+    if (storage || kind == Kind::prompts) prepare_state(hooks);
     Tensor x = input(active);
+    if (rows.state.device && rows.state.update == StateUpdate::overwrite) {
+        // A later hook can throw after earlier blocks have written their device slots. Even
+        // then no continuation may observe a partially repaired position as valid.
+        KVCache& c = caches[first.source];
+        c.invalidate(first.start, first.layer);
+        c.cpu_len_ = std::min(c.cpu_len_, first.start);
+    }
     Tensor out = blocks(m, first.layer, std::move(x), rows, active, output, segments);
     commit_state();
     return out;
@@ -284,10 +294,17 @@ Tensor Forward::blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& 
     // multiply shapes of the original passes, including a zero-row result with no multiply.
     Tensor fused;
     std::vector<int64_t> select;
-    const bool picked = logits && segments.front().pick.has_value();
-    if (picked && rows.gpu)
-        for (size_t i = 0; i < segments.size(); ++i)
-            for (int64_t r : segments[i].pick.value()) select.push_back(rows.offset[i] + r);
+    const bool picked = rows.gpu && logits && std::ranges::any_of(segments, [](const Segment& s) {
+        return s.pick.has_value();
+    });
+    if (picked)
+        for (size_t i = 0; i < segments.size(); ++i) {
+            const Segment& s = segments[i];
+            if (s.pick)
+                for (int64_t r : *s.pick) select.push_back(rows.offset[i] + r);
+            else
+                for (int64_t r = 0; r < s.len; ++r) select.push_back(rows.offset[i] + r);
+        }
     x = m.run_rows(layer, std::move(x), rows, hooks, prune, logits ? &fused : nullptr, picked ? &select : nullptr);
     if (output == Output::none) return {};
 
@@ -335,7 +352,7 @@ namespace {
 Tensor single_pass(const Model& m, detail::Segment s, const Hooks* hooks, bool last_only, KVCache* cache = nullptr) {
     if (last_only) s.pick = {s.len - 1};
     detail::Forward request{m, {&s, 1}, detail::Output::logits};
-    request.single = true;
+    request.kind = detail::Forward::Kind::sequence;
     request.shared = hooks;
     if (cache) request.use(*cache, s.tokens ? detail::StateUpdate::append : detail::StateUpdate::overwrite);
     return request.run();

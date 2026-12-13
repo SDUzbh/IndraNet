@@ -1,11 +1,9 @@
 #include "model/jobs.h"
 
-#include <algorithm>
-#include <format>
 #include <stdexcept>
 
 #include "backend/backend.h"
-#include "model/ops.h"
+#include "model/model_impl.h"
 #include "support/parallel.h"
 
 namespace tfi::detail {
@@ -19,7 +17,7 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
     std::vector<LayerKV> prefix;
     if (job.baseline)
         for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
-            const std::string p = std::format("blocks.{}.attn.", i);
+            const std::string p = layer_prefix(i) + "attn.";
             prefix.push_back({&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")});
         }
     parallel_for(std::ssize(plan.batches), [&](int64_t j) {
@@ -58,8 +56,8 @@ void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::f
         request.layout();
         request.rows.gpu = plan.gpu;
         std::vector<ActivationCache> g = m.gradients_rows(
-            request.input(nullptr), request.rows, [&](int64_t s, const Tensor& logits) { return dlogits(b.items[s], logits); },
-            filter);
+            request.input(nullptr), request.rows,
+            [&](int64_t s, const Tensor& logits) { return dlogits(b.items[s], logits); }, filter);
         for (size_t s = 0; s < b.items.size(); ++s) done(b.items[s], std::move(g[s]));
     }
 }

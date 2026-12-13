@@ -62,9 +62,10 @@ std::vector<int64_t> plan(const Model& m, const std::vector<Tokens>& prompts, in
 
 // Every token entry point uses the same active-segment order. The planner can take a slice
 // without copying token lists or manufacturing empty passes for the other sequences.
+template <class Configure>
 std::vector<Segment> token_segments(const std::vector<Tokens>& prompts, int64_t first, int64_t last,
                                     const std::vector<int64_t>* sources, const std::vector<const Hooks*>* own,
-                                    std::vector<Tensor>* out) {
+                                    Configure configure) {
     std::vector<Segment> segments;
     segments.reserve(last - first);
     for (int64_t i = first; i < last; ++i) {
@@ -74,8 +75,7 @@ std::vector<Segment> token_segments(const std::vector<Tokens>& prompts, int64_t 
         s.len = std::ssize(prompts[i]);
         s.source = sources ? (*sources)[i] : i;
         if (own && !own->empty() && (*own)[i]) s.hooks.extend(*(*own)[i]);
-        if (out) s.result = &(*out)[i];
-        else s.pick.emplace();  // prefill
+        configure(s, i);
     }
     return segments;
 }
@@ -118,13 +118,14 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     if (prefix_of) check_prefixes(kb, *prefix_of, n_in);
     check_hooks(*this, shared, per_sequence);
     std::vector<Tensor> out(n_in);
-    auto segments = token_segments(tokens, 0, n_in, prefix_of, per_sequence, &out);
-    if (segments.empty()) return out;
-    for (Segment& s : segments) {
-        if (pick) s.pick = (*pick)[s.tokens - tokens.data()];
+    auto segments = token_segments(tokens, 0, n_in, prefix_of, per_sequence, [&](Segment& s, int64_t i) {
+        s.result = &out[i];
+        if (pick) s.pick = (*pick)[i];
         else if (last_only) s.pick = {s.len - 1};
-    }
+    });
+    if (segments.empty()) return out;
     Forward request{*this, segments, Output::logits};
+    request.kind = Forward::Kind::prompts;
     request.shared = shared;
     request.use(kb, prefix_of ? StateUpdate::discard : StateUpdate::append);
     request.run();
@@ -133,7 +134,8 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
 
 BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const BatchOptions& opt) {
     const int64_t n = std::ssize(prompts);
-    const bool want_positions = opt.logits == BatchRows::positions || (opt.capture && opt.capture_rows == BatchRows::positions);
+    const bool want_positions = opt.logits == BatchRows::positions ||
+                                (opt.capture && opt.capture_rows == BatchRows::positions);
     if (want_positions && std::ssize(opt.positions) != n)
         throw std::invalid_argument(
             std::format("run_batch: {} position lists for {} prompts", opt.positions.size(), prompts.size()));
@@ -161,19 +163,19 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
     out.logits.resize(n);
     out.activations.resize(n);
     for (size_t b = 1; b < starts.size(); ++b) {
-        const int64_t first = starts[b - 1];
-        auto segments = token_segments(prompts, first, starts[b], opt.prefix ? &opt.prefix_of : nullptr,
-                                       &opt.prompt_hooks, &out.logits);
-        for (size_t j = 0; j < segments.size(); ++j) {
-            Segment& s = segments[j];
-            const auto* given = want_positions ? &opt.positions[first + j] : nullptr;
+        auto configure = [&](Segment& s, int64_t i) {
+            s.result = &out.logits[i];
+            const auto* given = want_positions ? &opt.positions[i] : nullptr;
             s.pick = kept(opt.logits, s.len, given);
             if (opt.capture) {
                 s.capture_rows = kept(opt.capture_rows, s.len, given);
-                s.captured = &out.activations[first + j];
+                s.captured = &out.activations[i];
             }
-        }
+        };
+        auto segments = token_segments(prompts, starts[b - 1], starts[b], opt.prefix ? &opt.prefix_of : nullptr,
+                                       &opt.prompt_hooks, configure);
         Forward request{m, segments, Output::logits};
+        request.kind = Forward::Kind::prompts;
         request.shared = opt.hooks;
         request.capture = opt.capture;
         request.patterns = patterns;
@@ -187,8 +189,10 @@ KVBatch prefill(const Model& m, const std::vector<Tokens>& prompts, int64_t max_
     KVBatch kb(std::ssize(prompts));
     const auto starts = plan(m, prompts, max_rows, false, &kb);
     for (size_t b = 1; b < starts.size(); ++b) {
-        auto segments = token_segments(prompts, starts[b - 1], starts[b], nullptr, nullptr, nullptr);
+        auto segments = token_segments(prompts, starts[b - 1], starts[b], nullptr, nullptr,
+                                       [](Segment& s, int64_t) { s.pick.emplace(); });  // no logits
         Forward request{m, segments, Output::logits};
+        request.kind = Forward::Kind::prompts;
         request.use(kb, StateUpdate::append);
         request.run();
     }

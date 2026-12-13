@@ -103,6 +103,11 @@ void KVCache::truncate(int64_t n) {
     gpu_len_ = std::min(gpu_len_, n);
 }
 
+void KVCache::invalidate(int64_t pos, int64_t layer) {
+    stale_from_ = valid_ == len_ ? layer : std::min(stale_from_, layer);
+    valid_ = pos;
+}
+
 void KVCache::shapes(const Model& m) {
     if (!k_.empty()) return;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
@@ -305,7 +310,7 @@ void Forward::prepare_device() {
         for (size_t i = 0; i < need.size(); ++i) {
             const int64_t n = need[i], hint = i < room.size() ? room[i] : 0;
             int64_t cap = hint >= n ? hint : n + std::max<int64_t>(256, n / 2);
-            if (!fresh) cap = std::max(cap, (single ? 2 : 1) * device->room(i));
+            if (!fresh) cap = std::max(cap, (kind == Kind::sequence ? 2 : 1) * device->room(i));
             starts.push_back(starts.back() + cap);
         }
         if (fresh) {
@@ -348,9 +353,10 @@ void Forward::prepare_device() {
 // Select placement before adding storage hooks. A first step with an arbitrary pattern hook
 // can still be a whole pass. Later such steps use rectangular attention on the CPU.
 void Forward::prepare_state(Hooks& hooks) {
+    const bool single = kind == Kind::sequence;
     const int64_t L = m.cfg().n_layers;
     bool pattern = false;
-    for (int64_t l = 0; l < L && !hooks.empty() && !pattern; ++l)
+    for (int64_t l = 0; single && l < L && !hooks.empty() && !pattern; ++l)
         pattern = hooks.matches_unmasked(layer_prefix(l) + "attn.hook_pattern");
     const bool fresh = single && caches.front().empty();
     rows.gpu = pattern ? nullptr : cached_pass_gpu(m, rows.rows(), fresh);
@@ -419,7 +425,7 @@ void Forward::commit_state() {
                 c.cpu_len_ = std::max(c.len_, end);
             }
             if (update == StateUpdate::append) c.len_ = end;
-            else c.stale_from_ = c.valid_ == c.len_ ? first : std::min(c.stale_from_, first);
+            else if (!rows.state.device) c.invalidate(s.start, first);
             c.valid_ = end;
         }
         c.check();

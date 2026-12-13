@@ -40,7 +40,9 @@ struct Forward {
     const Hooks* shared = nullptr;
     NameFilter capture{};
     bool patterns = false;
-    bool single = false;  // full attention pattern and single-sequence placement
+    // Independent of which outputs are requested. A planned job brings its own device.
+    enum class Kind { sequence, prompts, planned };
+    Kind kind = Kind::planned;
 
     // Persistent storage is borrowed. A CPU write stages K/V until the pass (including hooks)
     // succeeds. On the GPU the slots belong to the cache and only validity needs committing.
