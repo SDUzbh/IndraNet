@@ -92,14 +92,26 @@ nb::dict cache_to_dict(ActivationCache&& cache) {
     return d;
 }
 
-// A filter accepting exactly `names` (all hook points when names is None), checked against the model's.
-NameFilter names_filter(const Model& m, const std::optional<std::vector<std::string>>& names) {
+// One lazy lookup per Python call, shared by the filter and every prompt's dictionaries.
+// Do not retain model-specific names or Python handles between calls.
+struct HookNames {
+    const Model& model;
+    mutable std::set<std::string> known{};
+
+    void check(const std::string& name) const {
+        if (known.empty()) {
+            const auto all = model.hook_names();
+            known.insert(all.begin(), all.end());
+        }
+        if (!known.contains(name))
+            throw std::invalid_argument(std::format("no hook point named '{}' (Model.hook_names() lists them)", name));
+    }
+};
+
+// A filter accepting exactly `names` (all hook points when names is None).
+NameFilter names_filter(const HookNames& points, const std::optional<std::vector<std::string>>& names) {
     if (!names) return nullptr;
-    const std::vector<std::string> all = m.hook_names();
-    const std::set<std::string> known(all.begin(), all.end());
-    for (const auto& n : *names)
-        if (!known.contains(n))
-            throw std::invalid_argument(std::format("no hook point named '{}' (Model.hook_names() lists them)", n));
+    for (const auto& n : *names) points.check(n);
     auto wanted = std::make_shared<std::set<std::string>>(names->begin(), names->end());
     return [wanted](const std::string& n) { return wanted->count(n) > 0; };
 }
@@ -133,18 +145,14 @@ void warn_numerics(const NumericReport& r) {
 // Hooks run first, then captures, so captures see what the hooks left. The dicts must outlive the
 // hooks (they hold the references; the hooks only borrow them, so copying the hooks never touches
 // reference counts without the GIL). None when neither is given.
-std::optional<Hooks> python_hooks(const Model& m, const std::optional<nb::dict>& hooks,
+std::optional<Hooks> python_hooks(const HookNames& points, const std::optional<nb::dict>& hooks,
                                   const std::optional<nb::dict>& captures = std::nullopt) {
     if (!hooks && !captures) return std::nullopt;
     Hooks h;
-    const std::vector<std::string> all = m.hook_names();
-    const std::set<std::string> known(all.begin(), all.end());
     auto each = [&](const nb::dict& fns, const char* what, auto&& add) {
         for (auto [key, value] : fns) {
             const std::string name = nb::cast<std::string>(key);
-            if (!known.contains(name))
-                throw std::invalid_argument(
-                    std::format("no hook point named '{}' (Model.hook_names() lists them)", name));
+            points.check(name);
             if (std::string_view(what) == "hook" && nb::isinstance<Intervention>(value)) {  // made by the pass itself
                 h.add_intervention(name, nb::cast<Intervention>(value));
                 continue;
@@ -619,7 +627,7 @@ NB_MODULE(_tfi, mod) {
             "forward",
             [](const Model& m, const Tokens& tokens, std::optional<nb::dict> hooks, std::optional<nb::dict> captures,
                bool last_only) {
-                std::optional<Hooks> h = python_hooks(m, hooks, captures);
+                std::optional<Hooks> h = python_hooks({m}, hooks, captures);
                 Tensor logits;
                 {
                     nb::gil_scoped_release release;
@@ -635,7 +643,7 @@ NB_MODULE(_tfi, mod) {
             "forward_cached",
             [](const Model& m, const Tokens& tokens, KVCache& cache, std::optional<nb::dict> hooks, bool last_only,
                std::optional<nb::dict> captures) {
-                std::optional<Hooks> h = python_hooks(m, hooks, captures);
+                std::optional<Hooks> h = python_hooks({m}, hooks, captures);
                 Tensor logits;
                 {
                     nb::gil_scoped_release release;
@@ -650,8 +658,9 @@ NB_MODULE(_tfi, mod) {
             "run_with_cache",
             [](const Model& m, const Tokens& tokens, std::optional<std::vector<std::string>> names,
                std::optional<nb::dict> hooks, std::optional<nb::dict> captures, bool last_only) {
-                NameFilter filter = names_filter(m, names);
-                std::optional<Hooks> h = python_hooks(m, hooks, captures);
+                HookNames points{m};
+                NameFilter filter = names_filter(points, names);
+                std::optional<Hooks> h = python_hooks(points, hooks, captures);
                 ActivationCache cache;
                 Tensor logits;
                 {
@@ -683,7 +692,8 @@ NB_MODULE(_tfi, mod) {
                 BatchOptions o;
                 o.logits = batch_rows(logits, "logits");
                 o.capture_rows = batch_rows(rows, "rows");
-                if (names) o.capture = names_filter(m, names);
+                HookNames points{m};
+                if (names) o.capture = names_filter(points, names);
                 if (positions) o.positions = std::move(*positions);
                 o.max_rows = max_rows;
                 o.prefix = prefix;
@@ -700,7 +710,7 @@ NB_MODULE(_tfi, mod) {
                 std::optional<Hooks> h;
                 std::vector<std::optional<Hooks>> own;
                 if (nb::isinstance<nb::dict>(hooks)) {
-                    h = python_hooks(m, nb::cast<nb::dict>(hooks));
+                    h = python_hooks(points, nb::cast<nb::dict>(hooks));
                     if (h) o.hooks = &*h;
                 } else if (!hooks.is_none()) {
                     nb::list l = nb::cast<nb::list>(hooks);
@@ -709,7 +719,7 @@ NB_MODULE(_tfi, mod) {
                     own.resize(toks.size());
                     o.prompt_hooks.assign(toks.size(), nullptr);
                     for (size_t i = 0; i < toks.size(); ++i) {
-                        if (!l[i].is_none()) own[i] = python_hooks(m, nb::cast<nb::dict>(l[i]));
+                        if (!l[i].is_none()) own[i] = python_hooks(points, nb::cast<nb::dict>(l[i]));
                         if (own[i]) o.prompt_hooks[i] = &*own[i];
                     }
                 }
@@ -864,7 +874,7 @@ NB_MODULE(_tfi, mod) {
                     return r.is_none() || nb::cast<bool>(r);
                 };
             }
-            std::optional<Hooks> h = python_hooks(m, hooks, captures);
+            std::optional<Hooks> h = python_hooks({m}, hooks, captures);
             std::vector<TraceStep> steps;
             Tokens out;
             {
@@ -939,8 +949,9 @@ NB_MODULE(_tfi, mod) {
             std::vector<std::optional<Hooks>> built(n);
             std::vector<const Hooks*> ptrs(n, nullptr);
             bool any = false;
+            HookNames points{m};
             for (size_t i = 0; i < n; ++i) {
-                built[i] = python_hooks(m, hs[i], cs[i]);
+                built[i] = python_hooks(points, hs[i], cs[i]);
                 if (built[i]) {
                     ptrs[i] = &*built[i];
                     any = true;
@@ -1270,7 +1281,7 @@ NB_MODULE(_tfi, mod) {
         "metric_gradients",
         [](const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other,
            std::optional<std::vector<std::string>> names) {
-            NameFilter filter = names_filter(m, names);
+            NameFilter filter = names_filter({m}, names);
             ActivationCache grads;
             float metric;
             {

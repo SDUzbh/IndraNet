@@ -363,6 +363,24 @@ def test_kv_cache(tfi, tmp_path):
         m.forward_cached([], c)
 
 
+def test_batch_hook_names(tfi, tmp_path):
+    _, path = exported(tmp_path, n_layers=3)
+    _, small = exported(tmp_path, name="small", n_layers=1)
+    m = tfi.Model.load(str(path))
+    other = tfi.Model.load(str(small))
+    prompts = [[1, 2], [3], [4, 5]]
+    name = "blocks.2.hook_resid_post"
+    hooks = [{}, None, {name: lambda a, n: a * 0}]
+    logits, acts = m.run_batch(prompts, hooks=hooks, names=[name])
+    np.testing.assert_allclose(logits[-1], m.forward(prompts[-1], hooks=hooks[-1])[-1:], atol=1e-5)
+    assert all(name in c for c in acts)
+    # Validate even the last dictionary, with the current model's hook points.
+    with pytest.raises(ValueError, match="no hook point named 'blocks.2.hook_resid_post'"):
+        other.run_batch(prompts, hooks=hooks, names=["hook_embed"])
+    with pytest.raises(ValueError, match="no hook point named 'blocks.2.hook_resid_post'"):
+        tfi.generate_batch(other, prompts, hooks=hooks, max_new_tokens=1)
+
+
 def test_run_batch(tfi, tmp_path):
     _, path = exported(tmp_path, n_kv_heads=2)
     m = tfi.Model.load(str(path))
