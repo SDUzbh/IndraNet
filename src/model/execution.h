@@ -1,6 +1,7 @@
 // One planner batch, one prompt or one decoding step. Internal to the model layer.
 #pragma once
 
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -24,6 +25,20 @@ struct Segment {
     Tensor* result = nullptr;
     // Local rows in the requested order. Absent means all, empty means none.
     std::optional<std::vector<int64_t>> pick{}, capture_rows{};
+};
+
+// Local selections in stack order. Starts delimit each segment's rows, including empty
+// selections. The full-tensor fallback and asynchronous GPU delivery use the same stores.
+struct CaptureRows {
+    size_t entry = 0;
+    std::vector<int64_t> indices, starts{0};
+    std::span<Segment> segments;
+    std::mutex mutex;
+
+    void store(size_t i, const std::string& name, Tensor part) {
+        std::scoped_lock lock(mutex);
+        (*segments[i].captured)[name] = std::move(part);
+    }
 };
 
 // Public passes expose hook_final on all rows before selection. Internal last_logits can

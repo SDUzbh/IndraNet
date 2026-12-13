@@ -2683,11 +2683,61 @@ void test_execution_requests() {
                     check_close(observed[l].at(site(j)), rows(ref.at(site(j)), pos, T));
             }
 
+            // Each joining segment selects its own rows, including the empty selection.
+            // Multiple capture banks must preserve the active segment count of each block.
+            auto full_pass = job.pass;
+            job.pass = [&](int64_t layer, int64_t pos) {
+                auto s = full_pass(layer, pos);
+                s.capture_rows = layer == 1 ? std::vector<int64_t>{} : std::vector<int64_t>{s.len - 1, 0};
+                return s;
+            };
+            detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
+                for (int64_t i = 0; i < b.size(); ++i) {
+                    const int64_t l = b.layer(i);
+                    check_close(rows(out, i, i + 1), last[l]);
+                    CHECK(b.captured(i).size() == observed[l].size());
+                    for (const auto& [name, ref] : observed[l]) {
+                        const auto& got = b.captured(i).at(name);
+                        CHECK(got.size(0) == (l == 1 ? 0 : 2));
+                        if (l == 1) continue;
+                        check_close(rows(got, 0, 1), rows(ref, ref.size(0) - 1, ref.size(0)));
+                        check_close(rows(got, 1, 2), rows(ref, 0, 1));
+                    }
+                }
+            });
+
             // Two suffixes share a region. The batch capture precedes the local edit, the
             // segment's store follows it. Negative/duplicate output rows keep their order.
             KVBatch prefix = prefill(m, {seq(3, 50), seq(5, 51)}, 4);
             const KVBatch saved = prefix;
             const std::vector<Tokens> suffix = {seq(3, 101), seq(2, 102), seq(4, 103)};
+            // Force bank reuse with many sparse hooks. Q/K/V are heads-first, Z rows-first.
+            BatchOptions sparse;
+            sparse.prefix = &prefix;
+            sparse.prefix_of = {1, 0, 1};
+            sparse.capture = [](const std::string& n) { return !n.ends_with("hook_pattern"); };
+            const auto all = run_batch(m, suffix, sparse);
+            sparse.capture_rows = BatchRows::positions;
+            sparse.positions = {{-1, -1}, {}, {2, 0}};
+            const auto selected = run_batch(m, suffix, sparse);
+            for (size_t i = 0; i < suffix.size(); ++i) {
+                check_close(all.logits[i], selected.logits[i]);
+                for (const auto& [name, ref] : all.activations[i]) {
+                    const auto& got = selected.activations[i].at(name);
+                    const bool heads = name.ends_with("hook_q") || name.ends_with("hook_k") || name.ends_with("hook_v");
+                    const int64_t h = heads ? ref.size(0) : 1, n = std::ssize(suffix[i]);
+                    const int64_t width = ref.numel() / (n * h), kept = std::ssize(sparse.positions[i]);
+                    Shape shape = ref.shape;
+                    shape[heads ? 1 : 0] = kept;
+                    CHECK(got.shape == shape);
+                    for (int64_t j = 0; j < kept; ++j) {
+                        const int64_t r = (n + sparse.positions[i][j]) % n;
+                        for (int64_t a = 0; a < h; ++a)
+                            CHECK(std::equal(got.ptr() + (a * kept + j) * width, got.ptr() + (a * kept + j + 1) * width,
+                                             ref.ptr() + (a * n + r) * width));
+                    }
+                }
+            }
             BatchOptions opt;
             opt.prefix = &prefix;
             opt.prefix_of = {1, 0, 1};

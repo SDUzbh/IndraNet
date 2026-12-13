@@ -15,6 +15,7 @@
 
 #include "backend/backend.h"
 #include "core/buffers.h"
+#include "model/execution.h"
 #include "model/kv.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
@@ -242,6 +243,7 @@ struct GpuBlocks {
     int kbase = -1;                // a slot of each row's region start in pk / pv (several sequences' caches), or none
     bool half_prefix = false;      // pk / pv hold fp16 values (a KV cache kept in fp16)
     const Hooks* hooks = nullptr;  // the pass's hooks (GpuBlocks::at)
+    const detail::RowBatch* batch = nullptr;  // inference only, for sparse captures
     // Gradient passes: hooked and captured activations go past every layer's slots, and a hook's edit goes back
     // into the activation's own slot (at), where the backward pass reads it as the activation, as
     // run_with_gradients' cache holds it. (Their runs are float32, never repeated.)
@@ -305,9 +307,12 @@ struct GpuBlocks {
                 if (!st.edit) {  // captures one after another: one copy for them all
                     size_t next = k;
                     while (next < steps->size() && !(*steps)[next].edit) ++next;
-                    const int dst = capture_slot(n);
-                    s.copy(cur, dst, n);
-                    defer(name, dst, Shape{}, view, width, D, st.entry, (*steps)[next - 1].entry + 1);
+                    // A store or another observer sharing this capture must see all rows.
+                    if (next != k + 1 || !capture_rows(name, st.entry, cur, width, view, D)) {
+                        const int dst = capture_slot(n);
+                        s.copy(cur, dst, n);
+                        defer(name, dst, Shape{}, view, width, D, st.entry, (*steps)[next - 1].entry + 1);
+                    }
                     k = next;
                     continue;
                 }
@@ -393,6 +398,33 @@ struct GpuBlocks {
     void defer(const std::string& name, int slot, Shape shape, View view, int64_t width, int64_t D, size_t first = 0,
                size_t last = SIZE_MAX) {
         captures.push_back({name, slot, std::move(shape), view, width, D, R, first, last});
+    }
+    // Device slots are row-major even for Q/K/V. Pack only the joined segments, then
+    // transpose each segment's selected rows on delivery, preserving duplicates and order.
+    bool capture_rows(const std::string& name, size_t entry, int src, int64_t width, View view, int64_t D) {
+        if (!batch || !batch->capture) return false;
+        auto& plan = *batch->capture;
+        if (entry != plan.entry || plan.starts.size() == 1) return false;
+        const size_t active = batch->segments_at(name == "hook_final" ? m.cfg().n_layers : detail::hook_layer(name));
+        const int64_t count = plan.starts[active];
+        if (count >= R) return false;
+        const int dst = capture_slot(std::max<int64_t>(1, count * width));
+        for (int64_t i = 0; i < count;) {
+            const int64_t row = plan.indices[i];
+            int64_t n = 1;
+            while (i + n < count && plan.indices[i + n] == row + n) ++n;
+            s.copy(src, dst, n * width, row * width, i * width);
+            i += n;
+        }
+        Capture c{name, dst, {}, view, width, D, count};
+        c.deliver = [&plan, active, name, width, view, D](const float* data) {
+            for (size_t i = 0; i < active; ++i) {
+                const int64_t off = plan.starts[i], n = plan.starts[i + 1] - off;
+                plan.store(i, name, view_of(data + off * width, n, width, view, D));
+            }
+        };
+        captures.push_back(std::move(c));
+        return true;
     }
     // Runs what is recorded, then hands the captured activations to their hooks.
     // The copies are made side by side; the hooks then run in turn, a store taking its copy as it is.
@@ -987,6 +1019,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
         }
         GpuBlocks gb{*this, s, R, d};
         gb.async_captures = true;
+        gb.batch = &batch;
         // A KV cache pass is one submission for every layer, and so is a whole sequence's pass with attention on the
         // GPU (a single pass, forward()). The residual stream rotates through kResid0 to kResid3 (out_slot, below),
         // so no run overwrites a slot it read before writing it, and fp16's repeat of a run in fp32 finds its inputs

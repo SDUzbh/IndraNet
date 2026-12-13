@@ -247,7 +247,6 @@ Tensor Forward::run() {
     const Segment& first = segments.front();
     Hooks hooks;
     const Hooks* active = &hooks;
-    std::mutex mu;  // captures may arrive from the GPU's delivery thread
     if (kind == Kind::sequence) {
         // Plain forward uses the caller's hook functions in place. Cached steps run copies.
         if (first.tokens && shared && shared->has_positions()) hooks = shared->at_positions(first.start, first.len);
@@ -261,6 +260,9 @@ Tensor Forward::run() {
         if (shared) hooks.extend(*shared);
         auto collect = [&] {
             if (!capture) return;
+            rows.capture = std::make_shared<CaptureRows>();
+            rows.capture->segments = segments;
+            rows.capture->entry = hooks.entries_.size();
             hooks.add_capture(
                 [this](const std::string& name) { return !name.ends_with("hook_pattern") && capture(name); },
                 [&](const std::string& name, Tensor& a) {
@@ -269,9 +271,7 @@ Tensor Forward::run() {
                         const Segment& s = segments[i];
                         if (rows.offset[i] >= a.size(heads ? 1 : 0)) break;  // not joined yet
                         const auto* pick = s.capture_rows ? &*s.capture_rows : nullptr;
-                        Tensor part = take_rows(a, rows.offset[i], s.len, pick, heads);
-                        std::scoped_lock lock(mu);
-                        (*s.captured)[name] = std::move(part);
+                        rows.capture->store(i, name, take_rows(a, rows.offset[i], s.len, pick, heads));
                     }
                 });
         };
@@ -297,8 +297,8 @@ Tensor Forward::run() {
                     for (int64_t t = 0; t < s.len; ++t) at.push_back(s.start + t);
                 own.add_pattern_rows(
                     [this](const std::string& n) { return n.ends_with("hook_pattern") && capture(n); },
-                    std::move(at), [dest = s.captured, &mu](const std::string& n, Tensor& a) {
-                        std::scoped_lock lock(mu);
+                    std::move(at), [this, dest = s.captured](const std::string& n, Tensor& a) {
+                        std::scoped_lock lock(rows.capture->mutex);
                         (*dest)[n] = std::move(a);
                     });
             }
@@ -309,6 +309,19 @@ Tensor Forward::run() {
         if (kind == Kind::planned) collect();
     }
     if (storage || kind == Kind::prompts) prepare_state(hooks);
+    if (rows.capture && rows.gpu && std::ranges::any_of(segments, [](const Segment& s) {
+            return s.capture_rows && std::ssize(*s.capture_rows) < s.len;
+        })) {
+        auto& plan = *rows.capture;
+        for (size_t i = 0; i < segments.size(); ++i) {
+            const Segment& s = segments[i];
+            if (s.capture_rows)
+                for (int64_t r : *s.capture_rows) plan.indices.push_back(rows.offset[i] + r);
+            else
+                for (int64_t r = 0; r < s.len; ++r) plan.indices.push_back(rows.offset[i] + r);
+            plan.starts.push_back(std::ssize(plan.indices));
+        }
+    }
     Tensor x = input(active);
     if (rows.state.device && rows.state.update == StateUpdate::overwrite) {
         // A later hook can throw after earlier blocks have written their device slots. Even

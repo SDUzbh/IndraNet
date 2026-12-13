@@ -21,6 +21,7 @@ class Model;
 
 namespace detail {
 
+struct CaptureRows;
 class Gpu;     // backend/backend.h
 struct GpuKV;  // model/kv.h: a KVCache's copy on the GPU
 
@@ -135,6 +136,7 @@ struct RowBatch {
     Gpu* gpu = nullptr;
     // Exclusive end for a read-only capture pass. Zero stops after embedding. Negative runs to the output.
     int64_t stop = -1;
+    std::shared_ptr<CaptureRows> capture{};  // only the batch collector may receive packed GPU rows
     bool fp16 = false;   // fp16 multiply inputs, independent of the precision of earlier positions
     bool whole = false;  // one whole sequence, full pattern
     bool cached = false;  // one continuation, grouped-query attention and a rectangular pattern
