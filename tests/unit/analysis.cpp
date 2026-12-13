@@ -2628,6 +2628,24 @@ void test_execution_requests() {
             const Tensor plain = m.run_with_cache(t, baseline);
             check_close(m.forward_from(cfg.n_layers, baseline.at("blocks.2.hook_resid_post")), plain);
 
+            // End after the last requested block, including embedding-only and pattern-only passes.
+            // A later callback or the final norm must still see the entire sequence.
+            for (const char* point : {"hook_embed", "blocks.0.attn.hook_pattern", "blocks.1.hook_resid_post",
+                                      "hook_final"}) {
+                BatchOptions capture;
+                capture.logits = BatchRows::none;
+                capture.capture = [point](const std::string& n) { return n == point; };
+                const BatchResult result = run_batch(m, {t}, capture);
+                CHECK(result.logits[0].shape == (Shape{0, cfg.vocab_size}));
+                check_close(result.activations[0].at(point), baseline.at(point));
+                int seen = 0;
+                Hooks late;
+                late.add("blocks.2.hook_resid_post", [&](const std::string&, Tensor&) { ++seen; });
+                capture.prompt_hooks = {&late};
+                run_batch(m, {t}, capture);
+                CHECK(seen == 1);
+            }
+
             // Mixed starts, one baseline. Captures at early blocks must exclude segments still waiting to join.
             detail::Job job;
             job.items = {{1}, {3}, {6}};

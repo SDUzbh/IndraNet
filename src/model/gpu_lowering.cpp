@@ -951,7 +951,8 @@ struct GpuBlocks {
 // false) Model::block, its linear layers still on the GPU if batch.gpu is set.
 Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows,
                        Tensor* logits, const std::vector<int64_t>* logit_rows) const {
-    const int64_t L = cfg_.n_layers, d = cfg_.d_model, S = std::ssize(batch.start);
+    const int64_t L = batch.stop >= 0 ? batch.stop : cfg_.n_layers;
+    const int64_t d = cfg_.d_model, S = std::ssize(batch.start);
     const detail::GpuKV* device_kv = batch.state.device.get();
     // Each segment's last row of a (rows, d) residual stream at `src`.
     auto lasts = [&](const float* src) {
@@ -1216,6 +1217,7 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             *logits = Tensor({n_logits, cfg_.vocab_size},
                              n_logits ? std::vector<float>(lp, lp + n_logits * cfg_.vocab_size) : std::vector<float>{});
         }
+        if (batch.stop >= 0 || n_logits >= 0) return {};  // no residual readback
         if (!keep.empty()) return Tensor({S, d}, std::vector<float>(s.data(cur), s.data(cur) + S * d));
         if (last_rows) return lasts(s.data(cur));  // only what the caller reads comes back
         x = Tensor({R, d});

@@ -1,5 +1,6 @@
 #include "tfi/batch.h"
 
+#include <algorithm>
 #include <format>
 #include <stdexcept>
 
@@ -36,6 +37,21 @@ void check_prefixes(const KVBatch& batch, const std::vector<int64_t>& sources, i
     for (int64_t i : sources)
         if (i < 0 || i >= batch.size())
             throw std::invalid_argument(std::format("forward_after: prefix {} of a batch of {}", i, batch.size()));
+}
+
+// Bound a capture-only pass by its last observation. External hooks may observe later rows,
+// reject an edit, or have side effects. Prefill and other writers never take this path.
+int64_t capture_stop(const Model& m, const BatchOptions& opt) {
+    if (opt.logits != BatchRows::none || !opt.capture || (opt.hooks && !opt.hooks->empty()) ||
+        std::ranges::any_of(opt.prompt_hooks, [](const Hooks* h) { return h && !h->empty(); }))
+        return -1;
+    int64_t stop = 0;
+    for (const auto& name : m.hook_names()) {
+        if (!opt.capture(name)) continue;
+        if (name == "hook_final") return -1;
+        stop = std::max(stop, detail::hook_layer(name) + 1);
+    }
+    return stop;
 }
 
 // Local rows, before the segment has a place in the stack.
@@ -159,6 +175,7 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
     for (int64_t l = 0; opt.capture && opt.capture_rows != BatchRows::none && l < m.cfg().n_layers; ++l)
         patterns = patterns || opt.capture(detail::layer_prefix(l) + "attn.hook_pattern");
 
+    const int64_t stop = n ? capture_stop(m, opt) : -1;
     BatchResult out;
     out.logits.resize(n);
     out.activations.resize(n);
@@ -177,6 +194,7 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
         Forward request{m, segments, Output::logits};
         request.kind = Forward::Kind::prompts;
         request.shared = opt.hooks;
+        request.rows.stop = stop;
         request.capture = opt.capture;
         request.patterns = patterns;
         if (opt.prefix) request.use(*opt.prefix, StateUpdate::discard);

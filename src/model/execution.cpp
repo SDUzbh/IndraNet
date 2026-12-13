@@ -331,6 +331,20 @@ Tensor Forward::blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& 
     if (x.dim() != 2 || x.shape[1] != m.cfg().d_model || x.shape[0] != rows.rows())
         throw std::invalid_argument("forward_rows: residual must be (rows, d_model), got " + shape_str(x.shape));
 
+    if (rows.stop >= 0) {
+        if (rows.state.update != StateUpdate::discard || rows.stop > m.cfg().n_layers || !rows.join.empty())
+            throw std::logic_error("forward: invalid capture range");
+        // Skipped layers may still impose a context limit (dynamic RoPE or longrope).
+        int64_t end = 0;
+        for (const Segment& s : segments) end = std::max(end, s.start + s.len);
+        for (int64_t i = rows.stop; i < m.cfg().n_layers; ++i) {
+            const auto& c = m.layer_cfg(i);
+            if (c.rope() && c.rope_scaling) check_rope_length(c, rope_table(c), end);
+        }
+        if (rows.stop > layer) m.run_rows(layer, std::move(x), rows, hooks);
+        for (const Segment& s : segments) *s.result = Tensor({0, m.cfg().vocab_size});
+        return {};
+    }
     const bool logits = output == Output::logits;
     const bool prune = output == Output::last_logits || output == Output::none;
     // Only a fused unembedding needs a global selection. The CPU retains the individual
