@@ -2674,9 +2674,24 @@ void test_execution_requests() {
                 }
             });
             if (dev == Device::Gpu && format == WeightFormat::fp16) {
-                // Each planner batch binds the observed FP32 prefix and submits its blocks together.
+                // One wave of batches binds the observed FP32 prefix and submits its blocks together.
                 const auto batches = detail::plan_job(m, job.kind, job.items, job.rows).batches;
                 CHECK((m.half_counts() - before_job).runs == std::ssize(batches));
+
+                // Three batches on two workers keep the same prefix resident but
+                // interleave the 3 + 2 + 1 remaining blocks on the device.
+                const int threads = num_threads();
+                set_num_threads(2);
+                detail::set_patch_batch_rows(1, 1);
+                const HalfCounts before_split = m.half_counts();
+                std::vector<Tensor> split(cfg.n_layers);
+                detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
+                    for (int64_t i = 0; i < b.size(); ++i) split[b.layer(i)] = rows(out, i, i + 1);
+                });
+                detail::set_patch_batch_rows(0, 0);
+                set_num_threads(threads);
+                CHECK((m.half_counts() - before_split).runs == 6);
+                for (int64_t l = 0; l < cfg.n_layers; ++l) check_close(split[l], last[l]);
             }
             for (int64_t l = 0; l < cfg.n_layers; ++l) {
                 const int64_t pos = job.items[l][0];

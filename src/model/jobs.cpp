@@ -28,6 +28,10 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
     // in hybrid passes) continues to borrow the observations directly.
     std::once_flag upload;
     std::shared_ptr<GpuKV> observed;
+    // Residency is independent of submission width. With multiple waves of parallel
+    // batches, submit by block so concurrent batches can interleave their reads.
+    const int threads = num_threads();
+    const bool fuse = threads == 1 || std::ssize(plan.batches) <= threads;
     parallel_for(std::ssize(plan.batches), [&](int64_t j) {
         const PlanBatch& b = plan.batches[j];
         JobBatch out;
@@ -57,7 +61,7 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
                 for (const Segment& s : passes)
                     if (s.start > observed->positions()) throw std::invalid_argument("run_job: prefix exceeds baseline");
                 rows.state.device = observed;
-                rows.fused = true;  // private command stream, shared read-only K/V
+                rows.fused = fuse;
             } else rows.state.host.push_back(prefix);
         }
         if (!job.captures.empty()) request.capture = [&](const std::string& n) { return job.captures.contains(n); };

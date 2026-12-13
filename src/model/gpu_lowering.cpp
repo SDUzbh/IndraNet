@@ -1053,12 +1053,12 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
             if (single_run) {  // the layer's own slots, written before the pass (below): nothing to copy
                 gb.inv_freq = inv_freq_slot(l);
                 gb.slopes = slopes_slot(l);
-                if (!device_kv) return int64_t(0);  // (a whole sequence: no earlier positions)
+            } else gb.write_layer_inputs(l);
+            if (device_kv) {
                 gb.pk = key_slot(l);
                 gb.pv = value_slot(l);
                 return prefixed ? device_kv->positions() : int64_t(0);
             }
-            gb.write_layer_inputs(l);
             if (!prefixed) return int64_t(0);
             if (!batch.state.sources.empty())
                 throw std::logic_error("run_rows: staged GPU attention needs a shared baseline");
