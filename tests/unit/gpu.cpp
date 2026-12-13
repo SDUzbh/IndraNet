@@ -331,10 +331,9 @@ void test_gpu_attention_long() {
         m.run_with_cache(seq(T, 9), cache);
         auto lp = [](int64_t i) { return std::format("blocks.{}.", i); };
         detail::RowBatch rb;
-        for (int64_t i = 0; i < L; ++i) {
-            rb.prefix_k.push_back(&cache.at(lp(i) + "attn.hook_k"));
-            rb.prefix_v.push_back(&cache.at(lp(i) + "attn.hook_v"));
-        }
+        auto& prefix = rb.state.host.emplace_back();
+        for (int64_t i = 0; i < L; ++i)
+            prefix.push_back({&cache.at(lp(i) + "attn.hook_k"), &cache.at(lp(i) + "attn.hook_v")});
         rb.gpu = m.gpu();
         for (const auto& [s0, n] :
              std::vector<std::pair<int64_t, int64_t>>{{0, T}, {17, T - 17}, {40, 8}, {3, 21}, {33, 1}})
@@ -857,10 +856,9 @@ void test_gpu_resident(const Model& m) {
     // A whole sequence and four that start later, reading earlier keys and values from the cache (the last two of
     // one row each).
     detail::RowBatch rb;
-    for (int64_t i = 0; i < L; ++i) {
-        rb.prefix_k.push_back(&cache.at(lp(i) + "attn.hook_k"));
-        rb.prefix_v.push_back(&cache.at(lp(i) + "attn.hook_v"));
-    }
+    auto& prefix = rb.state.host.emplace_back();
+    for (int64_t i = 0; i < L; ++i)
+        prefix.push_back({&cache.at(lp(i) + "attn.hook_k"), &cache.at(lp(i) + "attn.hook_v")});
     rb.gpu = m.gpu();
     for (const auto& [s0, n] : std::vector<std::pair<int64_t, int64_t>>{{0, T}, {4, T - 4}, {2, 5}, {7, 1}, {8, 1}})
         rb.add(s0, n);
@@ -1489,10 +1487,9 @@ void test_gpu_fp16_matches_rounded(const Model& m16) {
     m16.run_with_cache(t, cache);
     auto lp = [](int64_t i) { return std::format("blocks.{}.", i); };
     detail::RowBatch b16, br;
-    for (int64_t i = 0; i < L; ++i) {
-        b16.prefix_k.push_back(&cache.at(lp(i) + "attn.hook_k"));
-        b16.prefix_v.push_back(&cache.at(lp(i) + "attn.hook_v"));
-    }
+    auto& prefix = b16.state.host.emplace_back();
+    for (int64_t i = 0; i < L; ++i)
+        prefix.push_back({&cache.at(lp(i) + "attn.hook_k"), &cache.at(lp(i) + "attn.hook_v")});
     for (const auto& [s0, n] : std::vector<std::pair<int64_t, int64_t>>{{0, T}, {4, T - 4}}) b16.add(s0, n);
     br = b16;
     b16.gpu = m16.gpu();

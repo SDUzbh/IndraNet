@@ -62,8 +62,13 @@ struct JobRunner {
                     const std::function<void(JobBatch&, const Tensor&)>& done) {
         const int64_t d = m.cfg().d_model, S = std::ssize(b.items);
         RowBatch rb;
-        rb.prefix_k.assign(job.prefix_k.begin(), job.prefix_k.end());
-        rb.prefix_v.assign(job.prefix_v.begin(), job.prefix_v.end());
+        if (job.baseline) {
+            auto& prefix = rb.state.host.emplace_back();
+            for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
+                const std::string p = std::format("blocks.{}.attn.", i);
+                prefix.push_back({&job.baseline->at(p + "hook_k"), &job.baseline->at(p + "hook_v")});
+            }
+        }
         rb.gpu = gpu;
         rb.fp16 = m.weight_format() == WeightFormat::fp16;  // fp16 weights: the GPU's multiplies take fp16 inputs
         JobBatch out;

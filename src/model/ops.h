@@ -109,39 +109,32 @@ struct PullBackOptions {
 // time per row is the same from here on, and the forward pass's activations are kept for each.
 constexpr int64_t kPullBackRows = 1024;
 
-// Rows of several sequences stacked into one (R, d) activation, so that many patched passes run
-// through the blocks together and every linear layer is one large matrix multiply
-// (Model::forward_rows). Segment s is rows [offset[s], offset[s] + len[s]) of the stack: positions
-// [start[s], start[s] + len[s]) of its sequence. Positions before start[s] are not recomputed:
-// attention takes their keys and values from prefix_k / prefix_v[layer] ((Hkv, T, D), e.g. a cached
-// run's hook_k / hook_v), which must hold what those positions would have produced.
+// Earlier positions, borrowed for one pass. Segment s reads [0, start[s]) of source(s), regardless of
+// the storage stride. A baseline has one source shared by all segments. A cache batch can use the same
+// source several times for read-only suffixes. On the device each source is a region of one GpuKV.
+struct LayerKV {
+    KVRef k, v;
+};
+enum class StateUpdate { discard, append, overwrite };
+struct StateView {
+    StateUpdate update = StateUpdate::discard;
+    std::vector<int64_t> sources;  // empty: one source, shared
+    std::vector<std::vector<LayerKV>> host;  // [source][layer], only on the CPU
+    GpuKV* device = nullptr;                // resident instead of host references
+
+    int64_t source(size_t s) const { return sources.empty() ? 0 : sources.at(s); }
+    const LayerKV& at(size_t s, int64_t layer) const { return host.at(source(s)).at(layer); }
+};
+
+// Each segment occupies [offset[s], offset[s] + len[s]) of the stacked rows. Its sequence
+// positions start at start[s]. Attention reads the earlier positions from state.
 struct RowBatch {
     std::vector<int64_t> start, len, offset;
-    std::vector<KVRef> prefix_k, prefix_v;  // per layer; unused when every start is 0
-    Gpu* gpu = nullptr;                     // if set, the blocks run on the GPU (Model::run_rows)
-    bool fp16 = false;                      // ... with fp16 multiply inputs (Gpu::linear, Gpu::Seq)
-    bool whole = false;  // one whole sequence (a single pass, Model::forward_from): hook_pattern runs as there
-    // One segment continuing a cached sequence (Model::forward_cached): hook_pattern runs on its
-    // (H, len, start + len) pattern, on the CPU.
-    bool cached = false;
-    // With `cached` and gpu: the cache's copy on the GPU, positions [0, start) in place. Then
-    // attention runs on the GPU reading them there, the new positions' keys and values are appended to
-    // it, and (without fp16) the whole pass is one GPU submission.
-    GpuKV* kv = nullptr;
-    // Several sequences (Model::forward_cached on a KVBatch): segment s's earlier keys and values, per
-    // layer, instead of the shared prefix_k / prefix_v; and (with kv) where its region starts in the
-    // GPU's buffers, which hold every sequence's positions, a region each.
-    std::vector<std::vector<KVRef>> seg_prefix_k, seg_prefix_v;
-    std::vector<int64_t> kbase;
-    // With kv: the new positions' keys and values join the GPU's copy. Not for suffixes (Model::forward_after), which
-    // only read it, several segments maybe reading one sequence's region.
-    bool append = true;
-    const KVRef& prefix_k_of(size_t s, int64_t layer) const {
-        return seg_prefix_k.empty() ? prefix_k.at(layer) : seg_prefix_k.at(s).at(layer);
-    }
-    const KVRef& prefix_v_of(size_t s, int64_t layer) const {
-        return seg_prefix_v.empty() ? prefix_v.at(layer) : seg_prefix_v.at(s).at(layer);
-    }
+    StateView state;
+    Gpu* gpu = nullptr;
+    bool fp16 = false;   // fp16 multiply inputs, independent of the precision of earlier positions
+    bool whole = false;  // one whole sequence, full pattern
+    bool cached = false; // one continuation, grouped-query attention and a rectangular pattern
     // Segments that join a batched pass (Model::run_rows) at a later layer: join[s] is the layer segment s enters
     // (non-decreasing, at least the pass's first layer), its rows in the pass's input being its residual stream
     // there. The segments not yet joined take no part in a layer: its rows are those of the segments joined by it.
@@ -165,9 +158,7 @@ struct RowBatch {
         b.start.resize(n);
         b.len.resize(n);
         b.offset.resize(n);
-        if (!b.seg_prefix_k.empty()) b.seg_prefix_k.resize(n);
-        if (!b.seg_prefix_v.empty()) b.seg_prefix_v.resize(n);
-        if (!b.kbase.empty()) b.kbase.resize(n);
+        if (!b.state.sources.empty()) b.state.sources.resize(n);
         b.join.clear();
         return b;
     }

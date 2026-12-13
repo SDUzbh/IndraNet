@@ -47,9 +47,8 @@ struct Job {
     ItemRows rows{};                            // each item's rows (JobPass::len), for the planner
     // Each item's pass, made where its batch runs (so in parallel).
     std::function<JobPass(int64_t layer, int64_t item)> pass{};
-    // Per layer, the keys and values of the positions before a pass's start ((Hkv, T, D) attn.hook_k / hook_v of
-    // the run the passes branch from); empty when every pass starts at position 0.
-    std::vector<const Tensor*> prefix_k{}, prefix_v{};
+    // Borrow the baseline's observed hook_k and hook_v for positions before each pass.
+    const ActivationCache* baseline = nullptr;
     JobOutput output = JobOutput::last_logits;
     // Activations to capture, each pass's rows of them (JobBatch::captured). Names of activations with the rows
     // first (not attn.hook_q, hook_k, hook_v or hook_pattern).

@@ -1389,7 +1389,7 @@ static void pattern_rows(int64_t layer, const std::string& name, const ModelConf
         const int64_t first = batch ? batch->start[s] : 0, n = batch ? batch->len[s] : T,
                       off = batch ? batch->offset[s] : 0, nk = first + n;
         const detail::KVRef* pk =
-            !first ? nullptr : batch->cached ? &batch->prefix_k.at(layer) : &batch->prefix_k_of(s, layer);
+            first ? &batch->state.at(s, layer).k : nullptr;
         std::optional<std::vector<detail::MaskedKeys>> masked;
         for (const Hooks::PatternRowsStep& w : want) {
             if (w.segment >= 0 && w.segment != s) continue;
@@ -1506,8 +1506,8 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
         // applied as one matrix: each key / value head's cached positions are read once, not rep times.
         // A hook on hook_pattern gets the new queries' pattern over every key, (H, T, first + T).
         const int64_t first = batch->start.at(0), nk = first + T, GR = rep * T;
-        const detail::KVRef* pk = first ? &batch->prefix_k.at(layer) : nullptr;
-        const detail::KVRef* pv = first ? &batch->prefix_v.at(layer) : nullptr;
+        const detail::KVRef* pk = first ? &batch->state.at(0, layer).k : nullptr;
+        const detail::KVRef* pv = first ? &batch->state.at(0, layer).v : nullptr;
         const bool want = hooks && hooks->matches_unmasked(pattern_name);
         const std::vector<detail::MaskedKeys> masked = masks && !want
                                                            ? detail::masked_keys(hooks, pattern_name, 0, first, T, H)
@@ -1566,8 +1566,8 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
         std::vector<float> probs;
         for (size_t s = 0; s < batch->start.size(); ++s) {
             const int64_t first = batch->start[s], n = batch->len[s], off = batch->offset[s], nk = first + n;
-            const detail::KVRef* pk = first ? &batch->prefix_k_of(s, layer) : nullptr;
-            const detail::KVRef* pv = first ? &batch->prefix_v_of(s, layer) : nullptr;
+            const detail::KVRef* pk = first ? &batch->state.at(s, layer).k : nullptr;
+            const detail::KVRef* pv = first ? &batch->state.at(s, layer).v : nullptr;
             const std::vector<detail::MaskedKeys> masked =
                 masks ? detail::masked_keys(hooks, pattern_name, static_cast<int64_t>(s), first, n, H)
                       : std::vector<detail::MaskedKeys>();
@@ -2014,14 +2014,10 @@ Tensor KVCache::read(int64_t layer, bool values) const {
 Tensor KVCache::keys(int64_t layer) const { return read(layer, false); }
 Tensor KVCache::values(int64_t layer) const { return read(layer, true); }
 
-void KVCache::prefix_refs(std::vector<detail::KVRef>& keys, std::vector<detail::KVRef>& values) const {
+void KVCache::prefix_refs(std::vector<detail::LayerKV>& layers) const {
     sync_cpu();
-    keys.clear();
-    values.clear();
-    for (int64_t l = 0; l < std::ssize(k_) && len_; ++l) {
-        keys.push_back(ref(l, false));
-        values.push_back(ref(l, true));
-    }
+    layers.reserve(k_.size());
+    for (int64_t l = 0; l < std::ssize(k_) && len_; ++l) layers.push_back({ref(l, false), ref(l, true)});
 }
 
 void KVCache::append(const std::vector<Tensor>& k, const std::vector<Tensor>& v, int64_t n) {
@@ -2104,7 +2100,7 @@ void Model::use_gpu_cache(KVCache& cache, detail::RowBatch& rb, int64_t T, int64
     cache.gpu_len_ = std::max(cache.gpu_len_, upload_to);
     rb.gpu = g;
     rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
-    rb.kv = &kv;
+    rb.state.device = &kv;
 }
 
 Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks, bool last_only) const {
@@ -2120,10 +2116,11 @@ Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* 
     cache.half_ = half;
     detail::RowBatch rb;
     rb.add(start, T);
+    rb.state.update = detail::StateUpdate::append;
     rb.cached = true;
     use_gpu_cache(cache, rb, T, start + T, start, hooks);
-    const bool on_gpu = rb.kv != nullptr;  // the new positions go to the GPU's copy only
-    if (!on_gpu && start) cache.prefix_refs(rb.prefix_k, rb.prefix_v);
+    const bool on_gpu = rb.state.device != nullptr;  // the new positions go to the GPU's copy only
+    if (!on_gpu && start) cache.prefix_refs(rb.state.host.emplace_back());
     // On the CPU: the new positions' keys and values, as the pass leaves them after any hooks, appended at the end.
     StepKV step(L, 0, hooks, half, on_gpu);
     Hooks& h = step.hooks;
@@ -2185,11 +2182,12 @@ Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& ca
     const bool half = format_ == WeightFormat::fp16;
     detail::RowBatch rb;
     rb.add(pos, 1);
+    rb.state.update = detail::StateUpdate::overwrite;
     rb.cached = true;
     // Every position on the GPU (the blocks before `layer` read their own at pos there), or every one on the CPU.
     use_gpu_cache(cache, rb, 1, cache.len_, cache.len_, hooks);
-    const bool on_gpu = rb.kv != nullptr;
-    if (!on_gpu) cache.prefix_refs(rb.prefix_k, rb.prefix_v);
+    const bool on_gpu = rb.state.device != nullptr;
+    if (!on_gpu) cache.prefix_refs(rb.state.host.emplace_back());
     StepKV step(L, layer, hooks, half, on_gpu);
     Hooks& h = step.hooks;
     Tensor logits;
@@ -2261,9 +2259,10 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
                                             "batched pass (each sequence has its own)");
     // The token lists given tokens, as the batch's segments, rows stacked in order: seq_of, the list's index;
     // cache_of, the sequence it continues.
-    std::vector<int64_t> seq_of, cache_of;
+    std::vector<int64_t> seq_of;
     detail::RowBatch rb;
-    rb.append = !prefix_of;
+    auto& cache_of = rb.state.sources;
+    if (!prefix_of) rb.state.update = detail::StateUpdate::append;
     Tokens all;
     std::vector<int64_t> positions;
     for (int64_t j = 0; j < n_in; ++j) {
@@ -2383,19 +2382,17 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
                             c.gpu_len_, start);
             }
             c.gpu_len_ = start;
-            rb.kbase.push_back(kv.base(i));
         }
         rb.gpu = g;
         rb.fp16 = format_ == WeightFormat::fp16;  // fp16 weights: fp16 multiplies on the GPU
-        rb.kv = &kv;
+        rb.state.device = &kv;
     }
-    const bool on_gpu = rb.kv != nullptr;  // the new positions go to the GPU's copy only
-    if (!on_gpu)
-        for (int64_t sg = 0; sg < S; ++sg) {  // each sequence's CPU side, up to date, as its prefix
-            rb.seg_prefix_k.emplace_back();
-            rb.seg_prefix_v.emplace_back();
-            kb.caches_[cache_of[sg]].prefix_refs(rb.seg_prefix_k.back(), rb.seg_prefix_v.back());
-        }
+    const bool on_gpu = rb.state.device != nullptr;  // the new positions go to the GPU's copy only
+    if (!on_gpu) {
+        rb.state.host.resize(static_cast<size_t>(n_seq));
+        for (int64_t i : cache_of)
+            if (rb.state.host[i].empty()) kb.caches_[i].prefix_refs(rb.state.host[i]);
+    }
     // On the CPU: the new positions' keys and values, (Hkv, R, D) per layer, after any hooks, split per sequence at the
     // end.
     StepKV step(L, 0, hooks, half, on_gpu);

@@ -557,7 +557,7 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
     for (int64_t t = 0; t < T; ++t) r.col_labels.push_back(std::to_string(t));
 
     // Sites to run, per layer. A layer without the site (e.g. mlp_out on an attention-only layer) stays NaN.
-    std::vector<const Tensor*> src(L, nullptr), start(L), prefix_k(L), prefix_v(L);
+    std::vector<const Tensor*> src(L, nullptr), start(L);
     std::vector<std::vector<int64_t>> todo(L);
     auto consider = [&](int64_t i, int64_t t) {
         const Tensor& cor = p.corrupt_cache.at(hook_name(i));
@@ -567,8 +567,6 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
     };
     for (int64_t i = 0; i < L; ++i) {
         start[i] = &p.corrupt_cache.at(lp(i) + "hook_resid_pre");
-        prefix_k[i] = &p.corrupt_cache.at(lp(i) + "attn.hook_k");
-        prefix_v[i] = &p.corrupt_cache.at(lp(i) + "attn.hook_v");
         auto it = p.clean_cache.find(hook_name(i));
         if (it == p.clean_cache.end()) continue;
         src[i] = &it->second;
@@ -594,8 +592,7 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
         p.edits.emplace_back(hook_name(i), std::move(e));
         return p;
     };
-    job.prefix_k = prefix_k;  // the corrupted run's keys and values before each pass's start
-    job.prefix_v = prefix_v;
+    job.baseline = &p.corrupt_cache;
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
         for (int64_t s = 0; s < b.size(); ++s)
             r.effect.data[b.layer(s) * T + b.item(s)] = logit_metric(logits, s, target, other) - r.corrupt_metric;
@@ -621,7 +618,7 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
     for (int64_t i = 0; i < L; ++i) r.row_labels.push_back(std::format("L{}", i));
     for (int64_t h = 0; h < H; ++h) r.col_labels.push_back(std::format("H{}", h));
 
-    std::vector<const Tensor*> src(L), start(L), prefix_k(L), prefix_v(L);
+    std::vector<const Tensor*> src(L), start(L);
     std::vector<std::vector<int64_t>> todo(L);
     // Per layer and head, the first position whose output differs between the runs: the patched pass changes
     // nothing before it, so it recomputes only positions first..pos (as a residual-stream patch at `first` does).
@@ -642,8 +639,6 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
     for (int64_t i = 0; i < L; ++i) {
         src[i] = &p.clean_cache.at(lp(i) + "attn.hook_z");  // (pos+1, H, D)
         start[i] = &p.corrupt_cache.at(lp(i) + "hook_resid_pre");
-        prefix_k[i] = &p.corrupt_cache.at(lp(i) + "attn.hook_k");
-        prefix_v[i] = &p.corrupt_cache.at(lp(i) + "attn.hook_v");
         first[i].assign(m.layer_cfg(i).n_heads, 0);
         if (!selected)
             for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) consider(i, h);
@@ -667,8 +662,7 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
         p.edits.emplace_back(lp(i) + "attn.hook_z", Intervention::set_head(h, D, std::move(values)));
         return p;
     };
-    job.prefix_k = prefix_k;  // the corrupted run's keys and values before each pass's start
-    job.prefix_v = prefix_v;
+    job.baseline = &p.corrupt_cache;
     detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
         for (int64_t s = 0; s < b.size(); ++s)
             r.effect.data[b.layer(s) * H + b.item(s)] = logit_metric(logits, s, target, other) - r.corrupt_metric;

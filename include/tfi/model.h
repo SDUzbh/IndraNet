@@ -25,6 +25,7 @@ namespace detail {
 struct RowBatch;       // internal (src/model/ops.h)
 struct GradientOptions;  // internal (src/model/ops.h)
 struct PullBackOptions;  // internal (src/model/ops.h)
+struct LayerKV;
 struct KVRef;          // internal (src/model/ops.h): earlier keys or values for attention
 struct TokenizerSlot;  // a stored tokenizer.json and, once parsed, the Tokenizer (src/model/model.cpp)
 class Gpu;             // internal (src/backend/backend.h)
@@ -260,7 +261,7 @@ class KVCache {
     detail::KVRef ref(int64_t layer, bool values) const;  // layer's CPU copy, for attention on the CPU
     // Every layer's CPU copy (brought up to date first), as a step on the CPU reads its earlier keys and values;
     // none for an empty cache.
-    void prefix_refs(std::vector<detail::KVRef>& keys, std::vector<detail::KVRef>& values) const;
+    void prefix_refs(std::vector<detail::LayerKV>& layers) const;
     Tensor read(int64_t layer, bool values) const;  // keys() or values()
     // Rows n of the CPU copy from position `at` (every head), from float32 values (fp16 ones, for an fp16 cache).
     void put(Store& s, const float* src, int64_t n, int64_t at) const;
@@ -523,7 +524,7 @@ class Model {
                      const detail::RowBatch* batch, float* z_out) const;
     // Blocks layer..n_layers-1 of a batched pass; returns the residual stream after the last one:
     // every row, or with last_rows only each segment's last row, (segments, d_model). With a KV cache on
-    // the GPU (batch.kv) and `logits`, the final norm (hook_final, every row) and the unembedding (of the
+    // the GPU (batch.state.device) and `logits`, the final norm (hook_final, every row) and the unembedding (of the
     // rows listed in logit_rows, in that order, or of every row without it) run in the same GPU submission, into
     // *logits, before any final softcap.
     Tensor run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows = false,
