@@ -85,7 +85,7 @@ inline bool heads_first_hook(const std::string& name) {
 // (placement.h: gradients_go_to_gpu); false, nothing done, otherwise. grad.cpp asks it first.
 bool gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,
                       ActivationCache& grads, const NameFilter& filter, ActivationCache* acts, const Hooks* hooks,
-                      Tensor& logits);
+                      Tensor& logits, bool last_only);
 
 // Model::pull_back on the GPU (gpu_lowering.cpp), where placement.h sends it (pull_back_gpu); false, nothing done,
 // otherwise. `scale` is per position.

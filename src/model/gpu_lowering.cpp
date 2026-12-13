@@ -1558,10 +1558,10 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
 }
 
 // run_with_gradients on the GPU (grad.cpp asks first), where a single pass of the tokens would run there: one
-// sequence through gradients_rows with the caller's hooks and every row's logits. Embeddings are made on the CPU.
+// sequence through gradients_rows with the caller's hooks and requested logits. Embeddings are made on the CPU.
 bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,
                               ActivationCache& grads, const NameFilter& filter, ActivationCache* acts,
-                              const Hooks* hooks, Tensor& logits) {
+                              const Hooks* hooks, Tensor& logits, bool last_only) {
     const int64_t T = std::ssize(tokens);
     detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T) : nullptr;
     if (!g) return false;
@@ -1576,7 +1576,7 @@ bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::f
     rb.add(0, T);
     detail::GradientOptions opt;
     opt.hooks = h;
-    opt.all_rows = true;
+    opt.all_rows = !last_only;
     std::vector<Tensor> lg;
     opt.logits = &lg;
     std::vector<ActivationCache> out =

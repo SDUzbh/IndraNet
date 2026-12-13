@@ -24,6 +24,7 @@
 #include "tfi/batch.h"
 #include "backend/chunks.h"
 #include "core/gemm.h"
+#include "model/execution.h"
 #include "model/jobs.h"
 #include "model/ops.h"
 #include "model/placement.h"
@@ -513,6 +514,13 @@ struct PatchRuns {
     PatchResult result;
 };
 
+// The two patch inputs end at the predictor. Preserve every activation but unembed only
+// that position, with the same multiply shape for exact, attribution and mixed patching.
+float patch_metric(const Model& m, const Tokens& prefix, ActivationCache& cache, NameFilter filter, int64_t target,
+                   int64_t other) {
+    return logit_metric(m.run_with_cache(prefix, cache, std::move(filter), nullptr, true), 0, target, other);
+}
+
 // The clean and corrupted runs, caching `clean_hooks` and `corrupt_hooks` (plus every layer's input
 // for the corrupted run).
 PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
@@ -521,9 +529,9 @@ PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corru
     const Tokens c(clean.begin(), clean.begin() + pos + 1), x(corrupt.begin(), corrupt.begin() + pos + 1);
     for (int64_t i = 0; i < m.cfg().n_layers; ++i) corrupt_hooks.insert(lp(i) + "hook_resid_pre");
     p.result.clean_metric =
-        logit_metric(m.run_with_cache(c, p.clean_cache, only(std::move(clean_hooks))), pos, target, other);
+        patch_metric(m, c, p.clean_cache, only(std::move(clean_hooks)), target, other);
     p.result.corrupt_metric =
-        logit_metric(m.run_with_cache(x, p.corrupt_cache, only(std::move(corrupt_hooks))), pos, target, other);
+        patch_metric(m, x, p.corrupt_cache, only(std::move(corrupt_hooks)), target, other);
     return p;
 }
 
@@ -788,21 +796,25 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     for (int64_t k : cpu_steps)
         if (k != 0) later_cpu.push_back(k);
     const int64_t gpu_job = n_gpu ? 1 : 0;
+    auto step = [&](int64_t k, ActivationCache* acts, const Hooks* hooks) {
+        return detail::gradient_pass(
+            m, x, [&](const Tensor& l) { return metric_dlogits(l, 0, target, other); }, step_grads[k], only(names),
+            acts, hooks, true);
+    };
     parallel_for(2 + gpu_job + n_cpu_jobs, [&](int64_t j) {
         if (j == 0) {
             a.runs.result.clean_metric =
-                logit_metric(m.run_with_cache(c, a.runs.clean_cache, only(clean_extra)), pos, target, other);
+                patch_metric(m, c, a.runs.clean_cache, only(clean_extra), target, other);
         } else if (j == 1) {
             if (corrupt_from_gradients) {
                 ActivationCache all;
-                a.runs.result.corrupt_metric =
-                    metric_gradients(m, x, pos, target, other, step_grads[0], only(names), &all);
+                a.runs.result.corrupt_metric = logit_metric(step(0, &all, nullptr), 0, target, other);
                 for (const auto& n : corrupt_extra)
                     if (all.contains(n)) a.runs.corrupt_cache[n] = std::move(all[n]);
             } else {
                 a.runs.result.corrupt_metric =
-                    logit_metric(m.run_with_cache(x, a.runs.corrupt_cache, only(corrupt_extra)), pos, target, other);
-                if (corrupt_on_cpu) metric_gradients(m, x, pos, target, other, step_grads[0], only(names));
+                    patch_metric(m, x, a.runs.corrupt_cache, only(corrupt_extra), target, other);
+                if (corrupt_on_cpu) step(0, nullptr, nullptr);
             }
         } else if (j < 2 + gpu_job) {
             detail::run_gradient_batches(
@@ -816,9 +828,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
         } else {
             const int64_t k = later_cpu[j - 2 - gpu_job];
             const Hooks hooks = interpolate(k);
-            m.run_with_gradients(
-                x, [&](const Tensor& logits) { return metric_dlogits(logits, pos, target, other); }, step_grads[k],
-                only(names), nullptr, &hooks);
+            step(k, nullptr, &hooks);
         }
     });
     a.grads = std::move(step_grads[0]);

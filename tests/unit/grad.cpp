@@ -123,6 +123,16 @@ void test_mixed_patching(const Model& m) {
     Tokens corrupt = clean;
     corrupt[3] = (corrupt[3] + 7) % m.cfg().vocab_size;
     const int64_t pos = 6;
+    // Patch inputs end at the predictor, even when the original prompt has a suffix.
+    // Check both a logit difference and a full-vocabulary log probability.
+    for (int64_t other : {2, -1}) {
+        const PatchResult heads = patch_heads(m, clean, corrupt, pos, 1, other);
+        for (const Tokens* input : std::initializer_list<const Tokens*>{&clean, &corrupt}) {
+            const float metric = input == &clean ? heads.clean_metric : heads.corrupt_metric;
+            const Tokens prefix(input->begin(), input->begin() + pos + 1);
+            CHECK(metric == logit_metric(m.forward(prefix, nullptr, true), 0, 1, other));
+        }
+    }
     for (const std::string site : {"resid_pre", "attn_out", "mlp_out"}) {
         const PatchResult atp = attribution_patch_residual(m, clean, corrupt, site, pos, 1, 2, 2);
         const PatchResult exact = patch_residual(m, clean, corrupt, site, pos, 1, 2);

@@ -9,6 +9,7 @@
 #include <format>
 #include <stdexcept>
 
+#include "model/execution.h"
 #include "model/model_impl.h"
 #include "model/ops.h"
 #include "model/placement.h"
@@ -336,22 +337,36 @@ struct Backward {
 Tensor Model::run_with_gradients(const Tokens& tokens, const std::function<Tensor(const Tensor& logits)>& dlogits_fn,
                                  ActivationCache& grads, NameFilter filter, ActivationCache* acts,
                                  const Hooks* hooks) const {
-    if (Tensor logits; detail::gradients_on_gpu(*this, tokens, dlogits_fn, grads, filter, acts, hooks, logits))
+    return detail::gradient_pass(*this, tokens, dlogits_fn, grads, filter, acts, hooks, false);
+}
+
+Tensor detail::gradient_pass(const Model& m, const Tokens& tokens,
+                             const std::function<Tensor(const Tensor&)>& dlogits_fn, ActivationCache& grads,
+                             const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, bool last_only) {
+    if (Tensor logits; gradients_on_gpu(m, tokens, dlogits_fn, grads, filter, acts, hooks, logits, last_only))
         return logits;
     ActivationCache cache;
-    Tensor logits = run_with_cache(tokens, cache, nullptr, hooks);
+    Tensor logits = m.run_with_cache(tokens, cache, nullptr, hooks, last_only);
     Tensor dl = dlogits_fn(logits);
-    detail::final_softcap_grad_(cfg_, logits, dl);
+    const ModelConfig& cfg = m.cfg();
+    final_softcap_grad_(cfg, logits, dl);
     grads.clear();
-    const Backward bw{*this, cache, grads, filter};
-    Tensor g = matmul(dl, unembed());  // d hook_final
+    const Backward bw{m, cache, grads, filter};
+    Tensor g = matmul(dl, m.unembed());
+    if (last_only && tokens.size() > 1) {
+        // Only the last predictor seeds the backward pass. Earlier residuals can still
+        // receive gradients through attention, so keep their rows in the block program.
+        Tensor all({std::ssize(tokens), cfg.d_model}, 0.f);
+        std::copy_n(g.ptr(), cfg.d_model, all.ptr() + (tokens.size() - 1) * cfg.d_model);
+        g = std::move(all);
+    }
     bw.report("hook_final", g);
-    const int64_t L = cfg_.n_layers;
-    if (!cfg_.post_norm())
-        g = norm_backward(*this, "ln_final", cfg_, cache.at(layer_prefix(L - 1) + "hook_resid_post"), g);
+    const int64_t L = cfg.n_layers;
+    if (!cfg.post_norm())
+        g = norm_backward(m, "ln_final", cfg, cache.at(layer_prefix(L - 1) + "hook_resid_post"), g);
     for (int64_t i = L - 1; i >= 0; --i) g = bw.block(i, g);
-    bw.report("hook_embed", g);  // resid_pre of block 0 = embed (+ pos_embed)
-    if (cfg_.embedding_positional()) bw.report("hook_pos_embed", g);
+    bw.report("hook_embed", g);
+    if (cfg.embedding_positional()) bw.report("hook_pos_embed", g);
     if (acts) *acts = std::move(cache);
     return logits;
 }
