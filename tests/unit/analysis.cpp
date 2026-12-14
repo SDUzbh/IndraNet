@@ -2664,15 +2664,22 @@ void test_execution_requests() {
                 s.hooks.add_intervention(site(layer), edit(0));
                 return s;
             };
-            std::vector<Tensor> last(cfg.n_layers);
-            std::vector<ActivationCache> observed(cfg.n_layers);
+            // One item per layer. Parallel callbacks fill distinct slots and all
+            // assertions run after run_job joins, since CHECK shares counters.
+            struct LayerResult {
+                Tensor logits;
+                ActivationCache captures;
+            };
+            auto collect = [&] {
+                std::vector<LayerResult> results(cfg.n_layers);
+                detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
+                    for (int64_t i = 0; i < b.size(); ++i)
+                        results[b.layer(i)] = {rows(out, i, i + 1), std::move(b.captured(i))};
+                });
+                return results;
+            };
             const HalfCounts before_job = m.half_counts();
-            detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
-                for (int64_t i = 0; i < b.size(); ++i) {
-                    last[b.layer(i)] = rows(out, i, i + 1);
-                    observed[b.layer(i)] = std::move(b.captured(i));
-                }
-            });
+            const auto full = collect();
             if (dev == Device::Gpu && format == WeightFormat::fp16) {
                 // One wave of batches binds the observed FP32 prefix and submits its blocks together.
                 const auto batches = detail::plan_job(m, job.kind, job.items, job.rows).batches;
@@ -2684,24 +2691,21 @@ void test_execution_requests() {
                 set_num_threads(2);
                 detail::set_patch_batch_rows(1, 1);
                 const HalfCounts before_split = m.half_counts();
-                std::vector<Tensor> split(cfg.n_layers);
-                detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
-                    for (int64_t i = 0; i < b.size(); ++i) split[b.layer(i)] = rows(out, i, i + 1);
-                });
+                const auto split = collect();
                 detail::set_patch_batch_rows(0, 0);
                 set_num_threads(threads);
                 CHECK((m.half_counts() - before_split).runs == 6);
-                for (int64_t l = 0; l < cfg.n_layers; ++l) check_close(split[l], last[l]);
+                for (int64_t l = 0; l < cfg.n_layers; ++l) check_close(split[l].logits, full[l].logits);
             }
             for (int64_t l = 0; l < cfg.n_layers; ++l) {
                 const int64_t pos = job.items[l][0];
                 Hooks h;
                 h.add_intervention(site(l), edit(pos));
                 ActivationCache ref;
-                check_close(last[l], m.run_with_cache(t, ref, {}, &h, true));
-                CHECK(std::ssize(observed[l]) == cfg.n_layers - l);
+                check_close(full[l].logits, m.run_with_cache(t, ref, {}, &h, true));
+                CHECK(std::ssize(full[l].captures) == cfg.n_layers - l);
                 for (int64_t j = l; j < cfg.n_layers; ++j)
-                    check_close(observed[l].at(site(j)), rows(ref.at(site(j)), pos, T));
+                    check_close(full[l].captures.at(site(j)), rows(ref.at(site(j)), pos, T));
             }
 
             // Each joining segment selects its own rows, including the empty selection.
@@ -2712,20 +2716,18 @@ void test_execution_requests() {
                 s.capture_rows = layer == 1 ? std::vector<int64_t>{} : std::vector<int64_t>{s.len - 1, 0};
                 return s;
             };
-            detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& out) {
-                for (int64_t i = 0; i < b.size(); ++i) {
-                    const int64_t l = b.layer(i);
-                    check_close(rows(out, i, i + 1), last[l]);
-                    CHECK(b.captured(i).size() == observed[l].size());
-                    for (const auto& [name, ref] : observed[l]) {
-                        const auto& got = b.captured(i).at(name);
-                        CHECK(got.size(0) == (l == 1 ? 0 : 2));
-                        if (l == 1) continue;
-                        check_close(rows(got, 0, 1), rows(ref, ref.size(0) - 1, ref.size(0)));
-                        check_close(rows(got, 1, 2), rows(ref, 0, 1));
-                    }
+            const auto picked = collect();
+            for (int64_t l = 0; l < cfg.n_layers; ++l) {
+                check_close(picked[l].logits, full[l].logits);
+                CHECK(picked[l].captures.size() == full[l].captures.size());
+                for (const auto& [name, ref] : full[l].captures) {
+                    const auto& got = picked[l].captures.at(name);
+                    CHECK(got.size(0) == (l == 1 ? 0 : 2));
+                    if (l == 1) continue;
+                    check_close(rows(got, 0, 1), rows(ref, ref.size(0) - 1, ref.size(0)));
+                    check_close(rows(got, 1, 2), rows(ref, 0, 1));
                 }
-            });
+            }
 
             if (dev == Device::Gpu) {
                 // Refuse a prefix outside the observation before a device read. A bad
