@@ -60,7 +60,9 @@ python -m pip install -e "python[dev]"
 python -m pytest
 ```
 
-Pytest collects tests from `python/tests` and `examples`. The golden tests build
+Pytest collects tests from `python/tests`, `examples` and `algo/tests`. The
+[commitment tests](../algo/tests/test_commit.py) check the search against full
+curves and uncached transfers without using private panels. The golden tests build
 the engine and CLI with make. The bindings tests run `make python` using the
 active interpreter and skip if CMake or nanobind is missing. The Hugging Face
 comparisons skip cases that require unavailable packages or model classes.
