@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from algo.commit import CommitProbe, _search, from_counts, paired, squares
+from algo.commit import CommitProbe, _search, from_counts, paired, projected_transfer, squares, transfer_curve
 
 
 def test_first_need_not_be_sustained():
@@ -128,9 +128,12 @@ def test_prefix_batch_matches_uncached_patch(tmp_path):
     prompts, states = zip(*sequences.values())
     targets = list(sequences)
     probe = CommitProbe(model, prompts, targets)
+    matrices = {name: np.stack([row[name].ravel() for row in probe.states]) for name in probe.names}
+    cached = CommitProbe.from_cache(model, probe.prefix, probe.last, targets, targets, matrices)
     pairs = {axis: [(i, i ^ bit) for i in range(4)] for axis, bit in (("op", 1), ("content", 2))}
     full = probe.find(pairs, full=True, batch_rows=9)
     fast = probe.find(pairs, batch_rows=7)
+    assert cached.find(pairs, batch_rows=7) == fast
     for axis, directions in pairs.items():
         counts = []
         for name in probe.names:
@@ -142,3 +145,31 @@ def test_prefix_batch_matches_uncached_patch(tmp_path):
             counts.append(wins)
         assert full[axis]["counts"] == counts
         assert fast[axis]["first"] == from_counts(counts, 4)["first"]
+
+    # Research archives also need the actual logits, including repeated recipients,
+    # and can replay just a suffix of blocks using altered donor residuals.
+    recipients = [3, 0, 3]
+    donors = [2, 3, 1]
+    blocks = range(2, model.n_layers)
+    edited = {probe.names[b]: matrices[probe.names[b]] * 0.75 for b in blocks}
+    curve = transfer_curve(model, probe.prefix, [probe.last[i] for i in recipients], edited, donors,
+                           np.vstack, blocks=blocks, prefix_of=recipients)
+    for j, b in enumerate(blocks):
+        name = probe.names[b]
+        for i, (dst, src) in enumerate(zip(recipients, donors)):
+            edit = tfi.Intervention("set", edited[name][src], rows=[-1])
+            z = model.forward(prompts[dst], hooks={name: edit})[-1]
+            np.testing.assert_allclose(curve[j, i], z, rtol=1e-4, atol=1e-5)
+
+    # Fold-specific projections update only selected rows and preserve their order.
+    rows = [3, 1]
+    name = probe.names[1]
+    sources = matrices[name][[1, 0, 3, 2]]
+    eye = np.eye(model.d_model, dtype=np.float32)
+    for basis, complement in ((eye, False), (eye[:, :5].copy(), True)):
+        projected = projected_transfer(model, probe.prefix, probe.last, name, sources, rows, basis,
+                                       complement=complement)
+        for j, dst in enumerate(rows):
+            edit = tfi.Intervention.project(basis, targets=sources[dst], rows=[-1], complement=complement)
+            z = model.forward(prompts[dst], hooks={name: edit})[-1]
+            np.testing.assert_allclose(projected[j], z, rtol=1e-4, atol=1e-5)

@@ -77,6 +77,14 @@ with one predictor sequence and next-token ID per example and a list of
 `(recipient, donor)` indices per contrast. For saved per-block switch counts,
 `from_counts(counts, eligible)` returns both crossings without running a model.
 
+If a study already has a prefix cache and clean predictions, reuse them with
+`CommitProbe.from_cache(model, prefix, last, targets, winners, states)`.
+Supply one final token per row in `last` and one matrix of predictor states
+per post-block hook in `states`. Call `probe.find(contrasts)` for the first
+crossings. Use `transfer_curve` to retain a custom logit readout at each block
+for every pair, including controls. For subspace studies, `projected_transfer`
+keeps the same projection arithmetic for the identity basis and narrower bases.
+
 Use multiple independent examples for task-level estimates. The result
 measures transfer of a next-token preference. It cannot locate the first
 internal computation or establish that a complete answer will transfer.
