@@ -7,57 +7,59 @@
 Models built in PyTorch with the [indranet package](../python/README.md) are exported in one file:
 
 ```python
-from indranet import DecoderLM, ModelConfig
+from indranet import DecoderLM
 from indranet.export import export_model
 
-model = DecoderLM.from_preset("attn_only_2l")   # or any config; see python/README.md
-...                                             # train it
-export_model(model, "model.safetensors")        # FP32 weights + config in one file
-export_model(model, "model.safetensors", dtype="float16")  # weight matrices in fp16: half the file
-export_model(model, "model.safetensors", dtype="bfloat16") # ... or in bf16
+model = DecoderLM.from_preset("attn_only_2l").eval()
+export_model(model, "model.safetensors")                       # FP32
+export_model(model, "model-f16.safetensors", dtype="float16")
+export_model(model, "model-bf16.safetensors", dtype="bfloat16")
 ```
 
-An fp16 file holds the same values `indra --fp16` would round a float32 file to; with `--fp16` it
-loads them as they are. A bf16 file (also the usual format of published checkpoints) loads as
-float32 exactly, or with `--fp16` converted to fp16: exactly, except values under about 7.6e-6 and
-weights with values beyond fp16's range, which stay float32. bf16 has fp32's range but fewer
-significant bits than fp16 (8 against 11).
+The example exports an untrained model in three formats. File format and
+execution precision are separate choices. The default loader widens FP16
+and BF16 values to float32. Widening preserves the stored values but cannot
+recover precision lost at export. Use `--fp16`, `WeightFormat::fp16` or
+`tfi.Model.load(path, fp16=True)` to request FP16 weights in memory.
+Loading BF16 in that mode converts it to FP16. Very small values can round
+and out-of-range matrices stay in float32. Norm scales and biases remain float32.
 
-With fp16 weights the CPU still computes in float32: a model gives, bit for bit, what float32 weights
-holding the same rounded values give. On the GPU its matrix multiplies take fp16 inputs (the
-activations rounded to fp16, sums in float32), several times faster, with errors around 1e-3
-relative, and so does attention (queries, keys, values and attention weights in fp16), except when
-the attention pattern is captured or gradients are taken. Gradient passes multiply in float32, but for fitting a
-Jacobian lens ([methods.md](methods.md#jacobian-lens)). A run with a value beyond fp16's range is
-repeated with float32 inputs. Weights in float32 always multiply in float32.
-
-Those fallbacks don't change results, but they take longer. Every `indra` command ends with a note when some
-of its GPU runs fell back, and advises `--fp32` when most did. From code, `HalfWatch` (C++) counts them for
-one computation, and `Model.half_counts` (Python) since the model was loaded.
+The CPU computes in float32. With FP16 weights, eligible GPU operations
+round inputs to FP16 and accumulate matrix products in float32. Ordinary
+activation gradients use float32 multiplies. [Jacobian lens fitting](methods.md#jacobian-lens)
+has its own precision controls. An overflowing GPU run retries in float32.
+This adds work and can change rounding. The CLI reports these retries.
+In C++, use `HalfWatch` to measure a computation. In Python, subtract the
+before and after values of `m.half_counts`, a cumulative pair of run and
+fallback counts.
 
 The KV cache of an fp16 model holds its keys and values in fp16 too. A value beyond fp16's range
 (above 65,504 in size) can't be kept: it is cut off to ±65,504, which can change the output by far
 more than rounding. Ordinary models rarely get there, but models without norms, models with outlier
 activations, or a hook scaling `hook_k` or `hook_v` can. `KVCache::clamped()` (Python:
 `KVCache.clamped`) counts the values at that limit. `indra generate` prints a warning when it isn't
-0, and Python's `generate` and `generate_batch` give a `RuntimeWarning`. `--fp32` keeps them exact.
+0, and Python's `generate` and `generate_batch` give a `RuntimeWarning`.
+Use `--fp32` for float32 cache storage. Exact patch jobs use the observed
+float32 K/V from the baseline even when the model uses FP16 weights.
 
-The engine memory-maps model files. Some matrices are used in place, with no copy, the GPU
-included: those stored in the type the engine keeps them in (F16 with `--fp16`, F32 otherwise) and
-starting on a page boundary, as files from the Hugging Face converter do. Loading then reads
-nothing ahead of time, and the weights take no memory of the process's own, since they're shared
-with the system's file cache. Other matrices (bf16, or stored in the other type) are converted as
-they're read, as before. So for a converted model, `--dtype float16` gives the fastest and leanest
-`--fp16` runs.
+The engine memory-maps model files. A page-aligned matrix in the requested
+type can be used directly, including by Metal. The Hugging Face converter
+aligns matrices on 16 KiB boundaries. For FP16 inference, matching
+`--dtype float16` at conversion with `--fp16` at load avoids conversion of
+those matrices. BF16 matrices require conversion. Memory-mapped pages still
+contribute to resident memory as the model reads them.
 
 ## Converting Hugging Face checkpoints
 
-Convert a pretrained Hugging Face checkpoint (Llama 1–3.x, Mistral, Qwen2/3, Phi-3/3.5/4-mini,
-Gemma 1/2/3, GPT-2, Pythia) with the independent converter in [python/indranet_hf](../python/indranet_hf/README.md),
-which needs only numpy:
+Check the converter's [supported model types](../python/indranet_hf/README.md#supported-models)
+against `model_type` in the checkpoint's `config.json`. Local conversion
+needs NumPy with `python/` on the import path. Hub downloads also need
+`huggingface_hub`. From the repository root, the following commands use a local folder.
 
 ```bash
-python -m indranet_hf path/to/checkpoint model.safetensors    # or a Hub repo id
+PYTHONPATH=python python -m indranet_hf path/to/checkpoint --config-only
+PYTHONPATH=python python -m indranet_hf path/to/checkpoint model.safetensors
+build/indra info model.safetensors
 ```
 
 ## Text input
@@ -65,9 +67,10 @@ python -m indranet_hf path/to/checkpoint model.safetensors    # or a Hub repo id
 Tokens are ids: `--tokens 5,17,3`, or `--repeat-random L` for a random segment repeated twice. Or
 pass `--text "..."` (`--clean-text` / `--corrupt-text` for `patch`):
 
-- **Converted Hugging Face models:** the text goes through the model's own tokenizer, which the
-  converter stores in the file. The ids are those of Hugging Face's `tokenizers`, BOS included
-  (leave it out with `--no-special-tokens`). `indra tokenize model --text "..."` shows them.
+- **Converted files with a tokenizer** use the stored pipeline. Its
+  post-processor determines which special tokens are inserted. Use
+  `--no-special-tokens` or `m.tokenize(text, False)` to skip insertion.
+  Inspect IDs with `build/indra tokenize model.safetensors --text "Hello"`.
 - **indranet models exported with a vocabulary** (`export_model(model, path, vocab=[...])`): each
   step takes the longest matching vocabulary entry.
 
@@ -81,9 +84,12 @@ The engine's tokenizer reads `tokenizer.json`, and implements what these models 
 - added and special tokens;
 - the template, ByteLevel, Roberta and Bert post-processors.
 
-Other parts (Unigram or WordPiece models, NFKC) are refused by name. The converter then stores only
-the vocabulary, and `--text` falls back to longest match. Its Unicode data is version 13.0, so text
-with characters assigned later may split differently from Hugging Face.
+For unsupported tokenizers (including Unigram, WordPiece and NFKC), the
+converter warns and omits the tokenizer. If it can still store a vocabulary,
+`--text` uses longest match. Check `m.has_tokenizer` and `m.vocab` in Python.
+With neither, or with `--no-vocab`, pass token IDs. Use IDs also when exact
+tokenization matters and the source tokenizer uses unsupported features.
+The engine's Unicode data is version 13.0, so newer characters can split differently.
 
 Decoding (`generate`'s output, `Model::decode`) is worked out from the same pipeline: byte-level
 tokens become their bytes, SentencePiece-style tokens get their spaces and `<0xNN>` bytes back, and

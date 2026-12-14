@@ -3,27 +3,33 @@
 `indranet` is IndraNet's Python side. It builds and trains the decoder-only transformers that the
 [`indra` command line and the tfi engine](../README.md) take apart, and exports them for it. Every
 architecture choice comes from one config, and every interesting activation passes through a named
-hook point. The C++ engine reproduces the same hook names, so a result found in one carries over
-to the other.
+hook point. The [compiled `tfi` bindings](../docs/api.md) use the same names
+for built-in components. The two Python packages have separate installs.
 
 ```bash
-pip install -e "python[dev]"      # from the repository root
+python -m pip install -e "python[dev]"  # repository root, PyTorch models and test dependencies
+make python PYTHON=python               # optional in-place tfi build for the binding tests
 ```
 
 ```python
+import torch
 from indranet import DecoderLM, ModelConfig
 
-model = DecoderLM(ModelConfig())                       # defaults: small Llama-style model
-model = DecoderLM.from_preset("gpt2", n_layers=6)      # preset + overrides
-model = DecoderLM(ModelConfig(
-    vocab_size=8000, d_model=256, n_layers=4, n_heads=8, n_kv_heads=2,
-    norm="layernorm", positional="alibi", mlp="mlp", activation="relu2",
-    layer_overrides={0: {"mlp": "none"}},              # layer 0 is attention-only
-))
-
-out = model(tokens, targets=targets)                   # LMOutput(logits, loss, kv_cache)
-text = model.generate(prompt, max_new_tokens=50, temperature=0.8, top_p=0.9)
+model = DecoderLM.from_preset("tiny", n_kv_heads=2).eval()
+sequence = torch.tensor([[5, 17, 3, 5, 17, 3]])
+tokens, targets = sequence[:, :-1], sequence[:, 1:]
+out = model(tokens, targets=targets, use_cache=True)
+assert out.logits.shape == (1, 5, model.cfg.vocab_size)
+assert len(out.kv_cache) == model.cfg.n_layers
+continued = model.generate(tokens, max_new_tokens=3, temperature=0)
+assert continued.shape == (1, 8)
 ```
+
+`DecoderLM.forward` takes integer tensors shaped `(batch, time)`. Supply
+next-token targets already shifted as above. A target of `-100` excludes a
+position from the loss. `DecoderLM.generate` returns the prompt followed by
+the new IDs. Its default temperature is 1.0. The engine's `tfi.generate`
+defaults to greedy decoding and returns only new IDs.
 
 ## What you can configure
 
@@ -33,16 +39,19 @@ text = model.generate(prompt, max_new_tokens=50, temperature=0.8, top_p=0.9)
 | Positions | `positional` | `rope` / `alibi` / `learned` / `sinusoidal` / `none` (NoPE); `rope_theta`, `rope_fraction` (partial rotary) |
 | | `rope_scaling` | None, or Hugging Face's RoPE scaling: `{"type": "linear" / "dynamic" / "llama3" / "yarn" / "longrope", ...}` (keys in `indranet.config.ROPE_SCALING`) |
 | Attention | `n_kv_heads`, `d_head` | MHA (None), GQA (k), MQA (1); head size independent of `d_model` |
-| | `qk_norm`, `sliding_window`, `attn_logit_softcap`, `attn_scale` | |
+| | `qk_norm`, `sliding_window`, `attn_logit_softcap`, `attn_scale`, `use_sdpa` | Optional per-head normalization, local attention, score cap, scale and fused attention |
 | MLP | `mlp`, `activation`, `d_mlp` | `swiglu` / `geglu` / `glu` / `mlp` / `none`; `gelu`, `gelu_tanh`, `relu`, `relu2`, `silu`, `tanh` |
 | Block | `parallel_residual`, `bias`, `dropout`, `attn_dropout` | `bias`: `False` / `True` / the parts that have biases, from `qkv`, `o`, `mlp`, `norm` (LayerNorm), e.g. `["qkv"]` as Qwen2 |
-| Model | `tie_embeddings`, `embed_scale`, `final_logit_softcap`, `init_std`, `scale_residual_init` | |
+| Model | `tie_embeddings`, `embed_scale`, `final_logit_softcap`, `init_std`, `scale_residual_init` | Weight tying, input scaling, output cap and initialization |
 | Per layer | `layer_overrides={i: {...}}` | any per-layer field, e.g. alternating sliding-window/global attention |
 
 Presets: `llama`, `gpt2`, `vanilla` (original post-LN Transformer), `gemma2`,
 `attn_only_2l`, `gelu_2l` (small interpretability models), `tiny`.
 
 Configs validate on creation and round-trip through JSON (`cfg.save(path)`, `ModelConfig.load(path)`).
+For example, `DecoderLM(ModelConfig(layer_overrides={0: {"mlp": "none"}}))`
+makes the first layer attention-only. See [config.py](indranet/config.py)
+for dimensions, defaults and the fields that may vary by layer.
 
 `rope_scaling` uses transformers' formulas, so a converted Llama 3.1, Phi-3.5 or Gemma 3 computes
 what it does there. Two types change their frequencies once a sequence is longer than
@@ -67,7 +76,7 @@ class ScaleNorm(nn.Module):
     def forward(self, x):
         return self.g * x / x.norm(dim=-1, keepdim=True).clamp(min=1e-5)
 
-model = DecoderLM(ModelConfig(norm="scalenorm"))
+custom = DecoderLM.from_preset("tiny", norm="scalenorm")
 ```
 
 Registries and factory signatures: `norm(dim, cfg)`, `activation()`, `mlp(cfg)` (return `None` for
@@ -76,7 +85,8 @@ no MLP), `attention(cfg, layer_idx)`, `positional(cfg)` (subclass `EmbeddingPosi
 
 ## Hooks
 
-Every interesting activation passes through a named `HookPoint`; `model.hook_names()` lists them.
+`model.hook_names()` lists the available `HookPoint` names. The following
+examples use the `tiny` model and tokens from the first example.
 
 ```python
 out, cache = model.run_with_cache(tokens)                        # all activations
@@ -84,30 +94,42 @@ cache["blocks.1.attn.hook_pattern"]                              # (B, H, T, T)
 cache["blocks.0.hook_mlp_in"], cache["blocks.0.hook_mlp_out"]    # transcoder training pairs
 
 def zero_head_3(z, name):                                        # z: (B, T, H, D)
-    z = z.clone(); z[:, :, 3] = 0; return z
+    z = z.clone()
+    z[:, :, 3] = 0
+    return z
 
 with model.hooks({"blocks.1.attn.hook_z": zero_head_3}):         # temporary intervention
     ablated = model(tokens).logits
 ```
 
-Per block: `hook_resid_pre`, `hook_attn_in`, `hook_attn_out`, `hook_resid_mid`, `hook_mlp_in`,
-`hook_mlp_out`, `hook_resid_post`; in attention: `hook_q`, `hook_k`, `hook_v` (after qk-norm and
-RoPE), `hook_pattern`, `hook_z`; in the MLP: `hook_pre`, `hook_post`. Model level: `hook_embed`,
-`hook_pos_embed`, `hook_final`.
+See the [hook shape table](../docs/api.md#hook-shapes). PyTorch adds a
+leading batch dimension to the engine shapes except at `hook_pos_embed`,
+which is shared across the batch and exists only for embedding-level
+positions. Query and key hooks run after any QK normalization and RoPE.
+Value hooks see the projected values.
 
-Attention uses PyTorch's fused `scaled_dot_product_attention` unless something hooks
-`hook_pattern` (or logit softcapping is on), then it computes the pattern explicitly. Both paths
-are tested to give the same output.
+In a gated MLP, `mlp.hook_pre` is the gate preactivation, `mlp.hook_up` is
+the raw up projection and `mlp.hook_post` is their gated product after
+applying the activation to the gate. Each is shaped `(B, T, d_mlp)`.
+Plain MLPs omit `hook_up`. Attention-only blocks omit all MLP hooks.
+
+With `use_sdpa=True`, attention uses PyTorch's fused `scaled_dot_product_attention`
+when the pattern has no hooks and attention logits have no softcap. Capturing
+`hook_pattern` requests the explicit path.
 
 ## Export for the engine
 
 ```python
 from indranet.export import export_model
-export_model(model, "model.safetensors")                 # FP32 weights + config in one file
-export_model(model, "model.safetensors", vocab=[...])    # optional: lets indra take --text
-export_model(model, "model.safetensors", dtype="float16")  # weight matrices in fp16: half the file
-export_model(model, "model.safetensors", dtype="bfloat16") # ... or in bf16
+vocab = [f"<{i}>" for i in range(model.cfg.vocab_size)]
+export_model(model, "model.safetensors", vocab=vocab)
+export_model(model, "model-f16.safetensors", dtype="float16")
+export_model(model, "model-bf16.safetensors", dtype="bfloat16")
 ```
+
+An optional `vocab` supplies one display string per ID. Try
+`build/indra tokenize model.safetensors --text "<5><17>"` from the repository
+root. The engine matches the longest vocabulary entry at each step.
 
 With `dtype="float16"`, every 2-D weight (embeddings, projections, unembedding) is rounded to the
 nearest fp16 value, exactly as `indra --fp16` rounds a float32 file; norm scales and biases stay

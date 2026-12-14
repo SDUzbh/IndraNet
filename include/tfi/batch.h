@@ -23,9 +23,9 @@ enum class BatchRows {
 
 struct BatchOptions {
     BatchRows logits = BatchRows::last;
-    // The hook points whose activations are kept for each prompt (null: none), at `capture_rows`. attn.hook_pattern:
-    // the weights of the queries at those rows over the prompt's own keys, (H, rows, T), after masks
-    // (Intervention::mask) and before hook functions, made for those rows only (Hooks::add_pattern_rows).
+    // Keep the selected points at `capture_rows` for each prompt (null selects none). Ordinary captures
+    // follow shared hooks and precede prompt_hooks. attn.hook_pattern keeps the selected queries' weights
+    // after masks, shaped (H, rows, keys) with prefix keys included (Hooks::add_pattern_rows).
     NameFilter capture;
     BatchRows capture_rows = BatchRows::all;
     // Per prompt, the positions BatchRows::positions keeps: indices into the prompt, negative ones counting from its

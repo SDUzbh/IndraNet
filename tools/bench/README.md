@@ -1,29 +1,51 @@
 # tools/bench/
 
-Tools for measuring and tuning the engine. They use only the public API; CI does not build them. Results (`--json`) go in `bench-results/`, which git ignores.
-
-| Tool | Status | What it does |
-|---|---|---|
-| `bench.cpp` -> `build/tfi_bench` | Implemented | Times the engine's main workloads on a model (fp16 or fp32, CPU, GPU or both), with JSON output |
-| `tune.cpp` -> `build/tfi_tune` | Implemented | Runs the benchmark's workloads, tries placement thresholds and batch sizes, and writes the fastest into `~/.config/tfi/config.json` |
+Build the benchmark and tuner separately from the repository root. They use
+the public tfi API. CI skips these tools.
 
 ```bash
-make                     # the engine first, in the repo root
-make -C tools/bench      # build/tfi_bench, build/tfi_tune
+make
+make -C tools/bench
 build/tfi_bench --list
+mkdir -p bench-results
 build/tfi_bench model.safetensors --fp16 --json bench-results/model-fp16.json
-build/tfi_tune --plan                              # the settings it searches, their candidates and workloads
-build/tfi_tune small.safetensors big.safetensors   # both precisions; writes ~/.config/tfi/config.json
-build/tfi_tune big.safetensors --fp16 --quick --dry-run
-build/tfi_tune m.safetensors --from-defaults --out preset.json   # a preset, ignoring your own file
+build/tfi_bench model.safetensors --device cpu --only forward_16,forward_64
 ```
 
-How tfi_tune decides: one setting at a time, each candidate in a fresh `tfi_bench --warmup` process, `--rounds`
-(2) rounds in alternating order, the fastest time per workload. A candidate replaces the current value only if the
-geometric mean of its times is at least 3% faster (`--min-gain`) and no workload is more than 5% slower. The file
-keeps only values that differ from the defaults, plus an `about` record of what the tuner set. Values you set by hand
-stay and are not tuned, unless `--overwrite`. `indra config --changed` shows what is in effect and from where.
+`tfi_bench` defaults to fp32 weights and `--device both`. It times model loading
+and runs the selected workloads on seeded inputs. `--json FILE` writes to the
+specified path. Create its parent directory first. Git ignores `bench-results/`.
 
-Tune on the models you use: the placement thresholds depend on the layers' size, so a mix of small and large models
-finds values that suit both (or none changes). The slow workloads (head ablation, 8-step attribution) take minutes
-per candidate on 4B and 8B in fp32: `--quick` leaves them out.
+Choose workloads that fit your model. The full suite includes a 1,024-token
+forward pass and analyses that use token IDs 50 and 60. Use `--only` or `--skip`
+with names from `--list`. The benchmark's `--quick` skips 128-token exact
+patching and head ablation unless explicitly selected with `--only`.
+
+## Tuning
+
+```bash
+build/tfi_tune --plan
+build/tfi_tune big.safetensors --fp16 --quick --dry-run
+build/tfi_tune model.safetensors --from-defaults --out bench-results/preset.json
+build/tfi_tune small.safetensors big.safetensors   # updates the user config
+build/indra config --changed
+```
+
+`--plan` lists settings, candidates and workloads without timing them.
+`--dry-run` runs the search and prints the proposed file. The tuner tries both
+precisions by default. Its `--quick` skips head ablation and eight-step
+attribution. Use `--knobs gpu_min_rows,batch_rows` to narrow the search.
+
+The tuner searches one setting at a time, carrying earlier winners forward.
+It runs each candidate in a fresh `tfi_bench --warmup` process per model and
+precision. The default two rounds rotate candidate order and retain the fastest
+time per workload. A candidate must reduce the geometric mean of time ratios
+by at least 3% (`--min-gain 0.03`), with no workload more than 5% slower.
+
+The default output is `$XDG_CONFIG_HOME/tfi/config.json` or, when that variable
+is empty or unset, `~/.config/tfi/config.json`. The tuner ignores `TFI_CONFIG`.
+To tune independently of the user file, combine `--from-defaults` with `--out`
+and choose a new file. The tuner preserves hand-set keys in an existing
+output file unless you pass `--overwrite`. It omits default values for the
+settings it tuned and records its choices in `about.tuned`. See
+[settings](../../docs/settings.md) for how the engine loads the result.

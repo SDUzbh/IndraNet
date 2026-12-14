@@ -69,15 +69,12 @@ struct SpeculativeOptions {
     SpeculativeStats* stats = nullptr;  // if set, receives the counts
 };
 
-// The keys and values of a text generate() ran, for later calls to start from (GenerateOptions::prompt_cache). A call
-// takes the positions of the longest prefix its prompt shares with `tokens` from the cache and computes only the rest
-// (at least the prompt's last token, whose logits choose the first new one); afterwards the cache holds that call's
-// text, the prompt and the new tokens. So a conversation's next turn (the earlier turns, the reply and a new message)
-// or another question after the same system prompt runs only what is new. The cache moves into the call and back,
-// GPU copy included, without copying. The output is a fresh call's, up to rounding: the reused positions were computed
-// in other passes. For one model: a call with another model starts the cache over. Not with hooks that edit
-// activations (they change keys and values: generate() refuses them); capture-only hooks see the positions computed,
-// not the reused ones. One call at a time.
+// Pass the complete prompt to generate() on each call. It reuses the longest matching prefix of `tokens`
+// up to the penultimate prompt token. The last prompt token runs to predict the first new token.
+// Afterwards the cache holds only processed positions. The last generated token can be absent because
+// decoding stopped before the model processed it. The cache moves into the call and back, GPU copy included.
+// Results can differ from a fresh call by rounding. Changing models clears the cache. Editing hooks are
+// refused because they can change keys and values. Capture-only hooks see only new work. One call at a time.
 struct PromptCache {
     Tokens tokens;  // the text whose keys and values kv holds, a position each
     KVCache kv;
@@ -107,8 +104,7 @@ struct GenerateOptions {
     // If set, receives the KV cache's KVCache::clamped() once generation stops (generate_batch: summed over the
     // sequences): with an fp16 model, keys and values cut off at fp16's limit, which can change the output.
     int64_t* kv_clamped = nullptr;
-    // If set, the prompt starts from this cache's keys and values where it shares them, and leaves it holding this
-    // call's text (PromptCache). generate() only.
+    // Reuse and update processed positions (see PromptCache). Single-sequence generation only.
     PromptCache* prompt_cache = nullptr;
 };
 

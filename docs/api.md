@@ -1,200 +1,373 @@
 # Building and the APIs
 
-[Back to the README](../README.md)
+[Back to the README](../README.md) · [C++](#c-api) · [Python](#python-bindings) · [Hook shapes](#hook-shapes) · [Batches](#batches-and-prefixes) · [Analysis](#analysis)
+
+Use `tfi` to run and inspect an exported model. The separate
+[`indranet` package](../python/README.md) builds and trains PyTorch models.
+The [converter](../python/indranet_hf/README.md) accepts supported Hugging Face checkpoints.
 
 ## Build
 
+Run these commands from the repository root. Choose the targets you need.
+
 ```bash
-make            # build/indra (CLI), build/libtfi.a, build/tfi_tests, build/tfi_golden
-make test       # C++ unit tests
-make python     # the Python bindings in place, python/tfi/_tfi*.so, for working on them
-make install    # libtfi.a, the headers and tfi.pc under PREFIX (/usr/local by default)
+make                    # build/indra, build/libtfi.a, build/tfi_tests and build/tfi_golden
+make test               # C++ unit tests
+make install            # library, headers and tfi.pc under PREFIX (default /usr/local)
+python -m pip install . # install the compiled tfi bindings and NumPy
 ```
 
-Or with CMake: `cmake -S . -B build-cmake && cmake --build build-cmake`. On macOS, matrix
-multiplies use Accelerate and the GPU; elsewhere a portable loop is used. `indra --device` picks
-where work runs: `both` (the default) sends work to the GPU when it is large enough to repay it,
-`cpu` never uses the GPU (also `--no-gpu`), and `gpu` runs everything it can on the GPU, attention
-included. macOS builds need macOS 26 or newer and its SDK (Xcode 26 or its Command Line Tools).
+For an in-place development build, install `python -m pip install -e "python[dev]"`
+and run `make python PYTHON=python` with that environment active. This builds
+`python/tfi/_tfi*.so` using CMake and nanobind. Pytest puts `python/` on the
+import path. For other scripts, use `PYTHONPATH=python` or install the bindings.
+
+With CMake 3.21 or newer, run `cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release`
+followed by `cmake --build build-cmake --parallel`. On macOS the default build
+uses Accelerate and Metal and needs macOS 26 and its SDK or newer. To omit
+Metal, use `make METAL=0` in a clean build or configure CMake with
+`-DTFI_METAL=OFF`. Other platforms use the portable CPU implementation.
+
+`build/indra config` lists [settings](settings.md). The default device `both`
+lets the planner choose CPU or GPU by workload. `cpu` disables GPU execution.
+`gpu` requires a working GPU backend and sends supported operations there.
+Use `--device` with the CLI, `tfi.set_device` in Python or `set_device` from
+[device.h](../include/tfi/device.h) in C++.
+
+### Example checkpoint
+
+Both examples use the same two-layer model and integer token IDs. Install
+`python -m pip install -e python` for this export step. The weights are random,
+so use this example to check shapes and calls. For text, use a checkpoint
+with a [tokenizer or vocabulary](models.md#text-input).
+
+```python
+import torch
+from indranet import DecoderLM
+from indranet.export import export_model
+
+torch.manual_seed(0)
+model = DecoderLM.from_preset("tiny").eval()
+export_model(model, "tiny.safetensors")
+```
 
 ## C++ API
 
+Save this as `app.cpp` next to the example checkpoint. The first pass captures
+a residual stream. Two suffixes then share one prefix. Only the second suffix
+has an ablated attention head.
+
 ```cpp
+#include <iostream>
 #include "tfi/analysis.h"
 #include "tfi/batch.h"
 #include "tfi/generate.h"
+#include "tfi/jlens.h"
 #include "tfi/runtime.h"
-using namespace tfi;
 
-Model m = Model::load("model.safetensors");                 // or (..., WeightFormat::fp16): half the memory
-Tokens t = {5, 17, 3, 5, 17};
+int main() {
+    using namespace tfi;
+    Model m = Model::load("tiny.safetensors");
+    Tokens clean{5, 17, 3, 5, 17}, corrupt{5, 17, 8, 5, 17};
+    ActivationCache acts;
+    auto keep = [](const std::string& name) { return name == "blocks.1.hook_resid_pre"; };
+    Tensor logits = m.run_with_cache(clean, acts, keep);
+    Tensor replay = m.forward_from(1, acts.at("blocks.1.hook_resid_pre"));
+    std::cout << logits.size(0) << " rows, " << replay.size(1) << " logits per row\n";
 
-ActivationCache cache;                                       // every hook point, IndraNet names
-Tensor logits = m.run_with_cache(t, cache);
-Tensor last = m.forward(t, nullptr, /*last_only=*/true);     // (1, vocab): the other rows not unembedded
-const Tensor& pattern = cache.at("blocks.1.attn.hook_pattern");   // (H, T, T)
+    KVCache kv;
+    m.forward_cached({5, 17, 3}, kv);
+    Tensor last = m.forward_cached({5, 17}, kv, nullptr, true);
+    std::cout << "Cached logit gap = " << logit_metric(last, 0, 3, 9) << '\n';
 
-Hooks hooks;                                                 // interventions
-hooks.add("blocks.0.attn.hook_z", [](const std::string&, Tensor& z) { /* edit (T, H, D) in place */ });
-Tensor edited = m.forward(t, &hooks);
-Hooks steer;                                                 // declarative interventions: add, multiply or set a span
-steer.add_intervention("blocks.6.hook_resid_post", Intervention::add(direction));   // of each position's values
-steer.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(3, d_head)); // (zero ablation of head 3)
-steer.add_intervention("blocks.9.hook_resid_post", Intervention::project(Q, k));  // or project it: x - Q Q^T x, Q
-// (d, k) orthonormal; with targets t, x - P x + P t (another run's component swapped in), complement: P = I - Q Q^T
-steer.add_intervention("blocks.9.attn.hook_pattern", Intervention::mask({{12, 40, 0, 5}}, {3}));  // knock-out:
-// queries at positions 12..39 to keys 0..4 set to 0 after the softmax (not renormalized), head 3 (all without)
-Tensor steered = m.forward(t, &steer);                       // on the GPU these run as ops: no copy to the host
-// Intervention::positions instead of rows: sequence positions, edited by the pass that runs them (a whole pass, a KV
-// cache's chunk, generation's prompt pass or a token's step, each sequence of a batched pass at its own)
-ActivationCache store;                                       // captures with no hook function: also kept on the
-steer.add_store([](const std::string& n) { return n.ends_with("hook_z"); }, store);  // GPU until handed over
-m.run_with_cache(t, cache);                                  // a cache passed again is refilled in its memory;
-recycle(std::move(cache));                                   // or give it back: later captures take its memory
+    KVBatch prefix = prefill(m, {{5, 17, 3}});
+    Hooks ablate;
+    ablate.add_intervention("blocks.0.attn.hook_z",
+                            Intervention::set_head(0, m.layer_cfg(0).head_dim()));
+    BatchOptions batch;
+    batch.prefix = &prefix;
+    batch.prefix_of = {0, 0};
+    batch.prompt_hooks = {nullptr, &ablate};
+    batch.capture = keep;
+    batch.capture_rows = BatchRows::last;
+    BatchResult pair = run_batch(m, {{5, 17}, {5, 17}}, batch);
+    std::cout << "Head ablation changes the last logit gap by "
+              << logit_metric(pair.logits[1], 0, 3, 9) - logit_metric(pair.logits[0], 0, 3, 9) << '\n';
 
-DLAResult dla = direct_logit_attribution(m, t, /*pos=*/4, /*target=*/3, /*other=*/9);
-Composition comp = composition_scores(m);                    // weights only
+    ActivationCache grads;
+    metric_gradients(m, clean, 4, 3, 9, grads, keep);
+    PatchResult mix = mixed_patch_heads(m, clean, corrupt, 4, 3, 9, 2, 1);
+    std::cout << "Clean minus corrupt = " << mix.gap() << '\n';
 
-Tokens clean = t, corrupt = {5, 17, 8, 5, 17};
-ActivationCache grads;                                       // d metric / d activation, every hook point
-metric_gradients(m, t, /*pos=*/4, /*target=*/3, /*other=*/9, grads);
-PatchResult atp = attribution_patch_heads(m, clean, corrupt, /*pos=*/4, /*target=*/3, /*other=*/9, /*steps=*/8);
-PatchResult mix = mixed_patch_heads(m, clean, corrupt, 4, 3, 9, /*verify=*/10, /*steps=*/8);  // mix.exact flags measured entries
-
-KVCache kv;                                                  // keys and values of the positions so far
-Tensor first = m.forward_cached(t, kv);                      // = forward(t); kv now holds 5 positions
-Tensor next = m.forward_cached({8}, kv);                     // only the new row: = forward(t + {8})'s last
-
-BatchOptions bo;                                             // tfi/batch.h: many prompts, stacked into passes of
-bo.capture = [](const std::string& n) { return n == "blocks.1.hook_resid_post"; };  // batching.max_rows rows
-bo.capture_rows = BatchRows::last;                           // logits and captures: all, last, positions or none
-BatchResult br = run_batch(m, prompts, bo);                  // br.logits[i] (1, vocab), br.activations[i]
-bo.prompt_hooks = {&steer, nullptr, &hooks};                 // each prompt's own hooks, on its rows (masks in its
-                                                             // positions); bo.hooks: one set for the stacked passes
-// bo.capture accepting blocks.l.attn.hook_pattern: each prompt's kept rows of its pattern, (H, rows, T), after masks
-KVBatch pc = prefill(m, prompts);                            // each prompt's keys and values, no logits
-bo.prefix = &pc;                                             // the prompts below are suffixes: prompt j continues
-bo.prefix_of = {0, 0, 1};                                    // sequence prefix_of[j]; only their rows are computed
-BatchResult patched = run_batch(m, {{9}, {9}, {4}}, bo);     // (= m.forward_after(suffixes, prefix_of, pc, ...))
-
-GenerateOptions opt;                                         // tfi/generate.h
-opt.max_new_tokens = 20;
-opt.temperature = 0.8;                                       // 0 (default): greedy
-Tokens more = generate(m, t, opt, &hooks);                   // hooks apply at every step
-std::vector<TraceStep> trace;                                // per new token: prob, logit lens, DLA, attention
-generate(m, t, opt, nullptr, &trace);                        // (opt.trace says which)
-std::vector<Tokens> both = generate_batch(m, {t, t}, opt, {nullptr, &hooks});  // baseline and intervention, one pass a step
-opt.speculative.draft_tokens = 8;                            // speculative decoding: prompt lookup,
-opt.speculative.draft = &small;                              // or a draft model with the same tokenizer
-PromptCache pc;                                              // keys and values kept between calls: the next
-opt.prompt_cache = &pc;                                      // call runs only what its prompt adds (pc.reused)
-Tokens fast = generate(m, t, opt);
-DecodeRuntime runtime(m, t, opt, &hooks);                    // tfi/runtime.h: the same decoding, a token at a time
-while (std::optional<int64_t> token = runtime.next()) { /* ... */ }
-std::string text = m.decode(more);
-
-JacobianLens lens = fit_jacobian_lens(m, prompts);           // tfi/jlens.h; also JacobianLens::load / save / merge
-std::vector<LensEntry> read = jacobian_lens(m, lens, t, pos);
-
-const Weight& Wq = m.weight("blocks.0.attn.q_proj.weight");  // float32 or fp16
-Tensor q_rows = Wq.rows(0, 16);                              // read as float32 either way (also cols, to_tensor)
+    GenerateOptions options;
+    options.max_new_tokens = 3;
+    PromptCache history;
+    options.prompt_cache = &history;
+    Tokens reply = generate(m, clean, options);
+    std::cout << reply.size() << " tokens generated\n";
+}
 ```
 
-`set_num_threads` and `set_device` (where work runs, as `indra --device`) are declared in `tfi/device.h`, which
-`tfi/analysis.h` includes. The engine's tunable settings (placement thresholds, batch sizes) are in `tfi/settings.h`
-and config files: see [settings.md](settings.md).
+### Link the example
 
-`tfi/numerics.h` says what limited precision did to a computation (`NumericReport`) and words it
-(`numeric_messages`): the messages the CLI prints and Python warns with.
+In your project's `CMakeLists.txt`, use `FetchContent` to get IndraNet and
+link `tfi::tfi` for the include path, C++20 and platform libraries.
 
-`Model::weight` returns a `Weight`. Matrices (float32 or fp16) are read with `rows()`, `cols()`,
-`to_tensor()` and the `linear()` / `matmul()` overloads, which give float32 either way; they sit in
-page-aligned memory that the GPU uses in place, so no weight is held twice. Norm scales and biases
-are float32 tensors, read with `f32()`.
+```cmake
+include(FetchContent)
+FetchContent_Declare(indranet GIT_REPOSITORY https://github.com/SDUzbh/IndraNet GIT_TAG main)
+FetchContent_MakeAvailable(indranet)
+add_executable(app app.cpp)
+target_link_libraries(app PRIVATE tfi::tfi)
+```
 
-To use the engine from your own C++ project, link the CMake target `tfi::tfi`: from
-`FetchContent_Declare(indranet GIT_REPOSITORY https://github.com/SDUzbh/IndraNet GIT_TAG main)` and
-`FetchContent_MakeAvailable(indranet)`, from `add_subdirectory(path/to/IndraNet)`, or from
-`find_package(tfi)` after `cmake --install`. It brings the include path, C++20 and (on macOS)
-Accelerate and Metal with it; the CLI and the tests are built only when IndraNet is the top-level
-project (`-DTFI_BUILD_TOOLS=ON` builds them anyway). Without CMake, `make install PREFIX=...` writes a
-pkg-config file: `c++ app.cpp $(pkg-config --cflags --libs tfi)`.
+For a local checkout, replace the first three lines with
+`add_subdirectory(path/to/IndraNet)`. Set `TFI_BUILD_TOOLS=ON` to also build
+the CLI and tests. After `cmake --install build-cmake`, you can use
+`find_package(tfi REQUIRED)` instead.
+
+With `make install` and `pkg-config` installed, compile directly with
+`c++ app.cpp $(pkg-config --cflags --libs tfi) -o app` and run `./app`.
+
+### Public headers
+
+| Header | API |
+|---|---|
+| [model.h](../include/tfi/model.h) | `Model::load`, `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
+| [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
+| [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
+| [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |
+| [generate.h](../include/tfi/generate.h) and [runtime.h](../include/tfi/runtime.h) | `generate`, `generate_batch`, `PromptCache`, traces and stepwise `DecodeRuntime::next` |
+| [weight.h](../include/tfi/weight.h) | `Model::weight` returns a `Weight`. Read matrices as FP32 with `rows`, `cols` or `to_tensor` and FP32 norm scales and biases with `f32`. |
+| [numerics.h](../include/tfi/numerics.h) | `NumericReport` and `numeric_messages` describe precision warnings and fallbacks. |
+
+`Hooks::add` calls a function taking `(const std::string& name, Tensor& activation)`.
+Edit the tensor in place. `add_capture` observes values and `add_store` writes
+selected activations to an `ActivationCache`. Keep the store alive through
+the pass. Reuse its buffers or return them with `recycle(std::move(acts))`.
+Use `add_intervention` to apply an edit without a host callback.
+
+In C++, `Model::forward_cached` appends to one `KVCache` or to several
+sequences in a `KVBatch`. In a batch, an empty token list skips that sequence.
+`Model::forward_after` reads a `KVBatch` without extending it. Use `run_batch`
+for [row selection and captures](#batches-and-prefixes) across suffixes.
 
 ## Python bindings
 
-For a gated MLP, `blocks.l.mlp.hook_pre` is the gate preactivation,
-`blocks.l.mlp.hook_up` is the up projection, and `blocks.l.mlp.hook_post` is
-`activation(gate) * up` immediately before the down projection. Each has
-`d_mlp` features per token and accepts the usual capture or intervention.
-For a plain MLP, `hook_pre` and `hook_post` bracket its activation.
-
-`pip install git+https://github.com/SDUzbh/IndraNet` (or `pip install .` in a checkout) builds the
-module `tfi` with CMake and [nanobind](https://github.com/wjakob/nanobind) and installs it. To work on
-the bindings, `make python` builds it in place in [python/tfi/](../python/tfi/), where `pytest` finds
-it (it puts `python/` on the path).
+The Python snippets below run in order after the example export. Load with
+`fp16=True` to request [half-precision storage](models.md#file-formats).
+Use `help(tfi.Model.run_batch)` or `help(tfi.patch)` for installed signatures.
 
 ```python
+import numpy as np
 import tfi
 
-m = tfi.Model.load("model.safetensors", fp16=True)
-t = m.tokenize("When Mary and John went to the store, John gave a drink to")
-logits, cache = m.run_with_cache(t, names=["blocks.9.attn.hook_pattern"])   # numpy float32, (H, T, T)
-last = m.forward(t, last_only=True)        # (1, vocab), faster: sweeps that read the last position
-# Arrays of activations are the engine's buffers (no copy); once dropped, their memory serves the next captures of
-# their size (memory.capture_pool_bytes), so a loop over run_with_cache faults in no new pages.
-
-def knock_out(z, name):                    # a hook gets a copy of the activation; editing it in place,
-    z[:, 7, :] = 0                         # or returning a new array, replaces the activation
-logits = m.forward(t, hooks={"blocks.15.attn.hook_z": knock_out})
-logits = m.forward(t, hooks={"blocks.15.attn.hook_z": tfi.Intervention.set_head(7, d_head),  # the same as ops,
-                             "blocks.6.hook_resid_post": tfi.Intervention.add(direction)})    # faster on the GPU
-Q, _ = np.linalg.qr(directions)            # (d_model, k): a subspace's orthonormal basis
-logits = m.forward(t, hooks={"blocks.9.hook_resid_post": tfi.Intervention.project(Q)})   # its component removed
-swap = tfi.Intervention.project(Q, targets=other[[-1]], complement=True, rows=[-1])  # the last position's part off
-logits = m.forward(t, hooks={"blocks.9.hook_resid_post": swap})   # the subspace from another run's (other: its cache)
-cut = tfi.Intervention.mask([(12, 0, 5), (20, 40, 0, 5)], heads=[3])   # attention knock-out: query 12 and queries
-logits = m.forward(t, hooks={"blocks.9.attn.hook_pattern": cut})        # 20..39 to keys 0..4, head 3, 0 after the
-                                                                         # softmax (not renormalized)
-push = tfi.Intervention("add", delta, positions=[len(t) - 1])  # positions: the prompt's last token only, so in
-out = tfi.generate_batch(m, [t], hooks=[{"blocks.9.hook_resid_post": push}])  # generation the prompt's pass alone
-
-mary, john = m.tokenize(" Mary", False)[0], m.tokenize(" John", False)[0]
-dla = tfi.direct_logit_attribution(m, t, pos=-1, target=mary, other=john)     # labels, values, sum, actual
-lens = tfi.lens_grid(m, t)                 # the logit lens at every position, one forward pass
-jl = tfi.fit_jacobian_lens(m, prompts, checkpoint="fit.ck")   # or tfi.JacobianLens.load("lens.safetensors")
-tfi.jacobian_lens(m, jl, t, pos=-2)        # the Jacobian lens at a position; jl.transport(layer, h) for J h
-r = tfi.patch(m, clean, corrupt, "resid_pre", pos=-1, target=mary, other=john, method="mixed")
-
-new = tfi.generate(m, "The capital of France is", max_new_tokens=20)          # token ids, KV cache
-m.decode(new)
-tfi.generate(m, t, temperature=0.8, top_p=0.9, seed=1, hooks={"blocks.15.attn.hook_z": knock_out})
-new, steps = tfi.generate(m, t, max_new_tokens=20, trace=True)   # per token: prob, top tokens, logit lens,
-steps[0]["lens"]["rank"], steps[0]["dla"]["labels"]                # DLA (+ trace_attention=k: where heads looked)
-keep = lambda a, name: print(name, a.shape)                        # captures only read: a GPU pass doesn't stop
-tfi.generate(m, t, max_new_tokens=5, captures={"blocks.10.hook_resid_post": keep})
-base, edited = tfi.generate_batch(m, [t, t], max_new_tokens=20,     # several at once; hooks per sequence
-                                  hooks=[None, {"blocks.15.attn.hook_z": knock_out}])
-stats = {}
-tfi.generate(m, t, max_new_tokens=200, speculate=8, stats=stats)   # speculative (draft=small for a model)
-pc = tfi.PromptCache()                     # kept between calls: the next one runs only what its prompt adds
-tfi.generate(m, t + new + more, prompt_cache=pc)
-cache = tfi.KVCache()                      # step by step: forward_cached runs only the new tokens
-logits = m.forward_cached(t, cache)
-logits = m.forward_cached([mary], cache)   # (1, vocab); hooks see the new rows
-logits, acts = m.run_batch(prompts, names=["blocks.9.hook_resid_post"], rows="last")  # many prompts (lists
-                                           # or strings) per pass: last-row logits, each prompt's activations
-logits, _ = m.run_batch(prompts, hooks=[{"blocks.9.attn.hook_pattern": tfi.Intervention.mask([(q, 0, 5)])}
-                                        for q in query_positions])   # a dict per prompt: in its own positions
-_, acts = m.run_batch(prompts, logits="none", names=["blocks.9.attn.hook_pattern"], rows="last")  # (H, 1, T) each:
-                                           # the last query's weights over the prompt's keys (rows="positions" too)
-pc = m.prefill([p[:-1] for p in prompts])  # keys and values of every prompt but its last token, once
-logits, _ = m.run_batch([[p[-1]] for p in prompts for _ in patches], prefix=pc,
-                        prefix_of=[i for i in range(len(prompts)) for _ in patches],
-                        hooks=[patch for _ in prompts for patch in patches])  # every patch at the last row, one
-                                           # pass of single rows; the earlier rows come from pc, which is kept
+m = tfi.Model.load("tiny.safetensors")
+clean = [5, 17, 3, 5, 17]
+corrupt = [5, 17, 8, 5, 17]
+site = "blocks.1.hook_resid_pre"
+z = "blocks.0.attn.hook_z"
+pattern = "blocks.0.attn.hook_pattern"
+logits, acts = m.run_with_cache(clean, names=[site, z, pattern])
+assert logits.shape == (len(clean), m.vocab_size)
+assert acts[pattern].shape == (m.layer_heads[0], len(clean), len(clean))
+replay = m.forward_from(1, acts[site])
+np.testing.assert_allclose(replay, logits, rtol=1e-4, atol=1e-5)
 ```
 
-The functions mirror the C++ API (`logit_lens`, `head_scores`, `patch`, `metric_gradients`,
-`head_ablation`, `composition_scores`, `ov_copying_scores`, `head_weights`, `generate`, `set_device`, ...).
-Activations come back as numpy arrays that take over the engine's buffers, with no copy, and
-analysis results as dicts. Every engine call releases the GIL, so threads can run it side by side.
+| Call | Result |
+|---|---|
+| `m.forward(tokens, last_only=False)` | Float32 logits shaped `(T, V)`. With `last_only=True` only the last row is unembedded, giving `(1, V)`. |
+| `m.run_with_cache(tokens, names=None)` | `(logits, activations)`. Omit `names` to capture every point, pass a list to select names or `[]` to capture none. `last_only` changes only the logits. |
+| `m.forward_from(layer, resid)` | Replay from a `(T, d_model)` block input at position zero. Layer `m.n_layers` runs final normalization and readout only. |
+| `m.embed(tokens)`, `m.final_norm(resid)`, `m.logits_from_final(normed)` | Embedding, final normalization and unembedding with any final logit softcap. |
+| `m.forward_cached(tokens, cache)` | Append to a `tfi.KVCache`. Only new rows produce logits and run hooks. |
+| `m.weight_names()`, `m.weight(name)` | List available weights or read one as a float32 array. |
+| `m.tokenize(text, add_special_tokens=True)`, `m.decode(ids)`, `m.token_str(id)` | Convert text, sequences or individual IDs with the model's vocabulary or tokenizer. |
+
+`T` is the number of input rows and `V` is `m.vocab_size`. Use contiguous
+float32 arrays for residuals and projection bases. Captured arrays own their
+buffers. After release, the engine can reuse them within the
+`memory.capture_pool_bytes` limit. Native passes release the GIL and Python
+callbacks reacquire it.
+
+## Hook shapes
+
+Use `m.hook_names()` to check the names for this checkpoint. Block names
+start with `blocks.<layer>.` and use zero-based indices. These shapes are
+for a single engine pass. `H` and `Hkv` are the layer's query and KV head
+counts, `D` is its head width and `K` includes any earlier keys.
+
+| Hook | Shape | Meaning |
+|---|---|---|
+| `hook_embed`, `hook_pos_embed`, `hook_final` | `(T, d_model)` | Model-level embeddings, positional embeddings when present, and final normalized rows |
+| `hook_resid_pre`, `hook_resid_mid`, `hook_resid_post` | `(T, d_model)` | Block input, intermediate residual and block output |
+| `hook_attn_in`, `hook_attn_out`, `hook_mlp_in`, `hook_mlp_out` | `(T, d_model)` | Sublayer inputs and outputs. MLP hooks require an MLP. |
+| `attn.hook_q` | `(H, T, D)` | Queries after any QK normalization and RoPE |
+| `attn.hook_k`, `attn.hook_v` | `(Hkv, T, D)` | Keys after any QK normalization and RoPE, and values |
+| `attn.hook_pattern` | `(H, T, K)` | Query weights over keys |
+| `attn.hook_z` | `(T, H, D)` | Per-head output before the output projection |
+| `mlp.hook_pre`, `mlp.hook_up`, `mlp.hook_post` | `(T, d_mlp)` | Gated MLPs expose the gate preactivation, raw up projection and gated product. Plain MLPs expose only the input and output of the activation. |
+
+### Interventions and observations
+
+A Python hook takes `(activation, name)`. It receives a float32 copy and
+can edit it in place or return a replacement of the same shape.
+`captures={name: callback}` on a single forward or generation call observes
+the activation after edits. The engine ignores the return value and can
+deliver GPU observations later in the pass.
+
+```python
+def knock_out(a, name):
+    a[:, 0, :] = 0
+
+head_dim = acts[z].shape[-1]
+ablate = tfi.Intervention.set_head(0, head_dim)
+edited = m.forward(clean, hooks={z: ablate})
+np.testing.assert_allclose(edited, m.forward(clean, hooks={z: knock_out}),
+                           rtol=1e-4, atol=1e-5)
+
+direction = np.ones(m.d_model, dtype=np.float32) * 0.01
+push = tfi.Intervention("add", direction, positions=[len(clean) - 1])
+basis, _ = np.linalg.qr(acts[site][:2].T)
+swap = tfi.Intervention.project(np.ascontiguousarray(basis),
+                                targets=acts[site][[-1]], rows=[-1])
+patched = m.forward(corrupt, hooks={site: swap})
+mask = tfi.Intervention.mask([(4, 0, 2)], heads=[0])
+masked = m.forward(clean, hooks={pattern: mask})
+```
+
+- `Intervention(op, values, rows=None, offset=0, length=0, positions=None)`
+  supports `"add"`, `"multiply"` and `"set"`. A zero length extends to the end
+  of the row. Values can be a scalar, one span or a span per edited position.
+  `Intervention.add(vector)` and `Intervention.scale(factor)` apply to all rows.
+- `rows` indexes the current pass. Negative indices count from its end. Use
+  `positions` instead to edit nonnegative absolute sequence positions only
+  when the pass visits them. An empty edit selector applies to every row.
+  Do not repeat indices or combine the two selectors.
+- `project(Q)` removes the component in the orthonormal columns of `Q`.
+  With `targets` it replaces that component. `complement=True` acts on the
+  orthogonal complement. The engine assumes the columns are orthonormal.
+- `mask` accepts `(query, key_start, key_end)` or
+  `(query_start, query_end, key_start, key_end)`. Ends are exclusive.
+  It zeros post-softmax weights without renormalization. Omit `heads` to
+  apply to every query head. Batched passes accept only masks at the pattern
+  hook. Use `names` to read the masked patterns in `run_batch`.
+
+## Batches and prefixes
+
+`m.run_batch(prompts, ...)` takes a list of nonempty token lists or strings.
+It stacks rows without padding. The return value is a pair of lists in prompt
+order, one logit array and one activation dictionary per prompt. In C++ these
+are `BatchResult::logits` and `BatchResult::activations`.
+
+| Python argument | Default | Selection |
+|---|---|---|
+| `logits` | `"last"` | `"all"`, `"last"`, `"positions"` or `"none"`. The last option skips unembedding and returns `(0, V)` per prompt. |
+| `names` | `None` | No captures by default in `run_batch`. Supply exact hook names to collect activations. |
+| `rows` | `"all"` | Same four modes, applied to captures independently of logits. Called `capture_rows` in C++. |
+| `positions` | `None` | One list per prompt when either selection uses `"positions"`. Order, repeated indices and empty lists are preserved. Negative indices count from the end. |
+| `hooks` | `None` | A dictionary acts on each stacked pass. A list contains one dictionary or `None` per prompt. |
+| `max_rows` | `0` | Use the configured row budget. A prompt longer than the budget runs alone. |
+| `prefix`, `prefix_of` | `None` | Use a previously computed `KVBatch` and map each suffix to a sequence in it. |
+
+```python
+prefix = m.prefill([clean[:3]])
+scores, states = m.run_batch(
+    [clean[3:], clean[3:]], prefix=prefix, prefix_of=[0, 0],
+    hooks=[None, {z: ablate}], names=[site, pattern], rows="last",
+)
+np.testing.assert_allclose(scores[0], logits[-1:], rtol=1e-4, atol=1e-5)
+assert states[0][pattern].shape == (m.layer_heads[0], 1, len(clean))
+assert prefix.lengths == [3]
+
+empty, chosen = m.run_batch(
+    [clean, corrupt], logits="none", names=[site],
+    rows="positions", positions=[[-1, 0, -1], []],
+)
+assert empty[0].shape == (0, m.vocab_size)
+assert chosen[1][site].shape == (0, m.d_model)
+```
+
+`prefill` computes keys and values without logits. Several suffixes can read the
+same prefix without extending it. Python defaults to a one-to-one mapping when
+the counts match. In C++, set `BatchOptions::prefix_of` explicitly. Use token
+IDs for suffixes if tokenizing a string would insert a second start token.
+Output row indices are local to the suffix. An intervention's `positions` and
+mask spans are absolute, including the prefix. Pattern keys include the prefix.
+
+Ordinary batch captures see shared edits before per-prompt hooks run.
+Pattern captures observe the masked weights. A shared callback sees the
+entire stack, so its last row belongs to the last prompt in that pass.
+Use a list of hooks for one last-row edit per prompt. With named captures,
+`logits="none"` and no external hooks, execution can stop after the last
+requested block. `hook_final` still requires the final norm.
+
+Use a separate `KVCache` for incremental reads and writes. Its `keys(layer)`
+and `values(layer)` have shape `(Hkv, positions, D)`, including earlier chunks.
+`copy()` makes an independent Python cache. `truncate(n)` keeps the first
+`n` positions and `clear()` resets the cache. For a batch, inspect `lengths`
+and call `keys(i, layer)` or `values(i, layer)` on the object from `prefill`.
+Concurrent read-only suffix calls need separate stores and thread-safe
+callbacks. Keep writes and direct cache inspection exclusive.
+
+```python
+kv = tfi.KVCache()
+m.forward_cached(clean[:3], kv)
+tail = m.forward_cached(clean[3:], kv, last_only=True)
+np.testing.assert_allclose(tail, scores[0], rtol=1e-4, atol=1e-5)
+assert kv.size == len(clean)
+```
+
+## Analysis
+
+Patch two equal-length token sequences. The predictor position refers to
+the row whose logits score the **next** token. Python accepts `pos=-1` for
+the final row. The metric is the target logit minus the other logit if
+`other` is supplied, or the target log probability if `other=-1`.
+
+```python
+metric, grads = tfi.metric_gradients(m, corrupt, pos=-1, target=3, other=9,
+                                     names=[site])
+result = tfi.patch(m, clean, corrupt, "heads", pos=-1, target=3, other=9,
+                   method="mixed", steps=2, verify=2)
+assert result["effect"].shape == (m.n_layers, m.max_heads)
+measured = result["exact"].astype(bool)
+print(result["effect"][measured])
+```
+
+- `site` accepts `"resid_pre"`, `"resid_mid"`, `"resid_post"`, `"attn_out"`,
+  `"mlp_out"` or `"heads"`. Rows index blocks and columns index positions
+  or heads. Missing sites have NaN effects.
+- `method="exact"` is the default. `"attribution"` estimates the effect
+  with gradients (`steps` defaults to 1). `"mixed"` replaces up to `verify`
+  estimates with exact results (`verify` defaults to 10). Only mixed results
+  include the original `estimate` matrix and the `exact` indicator matrix.
+- `effect` is the change from `corrupt_metric`. `values` divides it by
+  `clean_metric - corrupt_metric`. Check `normalized` before using
+  `values`. A negligible gap gives NaNs. See [methods and limits](methods.md)
+  for the threshold, rounding and interpretation.
+
+| Task | Python calls |
+|---|---|
+| Score logits | `logit_metric`, `next_token_loss` |
+| Read residual predictions | `logit_lens`, `logit_lens_batch`, `lens_grid` |
+| Attribute a logit or gap | `direct_logit_attribution`, `direct_logit_attribution_batch` |
+| Inspect heads | `head_scores`, `head_weights`, `head_ablation`. Mean ablation needs reference sequences. |
+| Inspect weight paths | `composition_scores`, `composition_random_baseline`, `ov_copying_scores` |
+| Fit and read a [Jacobian lens](methods.md#jacobian-lens) | `fit_jacobian_lens`, `JacobianLens.load`, `jacobian_lens`, `jacobian_token_vectors` |
+| Inspect files and text | `read_metadata`, `Tokenizer.from_json` |
+| Configure execution | `device`, `set_device`, `num_threads`, `set_num_threads` and the [settings API](settings.md) |
+
+## Generation
+
+```python
+new, steps = tfi.generate(m, clean, max_new_tokens=3, trace=True)
+assert len(new) == len(steps)
+base, steered = tfi.generate_batch(m, [clean, clean], max_new_tokens=3,
+                                    hooks=[None, {site: push}])
+```
+
+`generate` returns new token IDs. `trace=True` adds one record per generated
+token. See [generation](generation.md) for sampling, prompt reuse, callbacks,
+batch restrictions and speculative decoding.

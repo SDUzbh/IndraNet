@@ -4,8 +4,10 @@
 
 ## Walkthrough: the 2-layer induction circuit
 
-On the model from `examples/induction_heads.py` (2 layers × 4 heads, attention-only, RoPE). The
-transcripts below are from a real run, trimmed.
+The [quick start](../README.md#quick-start) exports the model used here
+(2 layers × 4 heads, attention-only, RoPE). The transcripts show one training
+run, trimmed for length. Run `build/indra` in a checkout or put `build/` on
+your `PATH`. Positions, head indices and ranks start at zero.
 
 **Which heads form the circuit?** The textbook scores (attention to t−1, to the token after the
 earlier copy) stay near zero. The lag-independent two-hop score finds the circuit anyway:
@@ -72,20 +74,33 @@ token's information forward, and layer-1 heads match on it and copy the answer.
 
 ## Attribution and mixed patching
 
-`indra patch` uses exact patching by default (`--method exact`): every number is measured. It runs
-one forward pass per site, so its cost grows with layers × positions. Two optional methods trade
-accuracy for speed. Attribution patching (Nanda 2023; Syed et al. 2023) estimates every site at once from one clean run,
-one corrupted run and one backward pass:
+`indra patch` requires equal-length token sequences. The metric at `--pos`
+is the log probability of `--target`, or the target logit minus the
+`--other` logit if both IDs are given. Use `--raw` to see changes in that
+metric. A position names the predictor, one row before the token being scored.
+
+Exact patching is the default. Both baselines end at the predictor and
+unembed only that row. Each residual intervention replaces one position at
+one block. A head intervention replaces that head's `hook_z` at all positions
+through the predictor. The executor skips sites with known zero effect,
+reuses the corrupted history and batches the remaining interventions, which
+can start at different layers. A residual patch at position t recomputes
+only positions t through the predictor from the affected block onward.
+
+Attribution patching (Nanda 2023, Syed et al. 2023) estimates site effects
+from the clean and corrupted activations and a backward pass.
 
 ```
 effect ≈ (clean activation − corrupted activation) · ∂metric/∂activation   (gradient on the corrupted run)
 ```
 
-The estimate is linear, so it is exact only where the logits depend linearly on a site. It
-underestimates large changes that saturate attention or an MLP. `--steps N` averages the gradient
-over N runs whose token embeddings move from the corrupted input towards the clean one. This is the
-integrated-gradients variant of EAP-IG (Hanna et al. 2024), and it costs one more forward + backward
-pass per step. `--compare` also runs exact patching and reports how well the two agree:
+This first-order estimate is exact for a metric that is affine in the
+intervened activation. Nonlinearities can make it miss a large effect or
+overstate a small one. `--steps N` averages gradients along the embedding
+path from corrupt to clean at fractions `0/N` through `(N-1)/N`. This
+integrated-gradients variant follows EAP-IG (Hanna et al. 2024). Each
+additional step needs another forward and backward evaluation. `--compare`
+also runs exact patching and reports agreement.
 
 ```
 $ indra patch induction.safetensors --clean ... --corrupt ... --pos 31 --target 101 --other 55 \
@@ -110,10 +125,11 @@ The estimates find the right sites, but their sizes are only rough. On the arith
 attribution gives the carry head L0H1 0.13 where exact patching gives 0.99. With `--steps 8` it
 gives 0.56 and ranks L0H1 first.
 
-`--method mixed` combines the two methods. Attribution estimates every site, then exact patching
-re-measures the `--verify K` sites with the largest estimates (K = 10 unless given). The measured
-sites are exact; every other entry is still an estimate. It costs attribution plus K forward
-passes. Entries marked `*` were measured exactly:
+`--method mixed` verifies up to `--verify K` eligible sites ranked by absolute
+estimated effect (default 10). The exact jobs reuse the attribution baselines.
+The CLI marks verified entries with `*`. In [Python](api.md#analysis) use
+`result["exact"]` to locate them and `result["estimate"]` to inspect the
+original estimates. Other entries retain their estimates.
 
 ```
 $ indra patch arith.safetensors --clean-text "58291+76834=+5" --corrupt-text "58297+76834=+1" \
@@ -150,15 +166,16 @@ The output reports how far off the measured sites' estimates were and the larges
 unmeasured. When the estimates were far off, unmeasured sites may be too. Exact patching (the
 default) has no such risk.
 
-The gradients come from `Model::run_with_gradients` (or `metric_gradients`): a backward pass that
-produces activation gradients only, no weight gradients. It costs about one forward pass. On macOS it
-runs on the GPU wherever a single forward pass of the same tokens would, hooks included: a hook that
-edits an activation pauses the pass there, as in a forward pass, and the backward pass then takes the
-edited value as the activation. Every hook point's gradient is available either way. With `--fp16`
-weights, the GPU's gradient pass multiplies in float32 (a forward pass there rounds the inputs to
-fp16), so its activations can differ from a forward pass's by about 1e-3 relative; attribution
-patching takes the clean and corrupted activations from forward passes alike, so positions the
-corruption can't reach still show no effect.
+`Model::run_with_gradients` and `metric_gradients` calculate activation
+gradients only. A public C++ gradient callback receives the full logit
+matrix. An attribution patch step seeds the gradient at the predictor and
+backpropagates through earlier tokens. The backward pass uses the activation
+left by an editing hook. It does not differentiate the hook function.
+
+With `--fp16` weights, ordinary GPU activation-gradient passes use float32
+multiplies. Their activations can differ from an FP16 forward pass. The
+patching code keeps the clean and corrupted baselines on matching forward
+paths. For device choices see [placement](architecture.md#cpu-or-gpu).
 
 ## Jacobian lens
 
@@ -184,7 +201,10 @@ python -m indranet_hf.jlens lens.pt lens.safetensors                            
 
 - **Cost.** One prompt takes `d_model` backward passes, run in batches from one forward pass. It's slow
   on the CPU and meant for the GPU. The reference's README finds about 100 prompts usable; the paper
-  uses 1,000. Progress is saved every 5 minutes, and the same command resumes a stopped fit.
+  uses 1,000. The CLI checkpoints every 5 minutes by default. Repeat the
+  command with matching inputs to resume. In Python pass `checkpoint=`
+  explicitly. With the default `skip_first=16`, a usable prompt must have
+  at least 18 tokens after truncation.
   `JacobianLens::merge` joins lenses fitted on different prompts.
 - **Precision.** With fp16 weights on the GPU, the backward passes' multiplies take fp16 inputs. On
   random models of 0.13B and 0.9B parameters that moved the Jacobians by about 1e-4 relative, less
@@ -204,22 +224,24 @@ python -m indranet_hf.jlens lens.pt lens.safetensors                            
 
 ## Approximations and limits
 
-- **DLA** freezes the final norm's scale (standard practice). It is not defined for post-norm
-  models. With sandwich norm it attributes whole attention layers, since per-head outputs pass
-  through a norm.
+- **DLA** freezes the final norm's scale and decomposes the logit or logit
+  difference before any final softcap. It requires an additive residual
+  stream. Post-norm models are unsupported. With sandwich norm it attributes
+  whole attention layers, since per-head outputs pass through a norm.
 - **Weight-based tools** fold each norm's weight into the adjacent matrices but ignore its scale
   and centering. Q/K composition ignores RoPE's position-dependent rotation (the tool prints a
   note). Compare composition scores with the printed random baseline, not against zero.
 - **Head scores** use random repeated sequences, as is standard for finding induction heads.
-- **Patching** reports each patch's raw effect (`patched − corrupted`) and its normalized value,
-  that effect divided by the gap `clean − corrupted`. If the corruption doesn't change the metric
-  (gap 0), normalized values are undefined: `PatchResult::normalized()` is false, and `indra patch`
-  says so and shows raw effects instead of a table of NaN. If the gap is under 1 it warns, because
-  dividing by a small gap amplifies noise. `.` in a table marks a site that doesn't exist (e.g.
-  `mlp_out` on an attention-only layer).
-- **Attribution patching** is a first-order estimate of patching (see above). It is reliable for
-  ranking sites, not for their exact size. **Mixed patching** is exact at the sites it measures;
-  the rest are estimates.
+- **Patching** reports `effect = patched - corrupt` and `values = effect / gap`
+  where `gap = clean - corrupt`. The gap must be finite and its magnitude
+  must exceed `1e-5 * max(1, abs(clean), abs(corrupt))`. Otherwise
+  `PatchResult::normalized()` returns false, `values` contains NaNs and
+  the CLI shows raw effects. A small gap amplifies rounding, including
+  differences between a single-row readout and a full matrix product.
+  A dot in the CLI table marks a missing site such as `mlp_out` in an
+  attention-only block.
+- **Attribution patching** can miss or misrank sites. Mixed patching verifies
+  only the selected entries. Use exact patching to check sites below the cutoff.
 - **Mean ablation** replaces a head's output with its average over *reference* sequences: per
   position when they match the input's length, otherwise one pooled mean. It never averages over
   the input being tested. That would copy later tokens into earlier positions and break causality;
@@ -229,6 +251,8 @@ python -m indranet_hf.jlens lens.pt lens.safetensors                            
   `head_means` and `ablate_head`. `ablate` measures next-token loss over the whole sequence, so for
   formats with unpredictable parts (like the arithmetic prompts) the per-head numbers include that
   noise.
-- **Scope:** one sequence at a time, float32 arithmetic (weights in fp16 and fp16 GPU inputs with
-  `--fp16`), CPU plus the GPU on macOS (`--device`). Only built-in
-  indranet components can be exported.
+- **Batching.** The CLI patch command takes one clean and corrupted pair.
+  The engine batches sites internally. For multiple prompts, the public
+  `logit_lens_batch` and `direct_logit_attribution_batch` calls accept one
+  predictor per prompt. Use [`run_batch`](api.md#batches-and-prefixes) for
+  custom captures and interventions.

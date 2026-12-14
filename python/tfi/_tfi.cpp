@@ -738,9 +738,10 @@ NB_MODULE(_tfi, mod) {
             "Many prompts (token lists or strings) in as few passes as batching.max_rows allows, each in its own "
             "positions 0..: ([logits per prompt], [{hook name: activation} per prompt]). logits and rows choose the "
             "rows kept of the logits and of the activations of the hook points in names: 'all', 'last', 'positions' "
-            "(positions: one list per prompt, negative from the end) or 'none'. blocks.l.attn.hook_pattern in names: "
-            "the attention weights of the rows kept over the prompt's own keys, (heads, rows, T), after masks (made "
-            "for those rows only). Each prompt's results are its own pass's, up to rounding. hooks: one dict, which "
+            "(positions: one list per prompt, negative from the end) or 'none'. names=None captures nothing. "
+            "Ordinary captures follow shared hooks and precede per-prompt hooks. blocks.l.attn.hook_pattern "
+            "keeps the selected queries' weights after masks, shaped (heads, rows, keys) including prefix keys. "
+            "hooks: one dict, which "
             "sees the stacked passes (rows of every prompt), or a list with a dict (or None) per prompt, each seeing "
             "its prompt's rows, its Interventions run on the GPU there. "
             "At hook_pattern only Intervention.mask, in each prompt's own positions. prefix (a KVBatch from prefill): "
@@ -815,11 +816,10 @@ NB_MODULE(_tfi, mod) {
     // --- generation ----------------------------------------------------------------------
     nb::class_<PromptCache>(
         mod, "PromptCache",
-        "Keys and values of a text generate() ran, for later calls to start from (generate(..., prompt_cache=)): a "
-        "call reuses the longest prefix its prompt shares with tokens, computes only the rest, and leaves the cache "
-        "holding its own prompt and new tokens. So a conversation's next turn, or another question after the same "
-        "system prompt, runs only what is new. Output is a fresh call's up to rounding. For one model (another starts "
-        "it over); not with hooks that edit activations.")
+        "Pass the complete prompt to generate(..., prompt_cache=cache). It reuses the longest matching prefix "
+        "of cache.tokens up to the penultimate prompt token. The last prompt token runs to predict the first "
+        "new token. Only processed positions are cached, so the last generated token can be absent. Reuse can "
+        "change rounding. Changing models clears the cache. Editing hooks are refused. Use one call at a time.")
         .def(nb::init<>())
         .def_prop_ro(
             "tokens", [](const PromptCache& c) { return c.tokens; }, "The text the cache holds.")
@@ -900,19 +900,20 @@ NB_MODULE(_tfi, mod) {
         "New token ids continuing prompt (token ids, or text for the model's tokenizer), with a KV cache. Greedy at "
         "temperature 0; otherwise sampled from the top_k most likely and the fewest reaching top_p, reproducibly from "
         "seed. Stops at stop_tokens, the model's eos_tokens (unless stop_at_eos is False), or when on_token(token) "
-        "returns False. hooks (editing) and captures (reading only) apply at every step: the prompt's pass, then each "
-        "new token's. With trace, returns (tokens, steps): per new token a dict of its probability, the top tokens, "
-        "and (trace_lens) the logit lens at its position, (trace_dla) direct logit attribution of its logit, "
+        "returns False. hooks (editing) and captures (reading only) see the uncached prompt, then each new token "
+        "used to predict another. With trace, returns (tokens, steps). Each step gives the position that predicted "
+        "the token, its probability before sampling filters, the top tokens, (trace_lens) the logit lens at that "
+        "position, (trace_dla) direct logit attribution of the chosen logit, "
         "(trace_attention > 0) each head's most attended positions. speculate=K: speculative decoding, each step "
         "proposing up to K tokens that the model checks in one pass, from draft (a smaller model with the same "
         "tokenizer) or else from earlier in the text (the tokens after the last occurrence of the last ngram tokens). "
         "Only the speed changes: greedy output is the same up to rounding, sampled output has the same distribution "
-        "(not the same tokens for a seed). Hooks and captures see what they see without speculation: one row per "
+        "(a seed can give different tokens). After the prompt, hooks and captures see one row per "
         "call, kept tokens only, in order, so they can keep state or pick rows. Hooks whose edits can't be predicted "
         "get little or no speedup. A draft "
         "with a smaller vocabulary stops proposing once the text holds a token past it. A stats dict receives "
-        "steps, drafted, accepted and reruns. prompt_cache (a PromptCache): start from its keys and values where the "
-        "prompt shares its text, and leave it holding this call's prompt and new tokens.");
+        "steps, drafted, accepted and reruns. Pass a PromptCache as prompt_cache to reuse matching processed "
+        "positions. The last prompt token always runs when predicting a new token.");
 
     mod.def(
         "generate_batch",

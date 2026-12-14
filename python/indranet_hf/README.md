@@ -2,17 +2,22 @@
 
 Converts a Hugging Face checkpoint into an IndraNet model file that `indra` and the C++ API load. It
 is independent of the `indranet` package and of PyTorch: it needs only numpy, plus `huggingface_hub`
-if you want it to download from the Hub.
+if you want it to download from the Hub. From the repository root, set
+`export PYTHONPATH="$PWD/python"` for local conversion with NumPy. To install
+the package and Hub dependencies together use `python -m pip install -e "python[hf]"`.
 
 ```bash
 python -m indranet_hf path/to/checkpoint model.safetensors           # a folder with config.json + *.safetensors
 python -m indranet_hf Qwen/Qwen2.5-0.5B qwen.safetensors             # a Hub repo id (pip install huggingface_hub)
-python -m indranet_hf path/to/checkpoint model.safetensors --dtype float16
-python -m indranet_hf path/to/checkpoint --config-only               # print the IndraNet config, write nothing
+python -m indranet_hf path/to/checkpoint model-f16.safetensors --dtype float16
+python -m indranet_hf path/to/checkpoint --config-only               # print config without writing an engine file
 build/indra info model.safetensors
 ```
 
-Run it from the repository root with `python/` on the path (`pip install -e python` does that), or:
+For Hub inputs, `--revision` accepts a branch, tag or commit. `--config-only`
+checks configuration translation. Full conversion also validates tensor names,
+shapes and biases. `--no-vocab` omits both the vocabulary and tokenizer, so
+use `--tokens` for those files. The equivalent Python entry point is `convert`.
 
 ```python
 from indranet_hf import convert, translate_config
@@ -25,8 +30,8 @@ summary = convert("path/to/checkpoint", "model.safetensors", dtype="auto")
 |---|---|---|
 | `llama` | Llama 1/2/3.x, TinyLlama, SmolLM, ... | optional `attention_bias` / `mlp_bias` |
 | `mistral` | Mistral 7B v0.x | sliding window |
-| `qwen2` | Qwen1.5, Qwen2, Qwen2.5 | q/k/v biases; sliding layers above `max_window_layers` |
-| `qwen3` | Qwen3 (dense) | per-head q/k RMSNorm |
+| `qwen2` | Qwen1.5, Qwen2, Qwen2.5 | Q/K/V biases, optional sliding attention starting at zero-based `max_window_layers` |
+| `qwen3` | Qwen3 (dense) | Per-head Q/K RMSNorm, optional sliding attention |
 | `phi3` | Phi-3, Phi-3.5, Phi-4-mini | fused qkv and gate/up split; partial RoPE |
 | `gemma` | Gemma 1 | `1 + w` norms, scaled embeddings, GeGLU |
 | `gemma2` | Gemma 2 | plus sandwich norms, softcaps, alternating sliding layers |
@@ -34,10 +39,10 @@ summary = convert("path/to/checkpoint", "model.safetensors", dtype="auto")
 | `gpt2` | GPT-2 | Conv1D weights transposed, fused qkv split |
 | `gpt_neox` | Pythia, GPT-NeoX | per-head fused qkv, partial RoPE, parallel residual |
 
-Refused, with a message saying why: mixture-of-experts and other model types (among them Gemma 3's
-multimodal checkpoints, `model_type` `gemma3`, which the 4B and larger models ship as), and any
-tensor the converter doesn't recognise (rather than silently dropping a weight). Weights must be
-safetensors: PyTorch pickles (`.bin`) are not read, because loading one can run code.
+Check `config.json` for the exact `model_type`. The [family registry](families.py)
+rejects unsupported types, including mixture-of-experts models, `gemma3`
+multimodal checkpoints, Gemma 4 and Qwen3.5. Weights must be safetensors.
+The converter rejects unrecognized weights and does not load `.bin` pickles.
 
 RoPE scaling (`rope_scaling` / `rope_parameters`) carries over: `linear`, `dynamic`, `llama3`
 (Llama 3.1+), `yarn` and `longrope` (Phi-3.5, Phi-4-mini, the 128K Phi-3 models). `dynamic` and
@@ -50,8 +55,8 @@ the engine computes them exactly up to that length and refuses longer sequences.
   doesn't describe the computation: part of it is in each family's modeling code, and that part is
   encoded here (`families.py`). Layers that differ (sliding window, RoPE base, rotated fraction or
   scaling) become `layer_overrides`. The original `config.json` is kept in the file's metadata as
-  `hf_config`; a model downloaded from the Hub also records `hf_repo` and `hf_commit`, the commit
-  the download was of.
+  `hf_config`. Hub downloads record `hf_repo` and, when the snapshot path
+  identifies the revision, `hf_commit`.
 - **Writing:** the file is written under a temporary name next to the output and renamed when
   complete, so a failed or interrupted conversion leaves an earlier file there as it was.
 - **Weights:** renamed to IndraNet's names, with fused matrices split and transposed ones turned
@@ -70,11 +75,11 @@ the engine computes them exactly up to that length and refuses longer sequences.
   such as Qwen2's `["qkv"]` (parts: `qkv`, `o`, `mlp`, `norm`). The engine requires those biases and
   refuses any other. A part that is only partly there (a q bias without k and v) is refused.
 - **Tokenizer:** the parts of `tokenizer.json` the engine uses (normalizer, pre-tokenizer, BPE model,
-  added tokens, post-processor), so `indra --text` and `indra tokenize` give the ids Hugging Face's
-  `tokenizers` gives, BOS included. GPT-2's older `vocab.json` + `merges.txt` become the byte-level
+  added tokens and post-processor). The stored post-processor controls special
+  token insertion, including BOS. GPT-2's older `vocab.json` + `merges.txt` become the byte-level
   BPE tokenizer they describe. A tokenizer that uses something the engine doesn't implement (a
   Unigram or WordPiece model, NFKC) is left out, with a warning. `--text` then takes the longest
-  vocabulary entry at each step, and you can tokenize in Python and pass ids instead.
+  vocabulary entry when one is available. For exact inputs, tokenize externally and pass IDs.
 - **Vocabulary:** the token strings, decoded for display, so results print tokens as text.
 
 ## Tests

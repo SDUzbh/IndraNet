@@ -6,7 +6,11 @@ run (seed 0, Apple M-series GPU via MPS), trimmed for length.
 
 ## Quick start
 
+Run these commands from the repository root. Use `build/indra` for the
+transcripts below, or add the build directory to your `PATH`.
+
 ```bash
+python -m pip install -e "python[dev]"
 python examples/arithmetic/arithmetic.py train --out arith.pt           # ~3 min on an M-series GPU
 python examples/arithmetic/arithmetic.py eval arith.pt
 python examples/arithmetic/arithmetic.py calc arith.pt "58291+76834" "10000-1" "999*999"
@@ -20,11 +24,24 @@ Everything for this example is in this folder:
 | File | What it is |
 |---|---|
 | [task.py](task.py) | The task: format, tokenizer, random problems, evaluation, calculator parsing |
-| [arithmetic.py](arithmetic.py) | Command-line script: `train`, `eval`, `calc`, `export` |
+| [arithmetic.py](arithmetic.py) | Training, evaluation, calculation, export and reference data via `train`, `eval`, `calc`, `export` and `problems` |
 | [test_arithmetic.py](test_arithmetic.py) | Tests, including an end-to-end train → calc → export → indra run (`python -m pytest examples/arithmetic`) |
 | README.md | This walkthrough |
 
 It uses the `indranet` Python package for the model and `indra` for the analysis; nothing else in the repo depends on it.
+
+For mean ablation, sample independent reference problems using the saved
+task's format. `problems` writes one complete sequence per line. Its
+positional count controls the size of the reference set.
+
+```bash
+python examples/arithmetic/arithmetic.py problems arith.pt 12 > reference.txt
+build/indra ablate arith.safetensors --text "58291+76834=+521531" --mode mean --reference-file reference.txt
+```
+
+The ablation score is the change in next-token loss across the sequence.
+Use [patching](../../docs/methods.md#attribution-and-mixed-patching) to ask
+about a particular digit at a chosen predictor position.
 
 ## The format
 

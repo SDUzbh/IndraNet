@@ -4,45 +4,46 @@
 
 The engine, tfi, is one library built from layers. Each layer may use only the layers below it.
 The command line (`tools/indra.cpp`) and the Python bindings (`python/tfi/_tfi.cpp`) are thin
-drivers over the public API in `include/tfi/`. Models reach the engine only as files: safetensors
-and a config, written by `indranet.export` or the Hugging Face converter (`python/indranet_hf`).
+drivers over the public API in `include/tfi/`. `Model::load` reads a safetensors file with
+the model config in its metadata, written by `indranet.export` or the Hugging Face converter
+(`python/indranet_hf`). C++ callers can also construct a `Model` from a config and a map of tensors.
 
 ## Layers
 
 | Layer | Directory | What it holds | May use |
 |---|---|---|---|
-| support | `src/support/` | JSON, fp16 conversion, vector math, what limited precision did and its messages (`numerics.h`), threads (`parallel.h`: `parallel_for`, `side_by_side`; `set_num_threads`), the engine's settings and their config files (`settings.h`) | nothing |
+| support | `src/support/` | JSON, fp16 conversion, vector math, precision diagnostics, threading (`parallel.h`), settings and config files (`settings.h`) | nothing |
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
-| backend | `src/backend/` | the GPU backend interface (`backend.h`: `Gpu`, the op programs `Gpu::Seq` records, `Gpu::Batch`), its backend-neutral side (`backend.cpp`), each backend in a folder of its own (`metal/`), chunked GPU work, the device setting (`set_device`) | core, support |
+| backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
 | model | `src/model/` | Model math and named hooks (`model.cpp`), forward requests and row mapping (`execution.cpp`), KV storage (`kv.cpp`), backward math (`grad.cpp`), GPU lowering (`gpu_lowering.cpp`), prompt and analysis adapters (`batch.cpp`, `jobs.cpp`), planning and placement | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
-Each public header belongs to the layer that implements it: `json.h`, `device.h`, `numerics.h` and `settings.h` to support,
-`tokenizer.h` to text, `tensor.h`, `weight.h`, `config.h` and `safetensors.h` to core,
-`model.h` and `batch.h` to model, `analysis.h` and `jlens.h` to analysis, and `generate.h` and `runtime.h` to generation.
+`PUBLIC_OWNER` in [check_layers.py](../tools/check_layers.py) assigns each
+public header to a layer. For example, `device.h` belongs to support because
+it declares `set_num_threads`. The backend implements its `set_device` function.
 Internal headers live next to their sources and are included by path (`"model/ops.h"`). Those
 paths are never part of the public API.
 
 ## How the layers are checked
 
-Two checks back each other up. Both read the layers from `CMakeLists.txt` (`TFI_LAYERS`,
-`tfi_deps_<layer>`):
+Both checks read the layers from `CMakeLists.txt` (`TFI_LAYERS`, `tfi_deps_<layer>`).
 
-- **Includes:** `tools/check_layers.py` (the ctest test `layers`) checks that every `#include` in
+- **Include checks** in `tools/check_layers.py` (the CTest test `layers`) verify that each local include in
   `src/` and `include/tfi/` stays within its layer or below.
-- **Links:** with `-DTFI_CHECK_LAYERS=ON`, CMake also builds each layer as a shared library linked
+- **Link checks** use `-DTFI_CHECK_LAYERS=ON`. CMake builds each layer as a shared library linked
   only to the layers below it. A call into a layer above then fails to link, even when the caller
-  declared the function itself. CI builds this on every push.
+  declared the function itself. CI builds this on pushes to `main` and on pull requests.
 
 ```bash
 python3 tools/check_layers.py
 cmake -S . -B build-layers -DTFI_CHECK_LAYERS=ON -DTFI_BUILD_TOOLS=OFF && cmake --build build-layers
 ```
 
-A new source file goes in its layer's directory, and CMake and make pick it up there. A file
-anywhere else in `src/` stops CMake with an error.
+Put new `.cpp` files directly in their layer's directory so CMake and make pick them up.
+CMake rejects stray `.cpp` files in `src/` or an unregistered immediate subdirectory.
+Nested backend sources such as `src/backend/metal/metal.mm` are listed explicitly in both builds.
 
 ## Model execution
 
@@ -84,8 +85,8 @@ Computing a one-row matrix product can round differently from selecting a row
 after a full product. A small clean–corrupt gap can amplify that difference in
 normalized patch effects.
 
-`StateView` maps a segment to one source. Its `start` in the row layout limits the
-visible history independently of the source's capacity. Host sources pair `KVRef`
+`StateView` maps each segment to a source. `RowBatch::start` gives the length of
+the visible history independently of the source's capacity. Host sources pair `KVRef`
 keys and values by layer. On the GPU the same index selects a `GpuKV` region.
 `ActivationCache` stores observations. Patching borrows its baseline K/V without
 prefilling again. `KVCache` and `KVBatch` own persistent state. After user hooks,
@@ -94,7 +95,10 @@ for a read-only suffix. CPU writes are staged and validated before commit.
 
 A speculative overwrite keeps the stored tail for replay. `size()` still describes
 stored positions. `valid_` marks the usable prefix and `stale_from_` records the
-lowest block that must be repaired next. Appending across a stale tail is rejected.
+lowest block affected by an overwrite. Repair stale positions in order, starting
+at that block or earlier, or truncate the tail. Until then, an append or a token
+suffix that would read the whole cache is rejected. A planned residual pass can
+still read any shorter prefix within `valid_`.
 Generation controls replay, truncation, sampling and the `PromptCache` lifecycle.
 A change confined to `hook_final` uses `rerun_final` to unembed one row and
 leaves every cache entry valid.
@@ -156,30 +160,43 @@ KV from every block, so ordinary append starts at block zero.
 ### Backend selection and verification
 
 Backends implement [backend_impl.h](../src/backend/backend_impl.h) in their own
-folders. Metal (`src/backend/metal/`) is the current implementation. `Gpu::create`
-selects a device at runtime. Set `TFI_BACKEND` to its name or `none` for CPU.
+folders. Metal (`src/backend/metal/`) is the current implementation. Both builds
+enable it by default on macOS 26 with the macOS 26 SDK or newer. To omit Metal
+from a fresh build, use `make METAL=0` or configure CMake with `-DTFI_METAL=OFF`.
+
+`Gpu::create` tries the compiled backends at runtime. `TFI_BACKEND=metal` selects
+Metal and `TFI_BACKEND=none` disables discovery. Requesting an unbuilt name
+raises an error during discovery. The device policy is separate. The default
+is `Device::Both`, or `Device::Cpu` with `TFI_NO_GPU=1`. An explicit `set_device`
+overrides that default. `Device::Gpu` requires a working device.
+
 Only a backend's folder may include its GPU API's headers. Only `src/backend/`
 and the CPU linear algebra in `src/core/tensor.cpp` may test `TFI_WITH_METAL`
 or `TFI_USE_ACCELERATE`. The layer checker enforces these boundaries.
 
-`TFI_BACKEND=<name> build/tfi_tests --group gpu` checks the backend against CPU
-results. GPU tests are skipped when a device is unavailable. The analysis group
+`TFI_BACKEND=metal build/tfi_tests --group gpu` checks a Metal build against CPU
+results. Registry, chunking and placement tests run even without GPU hardware.
+Device comparisons require an available GPU. The analysis group
 also exercises shared prefixes, cached joins and speculative repair on each
 available device.
 
 ## The planner and the job executor
 
-`src/model/planner.h` keeps consecutive prompts together under the configured row
-and logit limits. For patching and ablation, `plan_job` instead groups items by
-cost, asks placement once per job and schedules the most expensive batches first.
+In [planner.cpp](../src/model/planner.cpp), `plan_prompts` keeps consecutive
+prompts together under the configured row limit. With all logits requested,
+the default limit also accounts for logit memory. A positive `max_rows` overrides
+both limits. A longer prompt runs alone. For patching and ablation, `plan_job`
+packs items by layer and row count, asks placement once per job and schedules
+the most expensive batches first.
 Patching may fill a batch with sites from successive layers. `RowBatch::join`
 records each segment's entry block. Earlier blocks operate on the active rows
 only. The analysis selects the sites and prunes impossible effects.
 
 `run_job` in `src/model/jobs.cpp` builds a forward request for each planned batch
 and runs independent batches in parallel. `JobBatch` makes the planner's item order
-and the execution layout available to the caller. Prompt captures run after
-shared edits and before local edits. Job captures observe the edited segment.
+and the execution layout available to the caller. Ordinary prompt captures run
+after shared edits and before local edits. Pattern captures include both shared
+and local masks. Job captures observe the edited segment.
 `Hooks::add_segments` translates local rows and can combine compatible exact-name
 edits across disjoint segments. It preserves the ordering of callbacks, captures,
 masks and edits within each segment.
@@ -204,50 +221,63 @@ of `src/analysis/`.
 
 ## CPU or GPU
 
-Every rule that chooses between the CPU and the GPU for a pass lives in `src/model/placement.h`:
-- single passes;
-- cached and generated passes;
-- the linear layers, unembedding, blocks and attention of batched passes;
-- gradient passes;
-- whether attribution patching's gradient runs use the GPU;
-- the Jacobian lens's backward passes.
+[placement.h](../src/model/placement.h) declares the placement rules and
+[placement.cpp](../src/model/placement.cpp) implements them. The model and
+analyses share these rules so that, for example, attribution patching can use
+the same clean and corrupted baselines as exact patching.
 
-Analyses and the model ask placement instead of comparing sizes themselves. That way, passes that
-must agree are always placed alike. Attribution patching's clean and corrupted runs are one
-example: their metrics must equal exact patching's, bit for bit.
+In the default `Device::Both` mode, `gpu_rows(m, fp16)` gives a row threshold.
+Divide the [row work setting](settings.md#placement) for the multiply precision
+by the average number of matrix weights per block, round up and clamp to
+`[1, placement.gpu_min_rows]`. With the defaults, a model with 10 million such
+weights per block has a threshold of 100 rows. Placement also depends on the pass.
 
-The rules weigh a pass's size against the model's. A pass goes to the GPU from `gpu_rows(m, fp16)` rows: 256
-(`placement.gpu_min_rows`), or fewer for a model whose layers are large enough that the rows times one layer's
-weights reach `placement.gpu_row_work_fp16` (or `_fp32`). Models of up to about 4M weights a layer keep the 256; a
-12x768 model starts at 142 rows, Llama 3.2 1B at 17, Qwen3 4B at 10, Qwen3 8B at 6. Batched passes with float32 multiplies unembed on the CPU (`placement.gpu_unembed_rows_fp32`), where
-MPS was 3 times slower.
+- A single forward pass normally needs enough rows and enough total work to
+  start the GPU. Once started, it can also take shorter passes of at least two
+  rows based on layer size or work per layer. With `placement.gpu_start=1`,
+  models at or above `placement.decode_weights` use these rules from the start.
+  The first call with one empty `KVCache` follows the single-pass rule.
+- Continuations, `KVBatch` calls, `prefill` and `run_batch` can use the GPU when
+  either the row threshold or `placement.decode_weights` is met. The fused path
+  requires GPU attention support for every layer and includes the requested
+  logits. A full pattern callback on a single continuation uses CPU attention.
+- Patching and ablation count the work of eligible batches toward GPU startup.
+  Blocks can run on the GPU while attention runs on the CPU. For a separate
+  batched unembedding, `placement.gpu_unembed_rows_fp32` normally keeps float32
+  work on the CPU. GPU-only mode bypasses this threshold.
+- `run_with_gradients` uses single-pass placement. Attribution steps have their
+  own batch plan, counting a forward and backward pass as three forward passes
+  for startup. Jacobian lens pullbacks count rows across all directions.
 
-The thresholds the rules compare against are settings ([settings.md](settings.md)): numbers a config file can change
-without rebuilding, listed in `src/support/settings.h` and read where they are used (`gpu_min_rows`, `gpu_min_work`
-in placement.h). The GPU's capabilities (`Gpu::caps`, which kernels a head size can use) stay in `src/backend/`. The tests' switches for these rules (`set_gpu_attention` and the
-others) are in placement.h too.
+`gpu_lowering.cpp` records blocks and their backward passes as `Gpu::Seq`
+operations using the same weights and config as the CPU. The
+[unit tests](testing.md) compare the paths. The backend reports device
+capabilities through `Gpu::caps` and separate attention kernel queries.
 
-The GPU computes what the CPU computes. `gpu_lowering.cpp` records each block, and its backward
-pass, as `Gpu::Seq` operations, from the same weights and config as `Model::block` and grad.cpp's
-backward pass. The unit tests hold the two to each other (see [testing.md](testing.md)).
+### Hooks on the GPU
 
-Hooks reach a GPU pass in two ways. Captures with no hook function (`Hooks::add_store`, `run_with_cache`) and
-declarative interventions (`Hooks::add_intervention`) become ops of the pass (`Hooks::device_steps`): a capture is
-a copy into a capture slot, handed to the store after the run on another thread while the next layer runs; an
-intervention is the backend's `edit` op, or its `project` op for a projection (`Intervention::Op::project`: the
-rows' spans gathered, c = Qᵀ(x − t) and Q c by two fp32 multiplies, written back). An attention mask
-(`Intervention::Op::mask` at hook_pattern) is no edit of a pattern, which a GPU pass doesn't make: attention runs as
-always, then the `attention_mask` op makes the masked (row, head) pairs' output again, the masked keys left out of
-the weighted sum but kept in the softmax's sum; on the CPU the weights are zeroed in each attention path. A batched
-pass's per-sequence hooks (`forward_cached` with one `Hooks` per sequence: `run_batch`'s `prompt_hooks`,
-`generate_batch`) join the pass's own (`Hooks::add_segments`): interventions on their sequence's rows, masks in its
-positions, hook functions and captures on a slice of its rows. Interventions given sequence positions
-(`Intervention::positions`) become ones given rows where a pass is set up (`Hooks::at_positions`: forward from 0,
-forward_cached from the cache's length, each segment of a batched pass from its start), left out of a pass that runs
-none of them. Some rows of a pattern (`Hooks::add_pattern_rows`,
-`run_batch`'s captures of hook_pattern) are made apart from the attention, from q and k for those rows alone: on
-the CPU per row, on the GPU by the `attention_rows` op into a capture slot, masks applied as it is handed over. The store's memory is reused (core/buffers.h): a cache passed again is
-refilled in its entries' memory, and memory given back (`tfi::recycle`; the Python bindings give back the arrays of
-activations once dropped) is kept mapped, up to `memory.capture_pool_bytes`, for the next captures of its size. A hook function instead ends the run at its hook point, reads the
-activation to the host and uploads what the function leaves, which costs a round trip per hook point (and on a
-device with memory of its own, a copy each way).
+`Hooks::device_steps` preserves the order of captures and declarative
+interventions. Captures can copy into a slot for asynchronous delivery.
+A callback that can change an activation stops the GPU pass at that point,
+reads the activation to the host and sends the result back. A declarative
+edit uses `edit` or, for a projection, `project`. The latter gathers the
+selected spans, computes c = Qᵀ(x − t) and Q c with two float32 multiplies,
+then writes the result back.
+
+`Hooks::at_positions` translates sequence positions into local rows, taking
+each segment's cached prefix into account. In a batch, put position-based
+edits in the per-sequence hooks. `Hooks::add_segments` maps them into the
+stack and restricts masks and callbacks to each sequence.
+
+At `attn.hook_pattern`, the GPU can apply a mask without storing the full
+pattern. The `attention_mask` operation recomputes the affected row and head
+outputs, excluding masked keys from the weighted sum while keeping them in
+the softmax denominator. The CPU zeroes their weights after softmax.
+`Hooks::add_pattern_rows` and `run_batch` can capture selected queries over
+all keys, including prefix keys. The GPU's `attention_rows` operation computes
+those rows from Q and K, and the capture receives them with masks applied.
+
+Stores reuse matching entries in an existing cache. The Python bindings
+return released activation arrays through `tfi::recycle`. The pool in
+[core/buffers.h](../src/core/buffers.h) retains up to
+`memory.capture_pool_bytes` for subsequent captures of the same size.
