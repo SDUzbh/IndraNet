@@ -1,11 +1,13 @@
 # Algorithms
 
-## Find operation and content commitment
+## Find commitment for a chosen factor
 
 [commit.py](commit.py) asks when changing the predictor's residual makes a
 model prefer a donor's next token. For **operation**, change the operation
 while keeping the inputs fixed. For **content**, change the inputs while
-keeping the operation fixed. Each contrast gets its own block number.
+keeping the operation fixed. The same search works for other named changes,
+including the claim being tested, the requested language and the answer code.
+Each contrast gets its own block number.
 
 ### Run a panel
 
@@ -52,6 +54,64 @@ rule a block out** even if all remaining pairs win. The fast search checks
 blocks in order and finishes every possible crossing until it finds the first.
 It makes no assumption about later reversals or which factor crosses first.
 Different batch sizes can change rounding near tied logits.
+
+### Match any number of factors
+
+Use [factor_pairs](contrasts.py) with a table of conditions in the same order
+as the predictor prompts. For example, a color claim can vary the card color,
+the color named in the claim and the mapping of true and false to letters.
+
+```python
+from algo.commit import CommitProbe
+from algo.contrasts import factor_pairs
+
+# Each row has a family ID, three conditions, prompt token IDs and a target ID.
+pairs = factor_pairs(rows, ("color", "claim", "code"))
+probe = CommitProbe(model, [r["tokens"] for r in rows], [r["target"] for r in rows])
+result = probe.find(pairs, full=True)
+```
+
+Each pair changes only one of the named factors. The other factors and
+`group_by` fields (default `"family"`) stay fixed. Use, for example,
+`group_by=("split", "family", "input_language")` to keep input language fixed
+when testing reply language. Include every relevant control in the grouping.
+The helper checks the declared conditions, not the text or token alignment.
+Keep using `squares` when the four-corner token checks are required.
+
+Within each group, provide each combination of observed levels once, with
+at least two levels per factor. A three-level factor produces six directed
+pairs per fixed setting of the other factors. Pairs are sorted by recipient,
+then donor. A boolean `eligible` mask on the original rows restricts both
+endpoints after the completeness check. For equal coverage across factors,
+mark an entire family eligible only when all its conditions pass. Without
+that mask, `probe.find` still requires both clean predictions to be correct.
+It requires distinct reference tokens for every pair. If two conditions have
+the same answer, use a separate diagnostic readout as described below.
+The threshold counts pairs, so larger groups can carry more weight.
+
+### Score a different outcome
+
+The default search compares the donor and recipient reference tokens. For
+questions such as whether a result transfers under a reversed code, the
+expected answer may differ from both tokens. Define that answer per trial
+and use [from_wins](contrasts.py) on a full curve from `transfer_curve` or a
+saved study. The following arrays contain one row per block from zero to the
+last block and one column per trial. `expected` and `keep` each have one
+entry per trial.
+
+```python
+from algo.contrasts import from_wins
+
+# Require the predicted token to win over the entire vocabulary without a tie.
+wins = (top_token == expected) & (top_logit > runner_up_logit)
+result = from_wins(wins, eligible=keep, threshold=0.8)
+```
+
+Choose `keep` from the unedited prompts, before looking at the interventions.
+Exclude trials where the explanations make identical predictions if the goal
+is to distinguish them. Keep off-label responses as failures. A sparse set of
+sampled blocks cannot establish a first or sustained crossing. An earlier
+effect that later disappears can have a `first` and no `sustained` crossing.
 
 ### Other inputs
 

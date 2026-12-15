@@ -1,9 +1,57 @@
 """Checks for both stored switch curves and live predictor transfers."""
 
+from itertools import product
+
 import numpy as np
 import pytest
 
 from algo.commit import CommitProbe, _search, from_counts, paired, projected_transfer, squares, transfer_curve
+from algo.contrasts import factor_pairs, from_wins
+
+
+def test_matching_uses_named_levels_and_original_indices():
+    rows = [dict(split=s, family=f, language=l, rule=r, code=c)
+            for s, f, l, r, c in product(("pilot", "test"), range(2), ("en", "fr", "zh"), range(2), range(2))]
+    np.random.default_rng(7).shuffle(rows)
+    keep = [i % 5 != 0 for i in range(len(rows))]
+    factors = ("language", "rule", "code")
+    pairs = factor_pairs(rows, factors, group_by=("split", "family"), eligible=keep)
+    for axis in factors:
+        expected = [(i, j) for i, x in enumerate(rows) for j, y in enumerate(rows)
+                    if keep[i] and keep[j] and [k for k in x if x[k] != y[k]] == [axis]]
+        assert pairs[axis] == expected
+
+
+def test_factor_panel_validation():
+    rows = [dict(family=0, a=i, b=j) for i, j in product(range(2), repeat=2)]
+    for bad in [rows[:-1], rows[:2]]:
+        with pytest.raises(ValueError, match="incomplete"):
+            factor_pairs(bad, ("a", "b"))
+    with pytest.raises(ValueError, match="duplicate"):
+        factor_pairs(rows + rows[:1], ("a", "b"))
+    with pytest.raises(ValueError, match="distinct"):
+        factor_pairs(rows, ("family", "b"))
+    with pytest.raises(ValueError, match="eligibility"):
+        factor_pairs(rows, ("a", "b"), eligible=[True])
+    assert factor_pairs(rows, ("a", "b"), eligible=[False] * 4) == {"a": [], "b": []}
+    assert factor_pairs(rows[:2], "b") == {"b": [(0, 1), (1, 0)]}
+
+
+def test_custom_outcomes_keep_the_same_trials_across_blocks():
+    # The recipient's code can assign the donor's result a different token.
+    top = np.array([[8, 5, 9], [7, 6, 9], [8, 6, 9], [7, 6, 9]])
+    keep = [True, True, False]
+    recoded = from_wins(top == [7, 6, 1], eligible=keep)
+    assert recoded == dict(counts=[0, 2, 1, 2], eligible=2, required=2, first=1, switched=2, sustained=3)
+    assert from_wins(top == [8, 5, 1], eligible=keep)["first"] == 0
+    assert from_wins(top == 6, eligible=keep, threshold=0.5)["sustained"] == 1
+    empty = from_wins(top == 6, eligible=[False] * 3)
+    assert empty["eligible"] == 0 and empty["first"] is None and empty["sustained"] is None
+    for bad in (top, np.array([True]), np.empty((0, 3), bool)):
+        with pytest.raises(ValueError, match="boolean"):
+            from_wins(bad)
+    with pytest.raises(ValueError, match="eligibility"):
+        from_wins(top == 6, eligible=top == 8)
 
 
 def test_first_need_not_be_sustained():
@@ -87,6 +135,8 @@ def test_square_alignment_and_eligibility():
     rows = [dict(square="s", corner=i, text=text, answer=" " + str(i), step=1)
             for i, text in enumerate(("a+=", "a-=", "b+=", "b-="))]
     probe, pairs = squares(Tokens(), rows[::-1])
+    named = [dict(square="s", op=i % 2, content=i // 2) for i in range(4)]
+    assert factor_pairs(named, ("op", "content"), group_by="square") == pairs
     assert pairs["op"] == [(0, 1), (1, 0), (2, 3), (3, 2)]
     assert pairs["content"] == [(0, 2), (1, 3), (2, 0), (3, 1)]
     probe.correct = [True, False, True, False]
@@ -130,7 +180,8 @@ def test_prefix_batch_matches_uncached_patch(tmp_path):
     probe = CommitProbe(model, prompts, targets)
     matrices = {name: np.stack([row[name].ravel() for row in probe.states]) for name in probe.names}
     cached = CommitProbe.from_cache(model, probe.prefix, probe.last, targets, targets, matrices)
-    pairs = {axis: [(i, i ^ bit) for i in range(4)] for axis, bit in (("op", 1), ("content", 2))}
+    conditions = [dict(family=0, language=i % 2, rule=i // 2) for i in range(4)]
+    pairs = factor_pairs(conditions, ("language", "rule"))
     full = probe.find(pairs, full=True, batch_rows=9)
     fast = probe.find(pairs, batch_rows=7)
     assert cached.find(pairs, batch_rows=7) == fast
@@ -145,6 +196,15 @@ def test_prefix_batch_matches_uncached_patch(tmp_path):
             counts.append(wins)
         assert full[axis]["counts"] == counts
         assert fast[axis]["first"] == from_counts(counts, 4)["first"]
+
+    # A study may expect a third token after applying the recipient's code.
+    donor_ids = [src for _, src in pairs["language"]]
+    expected = np.asarray(targets)[[3, 2, 1, 0]]
+    top = transfer_curve(model, probe.prefix, probe.last, matrices, donor_ids,
+                         lambda batch: [int(z.argmax()) for z in batch])
+    result = from_wins(top == expected)
+    assert result["counts"][-1] == 0
+    assert from_wins(top == np.asarray(targets)[donor_ids])["counts"][-1] == 4
 
     # Research archives also need the actual logits, including repeated recipients,
     # and can replay just a suffix of blocks using altered donor residuals.
