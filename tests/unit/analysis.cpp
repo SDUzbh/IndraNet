@@ -67,6 +67,61 @@ void test_logit_lens(const TransformerModel& m) {
     CHECK(lens.back().top_tokens[0] == topk(last.data, 1)[0]);
 }
 
+// Reference the original 64-position products, independently of how the grid groups stages.
+void test_lens_readouts() {
+    const auto cfg = tiny([](ModelConfig& c) {
+        c.max_seq_len = 80;
+        c.tie_embeddings = false;
+        c.final_logit_softcap = 4;
+        c.layer_overrides[0] = json::parse(R"({"mlp":"none"})");
+    });
+    const auto before = device();
+    for (const auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        const auto m = random_model(cfg, 31, format);
+        const auto points = lens_hook_points(m);
+        const bool have_gpu = m.gpu() != nullptr;
+        for (const auto dev : {Device::Cpu, Device::Gpu}) {
+            if (dev == Device::Gpu && !have_gpu) continue;
+            set_device(dev);
+            for (const int64_t T : {7, 67}) {
+                const Tokens t = seq(T, 46);
+                ActivationCache cache;
+                m.run_with_cache(t, cache, [&](const auto& n) { return std::ranges::find(points, n) != points.end(); });
+                set_setting("batching.logits_bytes", 17 * cfg.vocab_size * 4);
+                const auto grid = lens_grid(m, t, 3);
+                reset_setting("batching.logits_bytes");
+                CHECK(grid.k == 3);
+                CHECK(grid.stages == std::vector<std::string>({"embed", "L0.attn", "L1.attn", "L1.mlp"}));
+                CHECK(grid.top_tokens.size() == points.size() * T * 3);
+                for (size_t s = 0; s < points.size(); ++s) {
+                    const Tensor normed = m.final_norm(cache.at(points[s]));
+                    for (int64_t p = 0; p < T; p += 64) {
+                        Tensor logits = m.logits_from_final(rows(normed, p, std::min(T, p + 64)));
+                        for (int64_t j = 0; j < logits.shape[0]; ++j) {
+                            const size_t i = s * T + p + j;
+                            auto v = logits.row_view(j);
+                            softmax_(v);
+                            const auto best = topk(v, 3);
+                            for (size_t k = 0; k < best.size(); ++k) {
+                                CHECK(grid.top_tokens.at(i * 3 + k) == best[k]);
+                                CHECK_NEAR(grid.top_probs.at(i * 3 + k), v[best[k]], 1e-6);
+                            }
+                            if (p + j + 1 == T) {
+                                CHECK(grid.next_rank.at(i) == -1 && std::isnan(grid.next_prob.at(i)));
+                            } else {
+                                const auto id = t[p + j + 1];
+                                CHECK(grid.next_rank.at(i) == rank_of(v, id));
+                                CHECK_NEAR(grid.next_prob.at(i), v[id], 1e-6);
+                            }
+                        }
+                    }
+                }
+            }
+            set_device(before);
+        }
+    }
+}
+
 void test_dla(const TransformerModel& m) {
     const Tokens t = seq(11, 5);
     const DLAResult r = direct_logit_attribution(m, t, 10, 3, 4);
@@ -326,6 +381,31 @@ void test_optimized_patching_matches_naive(const TransformerModel& m, bool cpu_p
     CHECK(use_gpu());
 }
 
+void test_patch_readout() {
+    const auto cfg = tiny([](ModelConfig& c) {
+        c.tie_embeddings = false;
+        c.final_logit_softcap = 1.25;
+        c.vocab_size = 83;
+    });
+    const Tokens clean = seq(11, 72), corrupt = seq(11, 99);
+    for (const auto format : {WeightFormat::fp16, WeightFormat::fp32}) {
+        const auto m = random_model(cfg, 53, format);
+        for (const int64_t other : {0, 82, -1}) {
+            const auto r = patch_residual(m, clean, corrupt, "resid_pre", 8, 82, other);
+            const auto h = patch_heads(m, clean, corrupt, 8, 82, other);
+            check_close(r.effect, naive_patch(m, clean, corrupt, "resid_pre", 8, 82, other));
+            check_close(h.effect, naive_patch_heads(m, clean, corrupt, 8, 82, other));
+            if (other == 82) {
+                for (const auto* result : {&r, &h}) {
+                    CHECK(!result->normalized());
+                    for (float e : result->effect.data) CHECK(e == 0);
+                    for (float v : result->values.data) CHECK(std::isnan(v));
+                }
+            }
+        }
+    }
+}
+
 void test_patch_gap_threshold() {
     PatchResult r;
     r.clean_metric = 5.f, r.corrupt_metric = 5.f;
@@ -396,6 +476,60 @@ void test_ablation_and_scores(const TransformerModel& m) {
     CHECK(s.induction.shape == (Shape{2, 4}));
     for (float v : s.previous_token.data) CHECK(v >= 0.f && v <= 1.f + 1e-5f);
     CHECK(s.top_two_hop.size() == 5);
+}
+
+// Sum every path through the intermediate token, including positions with zero causal weight.
+// Cross head and reduction tiles separately. A one-token window ties all the candidate pairs.
+void test_two_hop_scores() {
+    for (const int64_t seg : {3, 5, 65}) {
+        const auto cfg = tiny([&](ModelConfig& c) {
+            c.max_seq_len = 2 * seg;
+            c.n_layers = 3;
+            c.layer_overrides[0] = json::parse(R"({"n_heads":2})");
+            if (seg == 3) {
+                c.n_layers = 6;
+                c.n_heads = 64;
+                c.n_kv_heads = 1;
+                c.d_head = 2;
+                c.mlp = "none";
+            }
+            if (seg == 5) c.sliding_window = 1;
+        });
+        const auto m = random_model(cfg, 87);
+        std::mt19937_64 rng(15);
+        std::uniform_int_distribution<int64_t> tok(0, cfg.vocab_size - 1);
+        std::vector<TwoHop> expected;
+        for (int sample = 0; sample < 2; ++sample) {
+            Tokens tokens(2 * seg);
+            for (int64_t i = 0; i < seg; ++i) tokens[i] = tokens[i + seg] = tok(rng);
+            ActivationCache cache;
+            m.run_with_cache(tokens, cache, [](const auto& name) { return name.ends_with("hook_pattern"); });
+            size_t index = 0;
+            for (int a = 0; a < cfg.n_layers; ++a)
+                for (int b = a + 1; b < cfg.n_layers; ++b) {
+                    const auto& w = cache.at(std::format("blocks.{}.attn.hook_pattern", a));
+                    const auto& r = cache.at(std::format("blocks.{}.attn.hook_pattern", b));
+                    for (int64_t i = 0; i < w.shape[0]; ++i)
+                        for (int64_t j = 0; j < r.shape[0]; ++j) {
+                            double sum = 0;
+                            for (int64_t t = seg; t < 2 * seg; ++t)
+                                for (int64_t k = 0; k < 2 * seg; ++k)
+                                    sum += double(r.at({j, t, k})) * w.at({i, k, t - seg + 1});
+                            if (!sample)
+                                expected.push_back({std::format("L{}H{}", a, i), std::format("L{}H{}", b, j), 0});
+                            expected[index++].score += static_cast<float>(sum / (2 * seg));
+                        }
+                }
+        }
+        std::ranges::sort(expected, std::ranges::greater{}, &TwoHop::score);
+        const auto scores = head_scores(m, seg, 2, 15);
+        CHECK(scores.top_two_hop.size() == 5);
+        for (size_t i = 0; i < scores.top_two_hop.size(); ++i) {
+            const auto& pair = scores.top_two_hop[i];
+            CHECK(pair.writer == expected[i].writer && pair.reader == expected[i].reader);
+            CHECK_NEAR(pair.score, expected[i].score, 1e-7);
+        }
+    }
 }
 
 void test_composition_matches_direct(const TransformerModel& m) {

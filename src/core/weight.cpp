@@ -324,7 +324,7 @@ Tensor Weight::to_tensor() const {
     return out;
 }
 
-Tensor linear(const Tensor& x, const Weight& W, const Weight* b) {
+static Tensor linear_impl(const Tensor& x, const Weight& W, const Weight* b, bool allow_direct) {
     if (W.dim() != 2) throw std::invalid_argument("linear weight must be 2-D");
     const int64_t in = W.shape[1], out = W.shape[0];
     if (x.size(-1) != in)
@@ -335,7 +335,7 @@ Tensor linear(const Tensor& x, const Weight& W, const Weight* b) {
     Tensor y(std::move(s));
     const int64_t n_rows = in ? x.numel() / in : 0;
     if (n_rows && out) {
-        if (n_rows <= direct_max_rows()) {
+        if (allow_direct && n_rows <= direct_max_rows()) {
             linear_direct_many(x.ptr(), n_rows, {&W}, {y.ptr()});
         } else if (!W.is_fp16()) {
             detail::gemm(/*trans_b=*/true, n_rows, out, in, x.ptr(), in, W.f32_data(), in, y.ptr(), out);
@@ -356,6 +356,10 @@ Tensor linear(const Tensor& x, const Weight& W, const Weight* b) {
     }
     return y;
 }
+
+Tensor linear(const Tensor& x, const Weight& W, const Weight* b) { return linear_impl(x, W, b, true); }
+
+Tensor detail::linear_gemm(const Tensor& x, const Weight& w) { return linear_impl(x, w, nullptr, false); }
 
 std::vector<Tensor> linear_many(const Tensor& x, const std::vector<const Weight*>& Ws,
                                 const std::vector<const Weight*>& bs) {

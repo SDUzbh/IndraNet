@@ -41,9 +41,9 @@ struct CaptureRows {
     }
 };
 
-// Public passes expose hook_final on all rows before selection. Internal last_logits can
+// Public passes expose hook_final on all rows before selection. Internal last_logits and last_final can
 // prune the last block after attention when its hooks allow it.
-enum class Output { logits, last_logits, final_rows, none };
+enum class Output { logits, last_logits, last_final, final_rows, none };
 
 // The request owns the layout for the duration of the call, including asynchronous capture delivery.
 // Preparation is also used by the gradient batches, which run their own mathematical program.

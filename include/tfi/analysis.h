@@ -39,6 +39,16 @@ std::vector<std::string> lens_hook_points(const TransformerModel& model);
 std::vector<LensEntry> logit_lens_from(const TransformerModel& model, const ActivationCache& cache, int64_t row,
                                        int64_t target = -1, int64_t k = 5);
 
+// Every position at every stage, in stage-major order. Top arrays have shape (stages, tokens, k),
+// next arrays (stages, tokens) with NaN and -1 at each final position. k is clamped to [1, vocab_size].
+struct LensGrid {
+    int64_t k = 0;
+    std::vector<std::string> stages;
+    std::vector<int64_t> top_tokens, next_rank;
+    std::vector<float> top_probs, next_prob;
+};
+LensGrid lens_grid(const TransformerModel& model, const Tokens& tokens, int64_t k = 5);
+
 // --- direct logit attribution --------------------------------------------------------
 // Split the final logit difference into contributions from the embeddings, every attention
 // head (or whole attention layer for sandwich norm), every MLP and the norm bias, treating

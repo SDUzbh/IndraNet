@@ -86,6 +86,10 @@ attention, captures, logits and cache writes.
 runs `TransformerModel::run_rows` and collects the requested output. Public logits expose every
 row to `hook_final` before selection. Internal patch jobs can ask for just the last
 logits and omit unused work after the last attention if no later hook needs those rows.
+For a logit difference, `Job::logit_tokens` selects the two unembedding rows
+once per job. The executor requests `last_final` and applies the selected
+weights and final logit softcap to each batch. Log-probability metrics still
+use the full vocabulary for normalization.
 Ablation can take normalized residuals and unembed them later. `forward_rows`
 and `forward_rows_final` are adapters for already stacked residuals.
 
@@ -237,6 +241,22 @@ segment and run the unembedding and its backward product in chunks bounded by
 `batching.logits_bytes` and `gpu.chunk_flops`. They reuse the logits buffer
 for derivatives. Callbacks still see one row at a time in segment order.
 Small products and single segments keep the per-segment CPU calculation.
+
+`capture_sequence` uses the usual single-sequence placement and an empty
+logit selection. DLA and the logit and Jacobian lenses retain only the
+requested position. The lens grid keeps every position. `run_vocabulary`
+stacks residuals across stages or prompts and reduces the projected rows in
+parallel. It bounds each chunk by 256 rows, `batching.max_rows` and the
+logit byte budget, with a minimum of one row. GPU chunks also respect
+`gpu.chunk_flops` and use FP32 inputs. Small direct CPU products stay
+separate from matrix products, including short tails of a stage, because a
+change in rounding can change token ranks.
+
+Two-hop head scoring packs the writer and reader attention probabilities
+for each intermediate position into tiles. The CPU multiplies these tiles
+with double accumulation, using Accelerate where available. Only pairs
+with the writer in an earlier layer compete for the top five. A tie at
+or above the cutoff uses the full sort to preserve the original ordering.
 
 Direct logit attribution stacks the directions after applying each prompt's
 own final norm scale. `run_layer_projections` in the job executor reads each

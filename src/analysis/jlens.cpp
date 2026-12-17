@@ -437,9 +437,8 @@ std::vector<LensEntry> jacobian_lens(const TransformerModel& m, const JacobianLe
     if (pos < 0 || pos >= std::ssize(tokens))
         throw std::out_of_range(std::format("position {} is outside the sequence", pos));
     const std::vector<std::string> points = jacobian_lens_hook_points(m, lens);
-    ActivationCache cache;
-    m.run_with_cache(tokens, cache, [&](const std::string& n) { return std::ranges::find(points, n) != points.end(); });
-    return jacobian_lens_from(m, lens, cache, pos, target, k);
+    const auto cache = detail::capture_sequence(m, tokens, points, pos);
+    return jacobian_lens_from(m, lens, cache, 0, target, k);
 }
 
 }  // namespace tfi

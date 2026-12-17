@@ -30,6 +30,8 @@ struct Job {
     // Borrow the baseline's observed hook_k and hook_v for positions before each pass.
     const ActivationCache* baseline = nullptr;
     Output output = Output::last_logits;
+    // For last_logits, project just these vocabulary rows in order. Empty means the full vocabulary.
+    Tokens logit_tokens{};
     // Activations to capture, each pass's rows of them (JobBatch::captured). Names of activations with the rows
     // first (not attn.hook_q, hook_k, hook_v or hook_pattern).
     std::set<std::string> captures{};
@@ -59,6 +61,17 @@ class JobBatch {
 // Runs the job: done(batch, out) for each batch once it has run, batches in parallel (done too). `out` as
 // Job::output says (empty for none).
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
+
+// Single-sequence placement, capturing the requested non-pattern hooks without computing logits.
+// pos < 0 keeps all rows; otherwise each activation contains just that position.
+ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,
+                                 const std::vector<std::string>& points, int64_t pos = -1);
+
+// Decode groups of residual rows. Each group's original CPU multiplies were blocks of up to block
+// rows (last one possibly shorter). read(i) borrows a d_model row, done(i, logits) runs in parallel.
+void run_vocabulary(const TransformerModel& m, int64_t groups, int64_t rows, int64_t block,
+                    const std::function<const float*(int64_t)>& read,
+                    const std::function<void(int64_t, std::span<float>)>& done);
 
 // Attribution patching's GPU batches of steps (plan_gradient_steps' gpu_batches), one after another: each step a
 // whole sequence (pass(step), starting at position 0) with the metric's gradient on its logits (dlogits), the

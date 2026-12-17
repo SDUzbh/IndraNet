@@ -1,8 +1,13 @@
-// The float32 linear algebra the CPU's passes are built on (Accelerate's BLAS and LAPACK on macOS,
+// The linear algebra the CPU's passes are built on (Accelerate's BLAS and LAPACK on macOS,
 // portable loops elsewhere). Internal.
 #pragma once
 
 #include <cstdint>
+
+namespace tfi {
+class Weight;
+struct Tensor;
+}  // namespace tfi
 
 namespace tfi::detail {
 
@@ -10,6 +15,12 @@ namespace tfi::detail {
 // With accumulate, C += A @ op(B).
 void gemm(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, int64_t lda, const float* B, int64_t ldb,
           float* C, int64_t ldc, bool accumulate = false);
+
+// C(m,n) = A(m,k) @ B(n,k)^T in double precision, contiguous rows.
+void gemm_abt(int64_t m, int64_t n, int64_t k, const double* a, const double* b, double* c, bool accumulate);
+
+// The matrix-multiply path of linear(), even for a small chunk of a larger product.
+Tensor linear_gemm(const Tensor& x, const Weight& w);
 
 // Whether gemm runs faster per row on more rows (a BLAS does; the portable loops don't), so passes are
 // worth stacking into batches of rows.

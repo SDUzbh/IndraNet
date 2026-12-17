@@ -247,15 +247,15 @@ Tensor Forward::run() {
     const Segment& first = segments.front();
     Hooks hooks;
     const Hooks* active = &hooks;
-    if (kind == Kind::sequence) {
+    if (kind == Kind::sequence && !storage) {
+        rows.whole = true;
+        if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len);
+    }
+    if (kind == Kind::sequence && !capture) {
         // Plain forward uses the caller's hook functions in place. Cached steps run copies.
         if (first.tokens && shared && shared->has_positions()) hooks = shared->at_positions(first.start, first.len);
         else if (!storage) active = shared;
         else if (shared) hooks.extend(*shared);
-        if (!storage) {
-            rows.whole = true;
-            if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len);
-        }
     } else {
         if (shared) hooks.extend(*shared);
         auto collect = [&] {
@@ -276,7 +276,7 @@ Tensor Forward::run() {
                 });
         };
         // Prompt captures are shared hooks, before the prompt's edits. A job observes the edited rows.
-        if (kind == Kind::prompts) collect();
+        if (kind != Kind::planned) collect();
         std::vector<const Hooks*> per;
         std::vector<Hooks> local;
         if (patterns || !rows.join.empty()) local.reserve(segments.size());
@@ -359,7 +359,7 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
         return {};
     }
     const bool logits = output == Output::logits;
-    const bool prune = output == Output::last_logits || output == Output::none;
+    const bool prune = output == Output::last_logits || output == Output::last_final || output == Output::none;
     // Only a fused unembedding needs a global selection. The CPU retains the individual
     // multiply shapes of the original passes, including a zero-row result with no multiply.
     Tensor fused;
@@ -382,7 +382,7 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
     if (!fused.shape.empty()) final_softcap_(m.cfg(), fused);
     else {
         f = m.final_norm(x);
-        if (output == Output::final_rows) return f;
+        if (output == Output::final_rows || output == Output::last_final) return f;
         if (output == Output::last_logits) return m.logits_from_final(f);
         hook(hooks, "hook_final", f);
     }

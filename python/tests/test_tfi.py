@@ -246,6 +246,39 @@ def test_analyses(tfi, tmp_path):
         tfi.logit_lens(m, TOKENS, pos=T)
 
 
+@pytest.mark.parametrize("fp16", [False, True])
+def test_lens_chunks_and_single_capture(tfi, tmp_path, fp16):
+    _, path = exported(tmp_path, n_layers=3, positional="learned", norm="layernorm", bias=True)
+    m = tfi.TransformerModel.load(str(path), fp16=fp16)
+    prompts = [TOKENS, [2, 5], CORRUPT, [3]]
+    positions, targets = [-2, 0, 3, -1], [V - 1, -1, 0, 5]
+    # Two vocabulary rows per chunk cuts across stage and prompt boundaries.
+    try:
+        tfi.set_settings({"batching.logits_bytes": 2 * V * 4})
+        batch = tfi.logit_lens_batch(m, prompts, pos=positions, target=targets, k=4)
+        for prompt, pos, target, entries in zip(prompts, positions, targets, batch):
+            grid = tfi.lens_grid(m, prompt, k=4)
+            single = tfi.logit_lens(m, prompt, pos=pos, target=target, k=4)
+            assert [e["stage"] for e in entries] == grid["stages"]
+            for i, (a, b) in enumerate(zip(entries, single)):
+                assert a["top_tokens"] == b["top_tokens"] == grid["top_tokens"][i, pos].tolist()
+                np.testing.assert_allclose(a["top_probs"], grid["top_probs"][i, pos], atol=1e-6)
+                if target >= 0:
+                    assert a["target_rank"] == b["target_rank"]
+                    assert a["target_prob"] == pytest.approx(b["target_prob"], abs=1e-6)
+                else:
+                    assert "target_prob" not in a and "target_rank" not in a
+            dla = tfi.direct_logit_attribution(m, prompt, pos, 7, 5)
+            logits = m.forward(prompt)
+            assert dla["actual"] == pytest.approx(float(logits[pos, 7] - logits[pos, 5]), abs=1e-5)
+    finally:
+        tfi.reset_setting("batching.logits_bytes")
+    assert tfi.lens_grid(m, [1], k=0)["top_tokens"].shape == (7, 1, 1)
+    assert tfi.lens_grid(m, [1], k=V + 1)["top_tokens"].shape == (7, 1, V)
+    with pytest.raises(ValueError):
+        tfi.lens_grid(m, [])
+
+
 def test_vocab_tokenizer_and_settings(tfi, tmp_path):
     vocab = [chr(ord("a") + i % 26) + (str(i // 26) if i >= 26 else "") for i in range(V)]
     _, path = exported(tmp_path, vocab=vocab)

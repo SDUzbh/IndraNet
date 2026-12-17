@@ -73,6 +73,9 @@ int main(int argc, char** argv) {
     run("core", "planner: batches of one layer's items, or of several layers' (each joining at its own)", test_planner_batches);
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
     run("analysis", "batched DLA and fitted token vectors across chunks on CPU and GPU", test_batched_directions);
+    run("analysis", "lens readouts across vocabulary chunks and short tails", test_lens_readouts);
+    run("analysis", "two-hop head scores = explicit attention paths, including tied scores", test_two_hop_scores);
+    run("analysis", "patch readout = full vocabulary with softcap, equal IDs and log probabilities", test_patch_readout);
     for (const auto& [name, cfg] : configs()) {
         const TransformerModel m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });

@@ -162,25 +162,27 @@ std::vector<std::pair<std::string, std::string>> lens_stages(const TransformerMo
     }
     return stages;
 }
+
+LensEntry decode_stage(const std::string& label, std::span<float> p, int64_t target, int64_t k) {
+    softmax_(p);
+    LensEntry e;
+    e.stage = label;
+    e.top_tokens = topk(p, k);
+    for (int64_t t : e.top_tokens) e.top_probs.push_back(p[t]);
+    if (target >= 0) {
+        e.target_prob = p[target];
+        e.target_rank = rank_of(p, target);
+    }
+    return e;
+}
 }  // namespace
 
 std::vector<LensEntry> detail::decode_stages(const TransformerModel& m, const std::vector<std::string>& labels,
                                              const Tensor& stack, int64_t target, int64_t k) {
     Tensor probs = m.logits_from_final(m.final_norm(stack));
-    std::vector<LensEntry> out;
-    for (int64_t s = 0; s < std::ssize(labels); ++s) {
-        const std::span<float> p = probs.row_view(s);
-        softmax_(p);
-        LensEntry e;
-        e.stage = labels[static_cast<size_t>(s)];
-        e.top_tokens = topk(p, k);
-        for (int64_t t : e.top_tokens) e.top_probs.push_back(p[t]);
-        if (target >= 0) {
-            e.target_prob = p[target];
-            e.target_rank = rank_of(p, target);
-        }
-        out.push_back(std::move(e));
-    }
+    std::vector<LensEntry> out(labels.size());
+    for (int64_t s = 0; s < std::ssize(labels); ++s)
+        out[s] = decode_stage(labels[s], probs.row_view(s), target, k);
     return out;
 }
 
@@ -214,9 +216,41 @@ std::vector<LensEntry> logit_lens(const TransformerModel& m, const Tokens& token
     if (target >= 0) check_token(m, target, "target");
     // Only the stages decoded: later layers' resid_pre would just duplicate the previous resid_post.
     const std::vector<std::string> points = lens_hook_points(m);
-    ActivationCache cache;
-    m.run_with_cache(tokens, cache, only(std::set<std::string>(points.begin(), points.end())));
-    return logit_lens_from(m, cache, pos, target, k);
+    const auto cache = detail::capture_sequence(m, tokens, points, pos);
+    return logit_lens_from(m, cache, 0, target, k);
+}
+
+LensGrid lens_grid(const TransformerModel& m, const Tokens& tokens, int64_t k) {
+    const int64_t T = std::ssize(tokens);
+    if (!T) throw std::invalid_argument("no tokens");
+    const auto stages = lens_stages(m);
+    const int64_t S = std::ssize(stages);
+    const auto cache = detail::capture_sequence(m, tokens, lens_hook_points(m));
+    LensGrid out;
+    k = std::clamp<int64_t>(k, 1, m.cfg().vocab_size);
+    out.k = k;
+    for (const auto& [label, hook] : stages) out.stages.push_back(label);
+    const int64_t count = shape_numel({S, T, k});
+    out.top_tokens.resize(count);
+    out.top_probs.resize(count);
+    out.next_prob.assign(S * T, kNaN);
+    out.next_rank.assign(S * T, -1);
+    auto read = [&](int64_t i) { return cache.at(stages[i / T].second).row_view(i % T).data(); };
+    // Each stage originally decoded at most 64 positions per multiply.
+    detail::run_vocabulary(m, S, T, 64, read, [&](int64_t i, std::span<float> p) {
+        softmax_(p);
+        const auto best = topk(p, k);
+        for (int64_t j = 0; j < k; ++j) {
+            out.top_tokens[i * k + j] = best[j];
+            out.top_probs[i * k + j] = p[best[j]];
+        }
+        if (i % T + 1 < T) {
+            const int64_t target = tokens[i % T + 1];
+            out.next_prob[i] = p[target];
+            out.next_rank[i] = rank_of(p, target);
+        }
+    });
+    return out;
 }
 
 // --- direct logit attribution --------------------------------------------------------
@@ -363,9 +397,8 @@ DLAResult direct_logit_attribution(const TransformerModel& m, const Tokens& toke
     check_token(m, target, "target");
     if (other >= 0) check_token(m, other, "other");
     const std::vector<std::string> points = dla_hook_points(m);
-    ActivationCache cache;
-    m.run_with_cache(tokens, cache, only(std::set<std::string>(points.begin(), points.end())));
-    return direct_logit_attribution_from(m, cache, pos, target, other);
+    const auto cache = detail::capture_sequence(m, tokens, points, pos);
+    return direct_logit_attribution_from(m, cache, 0, target, other);
 }
 
 // --- over many prompts at once ---------------------------------------------------------
@@ -405,9 +438,14 @@ std::vector<std::vector<LensEntry>> logit_lens_batch(const TransformerModel& m, 
     for (size_t i = 0; i < n; ++i)
         if (const int64_t t = per_prompt(target, i, n, -1, "logit_lens_batch"); t >= 0) check_token(m, t, "target");
     const std::vector<ActivationCache> acts = rows_at(m, prompts, pos, lens_hook_points(m), "logit_lens_batch");
-    std::vector<std::vector<LensEntry>> out;
-    for (size_t i = 0; i < n; ++i)
-        out.push_back(logit_lens_from(m, acts[i], 0, per_prompt(target, i, n, -1, "logit_lens_batch"), k));
+    const auto stages = lens_stages(m);
+    const int64_t S = std::ssize(stages);
+    std::vector<std::vector<LensEntry>> out(n, std::vector<LensEntry>(S));
+    auto read = [&](int64_t i) { return acts[i / S].at(stages[i % S].second).ptr(); };
+    detail::run_vocabulary(m, n, S, S, read, [&](int64_t i, std::span<float> p) {
+        const int64_t t = per_prompt(target, i / S, n, -1, "logit_lens_batch");
+        out[i / S][i % S] = decode_stage(stages[i % S].first, p, t, k);
+    });
     return out;
 }
 
@@ -431,6 +469,48 @@ std::vector<DLAResult> direct_logit_attribution_batch(const TransformerModel& m,
 
 // --- head pattern scores --------------------------------------------------------------
 
+namespace {
+
+// Each writer/reader pair is a dot product over seg^2 (query t, intermediate r) entries.
+// Tile both axes of the product and the reduction: at most two 8 MiB panels and 512 KiB
+// of doubles, regardless of the number of heads or the length of the repeated segment.
+void add_two_hop(const std::vector<const float*>& patterns, int64_t seg, int64_t samples,
+                 std::vector<float>& scores) {
+    const int64_t N = std::ssize(patterns), T = 2 * seg, K = seg * seg;
+    const int64_t block = std::min<int64_t>(256, N), tile = std::min<int64_t>(4096, K);
+    std::vector<double> writer(block * tile), reader(block * tile), product(block * block);
+    auto pack = [&](int64_t h0, int64_t count, int64_t start, int64_t k, bool writing, double* dest) {
+        for (int64_t h = h0; h < h0 + count; ++h) {
+            const float* p = patterns[h];
+            for (int64_t i = start; i < start + k;) {
+                const int64_t t = seg + i / seg, src = t - seg + 1, r = src + i % seg;
+                const int64_t n = std::min(t - r + 1, start + k - i);
+                const float* data = p + (writing ? r * T + src : t * T + r);
+                const int64_t stride = writing ? T : 1;
+                for (int64_t j = 0; j < n; ++j) *dest++ = data[j * stride];
+                i += n;
+            }
+        }
+    };
+    for (int64_t a = 0; a < N; a += block) {
+        const int64_t m = std::min(block, N - a);
+        for (int64_t b = a; b < N; b += block) {
+            const int64_t n = std::min(block, N - b);
+            for (int64_t start = 0; start < K; start += tile) {
+                const int64_t k = std::min(tile, K - start);
+                if (a == b || tile < K) pack(a, m, start, k, true, writer.data());
+                pack(b, n, start, k, false, reader.data());
+                detail::gemm_abt(m, n, k, writer.data(), reader.data(), product.data(), start != 0);
+            }
+            for (int64_t i = 0; i < m; ++i)
+                for (int64_t j = 0; j < n; ++j)
+                    scores[(a + i) * N + b + j] += float(product[i * n + j] / (double(seg) * samples));
+        }
+    }
+}
+
+}  // namespace
+
 HeadScores head_scores(const TransformerModel& m, int64_t seg, int64_t n_samples, uint64_t seed) {
     const ModelConfig& cfg = m.cfg();
     if (cfg.learned_positions()) seg = std::min(seg, cfg.max_seq_len / 2);
@@ -440,7 +520,10 @@ HeadScores head_scores(const TransformerModel& m, int64_t seg, int64_t n_samples
     HeadScores s;
     for (Tensor* t : {&s.previous_token, &s.induction, &s.duplicate_token, &s.first_token, &s.self})
         *t = per_head_matrix(m, 0.f);
-    std::vector<float> two_hop(static_cast<size_t>(L * H * L * H), 0.f);
+    std::vector<int64_t> offset(L + 1);
+    for (int64_t l = 0; l < L; ++l) offset[l + 1] = offset[l] + heads(l);
+    const int64_t N = offset.back();
+    std::vector<float> two_hop(N * N);
 
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int64_t> tok(0, cfg.vocab_size - 1);
@@ -450,11 +533,13 @@ HeadScores head_scores(const TransformerModel& m, int64_t seg, int64_t n_samples
         ActivationCache cache;
         m.run_with_cache(tokens, cache,
                          [](const std::string& name) { return name.find("hook_pattern") != std::string::npos; });
-        std::vector<const Tensor*> P(L);
-        for (int64_t i = 0; i < L; ++i) P[i] = &cache.at(lp(i) + "attn.hook_pattern");
-        for (int64_t i = 0; i < L; ++i)
+        std::vector<const float*> patterns;
+        patterns.reserve(N);
+        for (int64_t i = 0; i < L; ++i) {
+            const auto& pattern = cache.at(lp(i) + "attn.hook_pattern");
             for (int64_t h = 0; h < heads(i); ++h) {
-                const float* p = P[i]->ptr() + h * T * T;
+                const float* p = pattern.ptr() + h * T * T;
+                patterns.push_back(p);
                 double prev = 0, ind = 0, dup = 0, first = 0, self = 0;
                 for (int64_t t = seg; t < T; ++t) {
                     prev += p[t * T + t - 1];
@@ -470,29 +555,38 @@ HeadScores head_scores(const TransformerModel& m, int64_t seg, int64_t n_samples
                 s.first_token.data[i * H + h] += float(first / norm);
                 s.self.data[i * H + h] += float(self / norm);
             }
-        // Two-hop virtual attention reader(t -> r) * writer(r -> t-seg+1), summed over r.
+        }
+        if (L > 1) add_two_hop(patterns, seg, n_samples, two_hop);
+    }
+    // Keep six numeric candidates to detect ties through the fifth place. The original sort
+    // isn't stable: on ties, reproduce its input order and comparison before formatting labels.
+    struct Pair {
+        int64_t writer, reader;
+        float score;
+    };
+    auto pairs = [&](auto emit) {
         for (int64_t a = 0; a < L; ++a)
             for (int64_t b = a + 1; b < L; ++b)
-                for (int64_t ha = 0; ha < heads(a); ++ha)
-                    for (int64_t hb = 0; hb < heads(b); ++hb) {
-                        const float* pa = P[a]->ptr() + ha * T * T;
-                        const float* pb = P[b]->ptr() + hb * T * T;
-                        double acc = 0;
-                        for (int64_t t = seg; t < T; ++t) {
-                            const int64_t src = t - seg + 1;
-                            for (int64_t r = src; r <= t; ++r) acc += double(pb[t * T + r]) * pa[r * T + src];
-                        }
-                        two_hop[((a * H + ha) * L + b) * H + hb] += float(acc / (double(seg) * n_samples));
-                    }
+                for (int64_t i = 0; i < heads(a); ++i)
+                    for (int64_t j = 0; j < heads(b); ++j)
+                        emit(Pair{a * H + i, b * H + j, two_hop[(offset[a] + i) * N + offset[b] + j]});
+    };
+    std::vector<Pair> best;
+    best.reserve(7);
+    pairs([&](Pair p) {
+        if (best.size() == 6 && p.score <= best.back().score) return;
+        best.insert(std::ranges::upper_bound(best, p.score, std::ranges::greater{}, &Pair::score), p);
+        if (best.size() > 6) best.pop_back();
+    });
+    if (std::ranges::adjacent_find(best, std::ranges::equal_to{}, &Pair::score) != best.end()) {
+        best.clear();
+        pairs([&](Pair p) { best.push_back(p); });
+        std::ranges::sort(best, std::ranges::greater{}, &Pair::score);
     }
-    for (int64_t a = 0; a < L; ++a)
-        for (int64_t b = a + 1; b < L; ++b)
-            for (int64_t ha = 0; ha < heads(a); ++ha)
-                for (int64_t hb = 0; hb < heads(b); ++hb)
-                    s.top_two_hop.push_back(
-                        {head_label(a, ha), head_label(b, hb), two_hop[((a * H + ha) * L + b) * H + hb]});
-    std::ranges::sort(s.top_two_hop, std::ranges::greater{}, &TwoHop::score);
-    if (s.top_two_hop.size() > 5) s.top_two_hop.resize(5);
+    if (best.size() > 5) best.resize(5);
+    for (const auto& p : best)
+        s.top_two_hop.push_back({head_label(p.writer / H, p.writer % H), head_label(p.reader / H, p.reader % H),
+                                 p.score});
     return s;
 }
 
@@ -573,6 +667,20 @@ using detail::JobKind;
 
 bool same_floats(std::span<const float> a, const float* b) { return std::memcmp(a.data(), b, a.size_bytes()) == 0; }
 
+// A logit difference only needs the two selected rows. Log-probability still needs every logit.
+void run_patch_job(const TransformerModel& m, detail::Job& job, PatchResult& result, int64_t target, int64_t other) {
+    if (other >= 0) {
+        job.logit_tokens = {target, other};
+        target = 0;
+        other = 1;
+    }
+    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
+        for (int64_t s = 0; s < b.size(); ++s)
+            result.effect.at({b.layer(s), b.item(s)}) = logit_metric(logits, s, target, other) - result.corrupt_metric;
+    });
+    normalize_patch(result);
+}
+
 // Exact patching of every site, or with `selected` only those sites: the others are left NaN
 // (except positions after `pos`, whose effect is exactly 0 without running anything).
 PatchResult exact_patch_residual(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt,
@@ -635,11 +743,7 @@ PatchResult exact_patch_residual(const TransformerModel& m, const Tokens& clean,
         return p;
     };
     job.baseline = &p.corrupt_cache;
-    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
-        for (int64_t s = 0; s < b.size(); ++s)
-            r.effect.data[b.layer(s) * T + b.item(s)] = logit_metric(logits, s, target, other) - r.corrupt_metric;
-    });
-    normalize_patch(r);
+    run_patch_job(m, job, r, target, other);
     return r;
 }
 
@@ -706,11 +810,7 @@ PatchResult exact_patch_heads(const TransformerModel& m, const Tokens& clean, co
         return p;
     };
     job.baseline = &p.corrupt_cache;
-    detail::run_job(m, job, [&](detail::JobBatch& b, const Tensor& logits) {
-        for (int64_t s = 0; s < b.size(); ++s)
-            r.effect.data[b.layer(s) * H + b.item(s)] = logit_metric(logits, s, target, other) - r.corrupt_metric;
-    });
-    normalize_patch(r);
+    run_patch_job(m, job, r, target, other);
     return r;
 }
 

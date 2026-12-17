@@ -111,6 +111,20 @@ void gemm(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, int64_t
 #endif
 }
 
+void gemm_abt(int64_t m, int64_t n, int64_t k, const double* a, const double* b, double* c, bool accumulate) {
+#ifdef TFI_USE_ACCELERATE
+    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)m, (int)n, (int)k, 1., a, (int)k, b, (int)k,
+                accumulate ? 1. : 0., c, (int)n);
+#else
+    for (int64_t i = 0; i < m; ++i)
+        for (int64_t j = 0; j < n; ++j) {
+            double sum = accumulate ? c[i * n + j] : 0.;
+            for (int64_t p = 0; p < k; ++p) sum += a[i * k + p] * b[j * k + p];
+            c[i * n + j] = sum;
+        }
+#endif
+}
+
 bool gemm_prefers_batches() {
 #ifdef TFI_USE_ACCELERATE
     return true;

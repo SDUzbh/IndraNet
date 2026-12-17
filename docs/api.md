@@ -362,6 +362,14 @@ print(result["effect"][measured])
 | Inspect files and text | `read_metadata`, `Tokenizer.from_json` |
 | Configure execution | `device`, `set_device`, `num_threads`, `set_num_threads` and the [settings API](settings.md) |
 
+`lens_grid(model, tokens, k=5)` reads every predictor at every logit-lens stage.
+Python returns a dictionary. C++ returns a `tfi::LensGrid` with flat arrays in
+stage-major order. For `S` stage labels in `stages` and `T` input tokens,
+`top_tokens` and `top_probs` have shape `(S, T, k)`, with `k` clamped to
+`[1, vocab_size]`. The `(S, T)` arrays `next_prob` and `next_rank` describe
+the next input token. The final column has no target and contains NaN and
+−1 respectively.
+
 ### Sparse models
 
 Load an [exported dictionary](sparse.md) with `tfi.SparseModel.load(path, fp16=False)`

@@ -299,21 +299,6 @@ JacobianLensOptions jlens_options(const std::vector<int64_t>& layers, int64_t ma
     return o;
 }
 
-// The logit-lens stages, as logit_lens defines them: (label, hook point of the residual stream).
-std::vector<std::pair<std::string, std::string>> lens_stages(const TransformerModel& m) {
-    std::vector<std::pair<std::string, std::string>> stages = {{"embed", "blocks.0.hook_resid_pre"}};
-    for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
-        const std::string L = std::format("L{}", i), p = std::format("blocks.{}.", i);
-        if (m.layer_cfg(i).has_mlp()) {
-            stages.push_back({L + ".attn", p + "hook_resid_mid"});
-            stages.push_back({L + ".mlp", p + "hook_resid_post"});
-        } else {
-            stages.push_back({L + ".attn", p + "hook_resid_post"});
-        }
-    }
-    return stages;
-}
-
 nb::dict patch_dict(PatchResult&& r) {
     nb::dict d;
     d["row_labels"] = r.row_labels;
@@ -1043,49 +1028,18 @@ NB_MODULE(_tfi, mod) {
     mod.def(
         "lens_grid",
         [](const TransformerModel& m, const Tokens& tokens, int64_t k) {
-            const auto stages = lens_stages(m);
-            const int64_t T = std::ssize(tokens), V = m.cfg().vocab_size, S = std::ssize(stages);
-            if (T == 0) throw std::invalid_argument("no tokens");
-            k = std::max<int64_t>(1, std::min(k, V));
-            std::vector<int64_t> top(S * T * k), rank(S * T, -1);
-            std::vector<float> prob(S * T * k), next(S * T, std::numeric_limits<float>::quiet_NaN());
+            LensGrid grid;
             {
                 nb::gil_scoped_release release;
-                std::set<std::string> needed;
-                for (const auto& [label, hook] : stages) needed.insert(hook);
-                ActivationCache cache;
-                m.run_with_cache(tokens, cache, [&needed](const std::string& n) { return needed.contains(n); });
-                const int64_t block = 64;  // rows unembedded at once: (block, V) logits at a time
-                for (int64_t s = 0; s < S; ++s) {
-                    const Tensor normed = m.final_norm(cache.at(stages[s].second));
-                    for (int64_t r0 = 0; r0 < T; r0 += block) {
-                        const int64_t r1 = std::min(T, r0 + block);
-                        Tensor probs = m.logits_from_final(rows(normed, r0, r1));
-                        for (int64_t p = r0; p < r1; ++p) {
-                            const std::span<float> v = probs.row_view(p - r0);
-                            softmax_(v);
-                            const std::vector<int64_t> best = topk(v, k);
-                            for (int64_t j = 0; j < k; ++j) {
-                                top[(s * T + p) * k + j] = best[j];
-                                prob[(s * T + p) * k + j] = v[best[j]];
-                            }
-                            if (p + 1 < T) {
-                                next[s * T + p] = v[tokens[p + 1]];
-                                rank[s * T + p] = rank_of(v, tokens[p + 1]);
-                            }
-                        }
-                    }
-                }
+                grid = lens_grid(m, tokens, k);
             }
+            const size_t s = grid.stages.size(), t = tokens.size(), kk = static_cast<size_t>(grid.k);
             nb::dict d;
-            std::vector<std::string> labels;
-            for (const auto& [label, hook] : stages) labels.push_back(label);
-            const size_t s = static_cast<size_t>(S), t = static_cast<size_t>(T), kk = static_cast<size_t>(k);
-            d["stages"] = labels;
-            d["top_tokens"] = to_numpy(std::move(top), {s, t, kk});
-            d["top_probs"] = to_numpy(std::move(prob), {s, t, kk});
-            d["next_prob"] = to_numpy(std::move(next), {s, t});
-            d["next_rank"] = to_numpy(std::move(rank), {s, t});
+            d["stages"] = grid.stages;
+            d["top_tokens"] = to_numpy(std::move(grid.top_tokens), {s, t, kk});
+            d["top_probs"] = to_numpy(std::move(grid.top_probs), {s, t, kk});
+            d["next_prob"] = to_numpy(std::move(grid.next_prob), {s, t});
+            d["next_rank"] = to_numpy(std::move(grid.next_rank), {s, t});
             return d;
         },
         "model"_a, "tokens"_a, "k"_a = 5,

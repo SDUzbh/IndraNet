@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "backend/backend.h"
+#include "core/gemm.h"
 #include "model/transformer/kv.h"
 #include "model/transformer/impl.h"
 #include "model/transformer/placement.h"
@@ -20,6 +21,18 @@ Tensor JobBatch::logits_from_final(const Tensor& normed) const { return m_->logi
 
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done) {
     const Plan plan = plan_job(m, job.kind, job.items, job.rows);
+    Weight selected;
+    if (!job.logit_tokens.empty()) {
+        if (job.output != Output::last_logits) throw std::logic_error("run_job: token selection requires last_logits");
+        const Weight& w = m.unembed();
+        Tensor rows({std::ssize(job.logit_tokens), m.cfg().d_model});
+        for (int64_t i = 0; i < rows.shape[0]; ++i) {
+            const int64_t t = job.logit_tokens[i];
+            w.read_rows(t, t + 1, rows.ptr() + i * rows.shape[1]);
+        }
+        // Keep the original weight format and linear dispatch, including for small direct products.
+        selected = w.is_fp16() ? Weight::fp16(rows) : Weight(std::move(rows));
+    }
     std::vector<LayerKV> prefix;
     if (job.baseline)
         for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
@@ -50,7 +63,7 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
             if (pass.len != job.rows(pass.layer, b.items[i]))
                 throw std::logic_error("run_job: a pass's rows differ from the job's");
         }
-        Forward request{m, passes, job.output};
+        Forward request{m, passes, job.logit_tokens.empty() ? job.output : Output::last_final};
         request.rows.gpu = plan.gpu;
         if (job.baseline && std::ranges::any_of(passes, [](const Segment& s) { return s.start > 0; })) {
             RowBatch& rows = request.rows;
@@ -68,8 +81,28 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
         }
         if (!job.captures.empty()) request.capture = [&](const std::string& n) { return job.captures.contains(n); };
         out.rb_ = &request.rows;
-        done(out, request.run());
+        if (job.logit_tokens.empty()) done(out, request.run());
+        else {
+            Tensor logits = linear(request.run(), selected);
+            final_softcap_(m.cfg(), logits);
+            done(out, logits);
+        }
     });
+}
+
+ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,
+                                 const std::vector<std::string>& points, int64_t pos) {
+    ActivationCache cache;
+    Segment s{.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache};
+    // Empty selection retains hook_final and the sequence's normal precision/attention policy.
+    s.pick.emplace();
+    if (pos >= 0) s.capture_rows = {pos};
+    Forward request{m, {&s, 1}, Output::logits};
+    request.kind = Forward::Kind::sequence;
+    const std::set<std::string> names(points.begin(), points.end());
+    request.capture = [&](const std::string& n) { return names.contains(n); };
+    request.run();
+    return cache;
 }
 
 void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
@@ -97,6 +130,61 @@ bool run_weights_job(const TransformerModel& m, double work, const std::function
     const bool overflow = run(*gpu, half);
     if (half) gpu->count_half(overflow);
     return !overflow || !run(*gpu, false);
+}
+
+void run_vocabulary(const TransformerModel& m, int64_t groups, int64_t rows, int64_t block,
+                    const std::function<const float*(int64_t)>& read,
+                    const std::function<void(int64_t, std::span<float>)>& done) {
+    if (!groups || !rows) return;
+    const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
+    const int64_t limit = std::min<int64_t>({256, knob_int(Knob::batch_max_rows),
+                                            std::max<int64_t>(1, knob_int(Knob::batch_logits_bytes) / (4 * V))});
+    // CPU direct dots and matrix multiplies round differently, enough to move ranks. Separate
+    // originally direct groups (including a short tail per stage) before stacking like rows.
+    const int64_t direct = knob_int(Knob::direct_max_rows);
+    const int64_t tail = block <= direct ? rows : (rows % block <= direct ? rows % block : 0);
+    auto project = [&](int64_t offset, int64_t length, bool small) {
+        const int64_t total = groups * length;
+        if (!total) return;
+        auto index = [&](int64_t i) { return i / length * rows + offset + i % length; };
+        int64_t batch = std::min(total, small ? std::min(limit, direct) : limit);
+        const double weights = m.unembed().numel();
+        Gpu* gpu = !small && batch >= gpu_rows(m, false) ? plan_work(m, total * weights) : nullptr;
+        if (gpu) {
+            const double by_work = gpu_chunk_flops() / (2 * weights);
+            if (by_work < batch) batch = std::max<int64_t>(1, static_cast<int64_t>(by_work));
+        }
+        std::optional<Gpu::Seq> seq;
+        for (int64_t first = 0; first < total; first += batch) {
+            const int64_t n = std::min(total - first, batch);
+            Tensor x({n, d});
+            for (int64_t i = 0; i < n; ++i) std::copy_n(read(index(first + i)), d, x.ptr() + i * d);
+            const Tensor normed = m.final_norm(x);
+            if (gpu) {
+                try {
+                    if (!seq) seq.emplace(*gpu);
+                    std::ranges::copy(normed.data, seq->reserve(0, n * d));
+                    seq->reserve(1, n * V);
+                    seq->linear(0, 1, n, m.unembed(), nullptr);
+                    seq->run(false);  // FP32 inputs even with FP16 weights
+                } catch (const std::runtime_error&) {
+                    if (gpu_only()) throw;
+                    seq.reset();
+                    gpu = nullptr;
+                }
+            }
+            Tensor cpu;
+            if (!seq) cpu = small ? linear(normed, m.unembed()) : linear_gemm(normed, m.unembed());
+            float* logits = seq ? seq->data(1) : cpu.ptr();
+            parallel_for(n, [&](int64_t i) {
+                float* p = logits + i * V;
+                final_softcap_(m.cfg(), p, V);
+                done(index(first + i), {p, static_cast<size_t>(V)});
+            });
+        }
+    };
+    project(0, rows - tail, false);
+    project(rows - tail, tail, true);
 }
 
 // Bound the FP32 input and projected rows of one submission to 64 MiB, or one wider row.
