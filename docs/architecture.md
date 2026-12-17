@@ -32,9 +32,13 @@ paths are never part of the public API.
   [transformer/](../src/model/transformer/) owns the blocks and hooks, row execution,
   KV storage, batch planning, placement, gradients and GPU lowering.
 - [SparseModel](../include/tfi/sparse.h) consumes activation rows.
-  [sparse/](../src/model/sparse/) loads a trained SAE or transcoder, selects features
-  and computes reconstructions or feature deltas. Callers can apply a delta through
-  a transformer hook. [Training](sparse.md) stays in `python/indranet/sparse/`.
+  [sparse/](../src/model/sparse/) loads a trained SAE or transcoder. Its
+  [execution code](../src/model/sparse/execution.cpp) uses the core CPU products
+  or the backend's `Gpu::linear` and `Gpu::Seq::linear_t`. Model copies share
+  weights and a lazy GPU context. Each dense GPU decode has its own recorder.
+  One feature-major decoder supports dense products, parallel CPU sparse
+  reconstruction and individual feature deltas for transformer hooks.
+  [Training](sparse.md) stays in `python/indranet/sparse/`.
 
 Both implementations use the core tensor and safetensors APIs. Neither depends on
 the other. The directories share the model layer's build target and dependency rules.

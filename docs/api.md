@@ -363,11 +363,13 @@ print(result["effect"][measured])
 
 ### Sparse models
 
-Load an [exported dictionary](sparse.md) with `tfi.SparseModel.load(path)`
-or `tfi::SparseModel::load(path)`. Both APIs expose `kind`, `input_hook`,
+Load an [exported dictionary](sparse.md) with `tfi.SparseModel.load(path, fp16=False)`
+or `tfi::SparseModel::load(path, tfi::WeightFormat::fp32)`. Both APIs expose `kind`, `input_hook`,
 `output_hook`, `d_in`, `d_out`, `width` and `k` as Python properties or
-C++ getters. Native inference uses CPU FP32. Python accepts NumPy matrices
-and C++ accepts `Tensor` values.
+C++ getters. Python accepts NumPy matrices and C++ accepts `Tensor` values.
+The encoder and dense decoder follow the device setting. See
+[precision and placement](sparse.md#choosing-inference-precision) for half
+weights, GPU fallback counts and CPU sparse reconstruction.
 
 | Method | Input | Output |
 |---|---|---|

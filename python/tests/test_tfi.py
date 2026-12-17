@@ -902,7 +902,8 @@ def test_jacobian_lens(tfi, tmp_path):
 
 @pytest.mark.parametrize("kind", ["sae", "transcoder"])
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
-def test_sparse_training_export_and_feature_edit(tfi, tmp_path, kind, dtype):
+@pytest.mark.parametrize("fp16", [False, True])
+def test_sparse_training_export_and_feature_edit(tfi, tmp_path, kind, dtype, fp16):
     from indranet.sparse import SAE, Transcoder, activation_batches
 
     torch_model, path = exported(tmp_path, n_kv_heads=2)
@@ -917,13 +918,15 @@ def test_sparse_training_export_and_feature_edit(tfi, tmp_path, kind, dtype):
     learner.fit(m, prompts, calibrate=True)
     sparse_path = tmp_path / "features.safetensors"
     learner.export(sparse_path, dtype=dtype)
-    sparse = tfi.SparseModel.load(str(sparse_path))
+    sparse = tfi.SparseModel.load(str(sparse_path), fp16=fp16)
+    assert sparse.fp16 == fp16
+    assert sparse.weight_bytes == 2*32*48*(2 if fp16 else 4) + (32+48)*4
     assert (sparse.kind, sparse.input_hook, sparse.output_hook) == (kind, learner.input_hook, learner.output_hook)
     assert (sparse.d_in, sparse.d_out, sparse.width, sparse.k) == (32, 32, 48, 5)
 
     # Compare to the exact storage precision. Rounding can change the top-k boundary.
     def stored(w):
-        return w.half().float() if dtype == "float16" else w
+        return w.half().float() if fp16 or dtype == "float16" else w
 
     with torch.no_grad():
         enc = learner.encoder.weight / learner.input_scale
@@ -932,7 +935,7 @@ def test_sparse_training_export_and_feature_edit(tfi, tmp_path, kind, dtype):
         ref = torch.zeros(len(x), learner.width).scatter(1, i, v.relu())
         W = stored(learner.decoder.weight * learner.output_scale)
         expected = ref @ W.T + (learner.decoder.bias * learner.output_scale + learner.output_center)
-        if dtype == "float32":
+        if dtype == "float32" and not fp16:
             torch.testing.assert_close(learner(x), expected)
     z = sparse.encode(x.numpy())
     np.testing.assert_allclose(z, ref.numpy(), atol=2e-6, rtol=1e-5)
@@ -972,4 +975,55 @@ def test_sparse_tie_breaking_and_attention_layout(tfi, tmp_path):
     f = tmp_path / "ties.safetensors"
     s.export(f)
     loaded = tfi.SparseModel.load(str(f))
+    assert not loaded.fp16
     np.testing.assert_array_equal(loaded.encode(a.numpy()), s.encode(a).detach().numpy())
+
+
+def test_sparse_decoder_overflow(tfi, tmp_path):
+    from indranet.sparse import SAE
+
+    learner = SAE(1, 1, 1, hook="hook_final")
+    with torch.no_grad():
+        learner.encoder.weight.fill_(1)
+        learner.decoder.weight.fill_(2)
+    path = tmp_path / "overflow.safetensors"
+    learner.export(path)
+    m = tfi.SparseModel.load(str(path))
+    # The input and feature are finite. Only the decoder product overflows.
+    x = np.array([[np.finfo(np.float32).max]], dtype=np.float32)
+    np.testing.assert_array_equal(m.encode(x), x)
+    for operation in (m.decode, m.reconstruct):
+        with pytest.raises(ValueError, match="sparse decoder output"):
+            operation(x)
+
+
+def test_sparse_cpu_chunks_and_edited_features(tfi, tmp_path):
+    from indranet.sparse import Transcoder
+
+    # 129 rows of 1024 scores cross the parallel threshold. Leave a final short chunk.
+    torch.manual_seed(51)
+    learner = Transcoder(16, 1024, 7, layer=2)
+    path = tmp_path / "transcoder.safetensors"
+    learner.export(path)
+    m = tfi.SparseModel.load(str(path), fp16=True)
+    x = np.random.default_rng(3).standard_normal((265, 16), dtype=np.float32)
+    old_device, old_threads = tfi.device(), tfi.num_threads()
+    try:
+        tfi.set_device("cpu")
+        tfi.set_num_threads(1)
+        z = m.encode(x)
+        y = m.reconstruct(x)
+        np.testing.assert_allclose(y, m.decode(z), atol=2e-6, rtol=1e-5)
+        tfi.set_num_threads(3)
+        tfi.set_settings({"batching.max_rows": 129})
+        np.testing.assert_allclose(m.encode(x), z, atol=2e-6, rtol=1e-5)
+        np.testing.assert_allclose(m.reconstruct(x), y, atol=2e-6, rtol=1e-5)
+        z[:, 73] -= 2.
+        np.testing.assert_allclose(m.decode(z), y + m.feature_delta(73, -2.), atol=2e-6, rtol=1e-5)
+        assert m.half_counts == (0, 0)
+        assert m.encode(x[:0]).shape == (0, 1024)
+        assert m.reconstruct(x[:0]).shape == m.decode(z[:0]).shape == (0, 16)
+    finally:
+        tfi.reset_setting("batching.max_rows")
+        tfi.set_num_threads(old_threads)
+        tfi.set_device(old_device)

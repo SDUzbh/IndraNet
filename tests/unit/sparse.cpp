@@ -1,4 +1,5 @@
 #include "tests.h"
+#include "support/parallel.h"
 #include "tfi/sparse.h"
 
 void test_sparse_models() {
@@ -20,6 +21,7 @@ void test_sparse_models() {
         return SparseModel::load(path);
     };
     auto m = load(sae);
+    CHECK(m.weight_format() == WeightFormat::fp32 && m.weight_bytes() == (8 + 4 + 8 + 2) * 4);
     CHECK(m.kind() == "sae" && m.input_hook() == "hook_final" && m.output_hook() == m.input_hook());
     CHECK(m.d_in() == 2 && m.d_out() == 2 && m.width() == 4 && m.k() == 2);
     // Three tied positive features, two ties for the last slot, one positive and none.
@@ -63,6 +65,22 @@ void test_sparse_models() {
     CHECK_THROWS(load(sae));
     weights[1].dtype = "F32";
 
+    // In-memory precision is independent of the file format. A single outlier keeps
+    // just its own matrix in float32. Decoder biases and signed feature edits are preserved.
+    decoder.data[0] = 1.0003f;
+    encoder.data[0] = 70000.f;
+    save_safetensors(path, weights, {{"sparse", sae}});
+    auto half = SparseModel::load(path, WeightFormat::fp16);
+    CHECK(half.weight_format() == WeightFormat::fp16 && half.weight_bytes() == (8 + 4 + 2) * 4 + 8 * 2);
+    CHECK(half.encode(x).data[0] == 140000.f);
+    check_close(half.feature_delta(0, -1), Tensor({2}, {-1, -5}));
+    encoder.data[0] = 1;
+    decoder.data[0] = 70000.f;
+    save_safetensors(path, weights, {{"sparse", sae}});
+    half = SparseModel::load(path, WeightFormat::fp16);
+    check_close(half.feature_delta(0, 1), Tensor({2}, {70000, 5}));
+    decoder.data[0] = 1;
+
     std::vector<uint16_t> a(encoder.numel()), b(decoder.numel());
     detail::floats_to_halves(encoder.ptr(), a.data(), encoder.numel());
     detail::floats_to_halves(decoder.ptr(), b.data(), decoder.numel());
@@ -78,7 +96,60 @@ void test_sparse_models() {
     check_close(t.reconstruct(x), linear(features, decoder, &output_bias));
     check_close(t.decode(features), t.reconstruct(x));
     check_close(t.feature_delta(3, 0.5f), Tensor({3}, {2, 4, 6}));
+    const auto small = SparseModel::load(path, WeightFormat::fp16);
+    CHECK(small.weight_bytes() == (8 + 12) * 2 + (4 + 3) * 4);
+    check_close(small.reconstruct(x), t.reconstruct(x));
     weights.pop_back();
     CHECK_THROWS(load(transcoder));
     std::remove(path.c_str());
+}
+
+void test_sparse_gpu() {
+    if (!detail::Gpu::create()) {
+        std::printf("     (no GPU device: GPU path not tested)\n");
+        return;
+    }
+    const auto before = device();
+    const std::string path = std::format("/tmp/tfi_unit_sparse_gpu_{}.safetensors", ::getpid());
+    const std::string cfg = R"({"version":1,"kind":"sae","input_hook":"hook_final","output_hook":"hook_final",)"
+                            R"("d_in":8,"d_out":8,"width":16,"k":2})";
+    Tensor w({16, 8}), b({16}), v({8, 16}), c({8}, 0.25f);
+    for (int i = 0; i < 16; ++i) {
+        w.at({i, 0}) = 1;
+        v.at({i % 8, i}) = i + 1;
+    }
+    save_safetensors(path, {{"encoder.weight", "F32", w.shape, w.ptr()}, {"encoder.bias", "F32", b.shape, b.ptr()},
+                            {"decoder.weight", "F32", v.shape, v.ptr()}, {"decoder.bias", "F32", c.shape, c.ptr()}},
+                     {{"sparse", cfg}});
+    auto m = SparseModel::load(path, WeightFormat::fp16);
+    const auto full = SparseModel::load(path);
+    std::remove(path.c_str());
+    Tensor x({7, 8}, 1), edited({7, 16});
+    edited.at({6, 15}) = -2;
+    set_setting("batching.max_rows", 3);
+    set_device(Device::Cpu);
+    const auto enc = m.encode(x), rec = m.reconstruct(x), dec = m.decode(edited);
+    CHECK(m.half_counts().runs == 0);
+    set_device(Device::Both);
+    set_setting("placement.gpu_min_rows", 7);
+    check_close(m.encode(x), enc);
+    CHECK(m.half_counts().runs == 3);  // placement uses all seven rows, not each chunk's size
+    reset_setting("placement.gpu_min_rows");
+    set_device(Device::Gpu);
+    const auto copy = m;
+    m = full;  // the GPU's weight addresses must remain live
+    std::vector<Tensor> results(4);
+    detail::parallel_for(4, [&](int64_t i) { results[i] = i % 2 ? copy.reconstruct(x) : copy.decode(edited); });
+    for (int i = 0; i < 4; ++i) check_close(results[i], i % 2 ? rec : dec);
+    CHECK(copy.half_counts().runs == 15 && copy.half_counts().fell_back == 0);
+    check_close(full.encode(x), enc);
+    check_close(full.decode(edited), dec);
+    CHECK(full.half_counts().runs == 0);
+    x.at({0, 0}) = 70000;
+    edited.at({6, 0}) = -70000;
+    check_close(copy.encode(x), full.encode(x));
+    check_close(copy.decode(edited), full.decode(edited));
+    CHECK(copy.half_counts().fell_back == 2);
+    reset_setting("batching.max_rows");
+    set_device(before);
 }

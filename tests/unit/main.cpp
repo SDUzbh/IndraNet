@@ -176,6 +176,7 @@ int main(int argc, char** argv) {
     run("gpu", "GPU rows scale with the layers' weights", test_gpu_rows_rule);
     if (detail::Gpu::any_built()) {  // the GPU tests, with a GPU backend built
         run("gpu", "GPU linear layer", test_gpu_linear);
+        run("gpu", "sparse model GPU placement, concurrency and fp16 fallback", test_sparse_gpu);
         run("gpu", "memory-mapped weights on the GPU = CPU", test_gpu_mapped_weights);
         run("gpu", "heads too wide for GPU attention stay on the CPU in both mode", test_gpu_wide_heads);
         run("gpu", "GPU used only with enough work", test_gpu_work_threshold);

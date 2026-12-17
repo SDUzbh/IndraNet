@@ -1200,9 +1200,20 @@ NB_MODULE(_tfi, mod) {
             return to_numpy(std::move(result));
         };
     };
-    nb::class_<SparseModel>(mod, "SparseModel", "A top-k sparse autoencoder or transcoder. Runs on CPU in float32.")
-        .def_static("load", &SparseModel::load, "path"_a, nb::call_guard<nb::gil_scoped_release>(),
-                    "Load a version 1 sparse safetensors file, expanding any fp16 matrices to float32.")
+    nb::class_<SparseModel>(mod, "SparseModel", "A top-k sparse autoencoder or transcoder.")
+        .def_static(
+            "load",
+            [](const std::string& path, bool fp16) {
+                nb::gil_scoped_release release;
+                return SparseModel::load(path, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+            },
+            "path"_a, "fp16"_a = false, "Load a sparse v1 file, optionally keeping matrices in fp16 when they fit.")
+        .def_prop_ro("fp16", [](const SparseModel& m) { return m.weight_format() == WeightFormat::fp16; })
+        .def_prop_ro("weight_bytes", &SparseModel::weight_bytes)
+        .def_prop_ro("half_counts", [](const SparseModel& m) {
+            const HalfCounts c = m.half_counts();
+            return nb::make_tuple(c.runs, c.fell_back);
+        })
         .def_prop_ro("kind", &SparseModel::kind)
         .def_prop_ro("input_hook", &SparseModel::input_hook)
         .def_prop_ro("output_hook", &SparseModel::output_hook)

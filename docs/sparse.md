@@ -129,8 +129,51 @@ and `decoder.bias` (d_out). Biases are FP32. The default export stores FP32
 matrices. Use `dtype="float16"` to reduce file size. Rounding can change
 membership near the top-k cutoff. Nonfinite exports are rejected.
 
-Native sparse inference runs on the CPU in FP32, including when the transformer
-uses Metal. FP16 matrices are expanded on load. The decoder is transposed once
-to store each feature direction contiguously. Allow space for an extra decoder
-matrix while loading. Use `reconstruct` to avoid materializing the full dense
-feature matrix when only the predicted output is needed.
+### Choosing inference precision
+
+`tfi.SparseModel.load(path)` keeps both matrices in FP32. To reduce resident
+memory, use `tfi.SparseModel.load(path, fp16=True)` or
+`tfi::SparseModel::load(path, tfi::WeightFormat::fp16)`. This choice is
+independent of the export dtype. A matrix containing any value outside
+±65,504 stays in FP32. Biases, accumulators and results are always FP32.
+Loading processes one incoming matrix at a time and can temporarily hold a
+full FP32 copy of that matrix. The decoder is transposed once to store each
+feature direction contiguously.
+
+The Python property `fp16` gives the requested storage mode. `weight_bytes`
+counts the actual bytes of matrix and bias values, including any FP32
+fallbacks. The corresponding C++ getters are `weight_format()` and
+`weight_bytes()`.
+
+### Placement and batching
+
+The [device setting](settings.md) controls the encoder projection and
+dense decoder product. `cpu` uses FP32 arithmetic even with half weights.
+`gpu` sends both products to the GPU for any nonempty input. The default
+`both` uses the GPU when available if either the input row count reaches
+`placement.gpu_min_rows` or the rows times the matrix element count reach
+`placement.gpu_row_work_fp16` or `placement.gpu_row_work_fp32` for that
+matrix. In `both` mode the CPU handles unavailable or failed GPU products.
+Placement uses the whole input before it is split into batches.
+
+With half weights, GPU products round the input to FP16. Inputs outside
+the FP16 range trigger FP32 input arithmetic for that batch. The Python
+property `half_counts` gives the number of GPU half-precision runs and
+the number that needed this fallback. Rounding can change the winning
+features when scores are close. Use CPU FP32 for a reference comparison.
+
+- `encode` returns dense feature rows. `reconstruct` keeps only a bounded
+  batch of encoder scores and reads at most `k` decoder rows per input.
+  Top-k selection and sparse reconstruction run on the CPU in every mode,
+  sharing groups of rows across up to `cpu.threads` workers.
+- `decode` uses a dense matrix product, so signed edits and more than
+  `k` nonzero features per row are supported. With half weights, GPU
+  `decode(encode(x))` rounds the encoded scores again. Sparse
+  `reconstruct(x)` uses their FP32 values directly.
+- `batching.max_rows` (default 1,024) bounds encoder batches and GPU dense
+  decoding batches. A batch uses at most 64 MiB per temporary score matrix
+  or GPU input/output slot, or one row if that row alone is wider. The
+  `gpu.chunk_flops` limit can reduce the batch further. This bound excludes
+  the caller's input, returned arrays, weights and per-thread scratch.
+  A single-batch `encode` reuses the score matrix as its output.
+  `feature_delta` reads one decoder row on the CPU.
