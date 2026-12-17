@@ -394,13 +394,6 @@ class TransformerModel {
     // With a cached blocks.<layer>.hook_resid_pre this reproduces forward() exactly while skipping
     // the earlier layers.
     Tensor forward_from(int64_t layer, Tensor resid, const Hooks* hooks = nullptr) const;
-    // Compatibility for internal callers with stacked residuals. The two adapters return
-    // last-row logits per segment and all normalized rows, respectively.
-    [[deprecated("Use detail::Forward::blocks with Output::last_logits")]]
-    Tensor forward_rows(int64_t layer, Tensor resid, const detail::RowBatch& batch, const Hooks* hooks = nullptr) const;
-    [[deprecated("Use detail::Forward::blocks with Output::final_rows")]]
-    Tensor forward_rows_final(int64_t layer, Tensor resid, const detail::RowBatch& batch,
-                              const Hooks* hooks = nullptr) const;
     // Internal, for attribution patching (needs batch.gpu): forward and backward passes of
     // several whole sequences stacked together (every segment starts at position 0), from
     // `x0`, the (rows, d_model) input to block 0, on the GPU: attention too in GPU-only mode, or where it and

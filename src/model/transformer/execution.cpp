@@ -343,9 +343,9 @@ Tensor Forward::run() {
 Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
                        Output output, std::span<const Segment> segments) {
     if (layer < 0 || layer > m.cfg().n_layers || (layer == m.cfg().n_layers && !rows.whole))
-        throw std::out_of_range("forward_rows: layer out of range");
+        throw std::out_of_range("forward: layer out of range");
     if (x.dim() != 2 || x.shape[1] != m.cfg().d_model || x.shape[0] != rows.rows())
-        throw std::invalid_argument("forward_rows: residual must be (rows, d_model), got " + shape_str(x.shape));
+        throw std::invalid_argument("forward: residual must be (rows, d_model), got " + shape_str(x.shape));
 
     if (rows.stop >= 0) {
         if (rows.state.update != StateUpdate::discard || rows.stop > m.cfg().n_layers || !rows.join.empty())
@@ -412,16 +412,6 @@ Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const
 }
 
 }  // namespace detail
-
-Tensor TransformerModel::forward_rows_final(int64_t layer, Tensor x, const detail::RowBatch& batch,
-                                            const Hooks* hooks) const {
-    return detail::Forward::blocks(*this, layer, std::move(x), batch, hooks, detail::Output::final_rows);
-}
-
-Tensor TransformerModel::forward_rows(int64_t layer, Tensor x, const detail::RowBatch& batch,
-                                      const Hooks* hooks) const {
-    return detail::Forward::blocks(*this, layer, std::move(x), batch, hooks, detail::Output::last_logits);
-}
 
 namespace {
 Tensor single_pass(const TransformerModel& m, detail::Segment s, const Hooks* hooks, bool last_only,

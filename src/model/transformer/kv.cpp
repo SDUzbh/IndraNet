@@ -285,7 +285,7 @@ void Forward::use(KVBatch& batch, StateUpdate update) {
 
 void LayerKV::check_fp32(int64_t heads, int64_t width) const {
     if (!k.f || !v.f || k.H != heads || k.D != width || v.H != k.H || v.T != k.T || v.D != k.D)
-        throw std::invalid_argument("forward_rows: prefix keys / values must be float32 (Hkv, T, D) for every layer");
+        throw std::invalid_argument("forward: prefix keys / values must be float32 (Hkv, T, D) for every layer");
 }
 
 std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<int64_t> starts, bool half,

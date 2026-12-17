@@ -45,7 +45,7 @@ PLATFORM_MACRO = re.compile(r"\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(TFI_USE_ACCE
 
 # How a job's passes run: the analyses describe their passes to the job executor (model/transformer/jobs.h), which builds the
 # row batches, places them and runs them. So src/analysis/ names none of these (outside comments).
-EXECUTION = re.compile(r"\b(RowBatch|forward_rows|forward_rows_final|gradients_rows|run_rows|plan_job|plan_work)\b")
+EXECUTION = re.compile(r"\b(RowBatch|Forward|gradients_rows|run_rows|plan_job|plan_work)\b")
 
 
 def read_layers(cmake: str):

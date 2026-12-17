@@ -92,7 +92,6 @@ weights and final logit softcap to each batch. Log-probability metrics still
 use the full vocabulary for normalization.
 Ablation can take normalized residuals and unembed them later. Internal callers
 with a prepared layout pass `last_logits` or `final_rows` to `Forward::blocks`.
-The old C++ adapters `forward_rows` and `forward_rows_final` are deprecated.
 
 For a read-only `run_batch` with captures, no logits and no external hooks,
 `RowBatch::stop` is the exclusive block limit. An embedding alone runs zero
