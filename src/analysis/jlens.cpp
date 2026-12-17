@@ -13,6 +13,7 @@
 
 #include "analysis/lens.h"
 #include "model/transformer/jobs.h"
+#include "model/transformer/projection.h"
 #include "model/transformer/ops.h"
 #include "support/half.h"
 #include "tfi/safetensors.h"

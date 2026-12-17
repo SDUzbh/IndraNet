@@ -1,5 +1,4 @@
-// What the model's own source files share (transformer.cpp, grad.cpp, gpu_lowering.cpp): hook helpers, hook point and
-// parameter names, and the GPU route of run_with_gradients. Internal.
+// Shared transformer operations, hook names and parameter names. Internal.
 #pragma once
 
 #include <charconv>
@@ -10,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "backend/backend.h"
+#include "core/gemm.h"
 #include "support/vmath.h"
 #include "tfi/transformer.h"
 
@@ -28,6 +29,26 @@ inline int64_t hook_layer(std::string_view name) {
     const char* end = name.data() + name.size();
     const auto parsed = std::from_chars(name.data() + 7, end, layer);
     return parsed.ec == std::errc{} && parsed.ptr != end && *parsed.ptr == '.' ? layer : -1;
+}
+
+// Selected activation or output rows, optionally heads first.
+Tensor take_rows(const Tensor& a, int64_t offset, int64_t n, const std::vector<int64_t>* pick, bool heads);
+
+// Unembedding takes normalized rows. Preserve the original weight format for a selected vocabulary.
+Weight select_unembedding(const Weight& w, const Tokens& tokens);
+
+// Raw logits, before the common softcap below. Ordinary and selected products use linear's direct
+// dots for short inputs. A chunk of a larger matrix product must stay on GEMM even for its tail.
+enum class Unembed { automatic, gemm };
+inline Tensor unembed_cpu(const Tensor& x, const Weight& w, Unembed mode = Unembed::automatic) {
+    return mode == Unembed::gemm ? linear_gemm(x, w) : linear(x, w);
+}
+
+// The enclosing pass owns submission and input precision (always FP32 for readouts and gradients).
+inline float* record_unembed(Gpu::Seq& seq, int src, int dst, int64_t rows, const Weight& w) {
+    float* logits = seq.reserve(dst, rows * w.shape[0]);
+    seq.linear(src, dst, rows, w, nullptr);
+    return logits;
 }
 
 // The final logit softcap (ModelConfig::final_logit_softcap), in place: logits = cap * tanh(logits / cap). Nothing

@@ -20,6 +20,7 @@
 #include "model/transformer/impl.h"
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
+#include "model/transformer/planner.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/vmath.h"
@@ -1219,10 +1220,7 @@ Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatc
                 s.gather(fin, kFinalLast, R, d, *logit_rows);
                 src = kFinalLast;
             }
-            if (n_logits > 0) {
-                s.reserve(kLogits, n_logits * cfg_.vocab_size);
-                s.linear(src, kLogits, n_logits, unembed(), nullptr);
-            }
+            if (n_logits > 0) detail::record_unembed(s, src, kLogits, n_logits, unembed());
         }
         if (single_run) gb.run();
         gb.finish();  // every capture handed over
@@ -1415,8 +1413,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         int fin = post ? final_resid : gb.norm("ln_final", cfg_, final_resid, fin_slot);
         fin = gb.at("hook_final", fin, d, GpuBlocks::View::Rows, 0, /*keep=*/fin == final_resid);
         const int lg = next_slot++;
-        s.reserve(lg, R * V);
-        s.linear(fin, lg, R, unembed(), nullptr);
+        detail::record_unembed(s, fin, lg, R, unembed());
         gb.run();
         float* lp = s.data(lg);
         detail::final_softcap_(cfg_, lp, R * V);
@@ -1444,8 +1441,7 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
             for (int64_t i = 0; i < n; ++i)
                 std::copy_n(s.data(final_resid) + last(first + i) * d, d, x.ptr() + i * d);
             std::ranges::copy(final_norm(x).data, s.reserve(fin, n * d));
-            float* lp = s.reserve(lg, n * V);
-            s.linear(fin, lg, n, unembed(), nullptr);
+            float* lp = detail::record_unembed(s, fin, lg, n, unembed());
             gb.run();  // gradient passes always keep float32 inputs, including with fp16 weights
             detail::final_softcap_(cfg_, lp, n * V);
             for (int64_t i = 0; i < n; ++i) {

@@ -78,10 +78,16 @@ int64_t gpu_rows(const TransformerModel& m, bool fp16) {
     return std::clamp<int64_t>(static_cast<int64_t>(std::min(rows, 1e18)), 1, most);
 }
 
-bool staged_product_on_gpu(int64_t rows, int64_t weights, bool half) {
+Gpu* projection_gpu(const TransformerModel& m, int64_t rows, int64_t batch, double weights) {
+    return batch >= gpu_rows(m, false) ? gpu_for_work(m, rows * weights) : nullptr;
+}
+
+Gpu* external_projection_gpu(const TransformerModel& m, int64_t rows, int64_t batch, const Weight& w) {
     // The cost depends on this matrix alone. With half weights the CPU also pays for conversion.
-    return gpu_only() || (rows >= 2 && (double(rows) * weights >= knob(Knob::gpu_row_work_fp32) ||
-                                       (half && weights >= knob(Knob::single_pass_layer_weights))));
+    const double weights = w.numel();
+    const bool stage = batch >= 2 && (batch * weights >= knob(Knob::gpu_row_work_fp32) ||
+                                      (w.is_fp16() && weights >= knob(Knob::single_pass_layer_weights)));
+    return gpu_only() || stage ? gpu_for_work(m, rows * weights) : nullptr;
 }
 
 Gpu* gpu_for_work(const TransformerModel& m, double work) {
@@ -143,24 +149,6 @@ bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {
     for (int64_t l = 0; accelerated && l < m.cfg().n_layers; ++l)
         accelerated = gpu_attention_backward_accelerated(gpu, m.layer_cfg(l).head_dim());
     return gpu_only() || ((g_gpu_attention.load() || accelerated) && gpu_attention_fits(m, 0));
-}
-
-int64_t logits_row_limit(const TransformerModel& m) {
-    return std::max<int64_t>(1, knob_int(Knob::batch_logits_bytes) / (4 * m.cfg().vocab_size));
-}
-
-int64_t gpu_unembed_rows(const TransformerModel& m, int64_t rows) {
-    const double by_work = gpu_chunk_flops() / (2.0 * m.unembed().numel());
-    return by_work < rows ? std::max<int64_t>(1, static_cast<int64_t>(by_work)) : rows;
-}
-
-int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments) {
-    if (segments < 2) return 1;
-    const double weights = static_cast<double>(m.unembed().numel());
-    const int64_t rows = gpu_unembed_rows(m, std::min(segments, logits_row_limit(m)));
-    // Two extra GPU submissions: on M5 Pro, worthwhile at 64 rows of 2048 x 128 or two rows of
-    // 32768 x 256, but slower at 16 rows of 2048 x 128. Keep the single-row path regardless of size.
-    return rows > 1 && rows * weights >= (1 << 24) ? rows : 1;
 }
 
 bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }

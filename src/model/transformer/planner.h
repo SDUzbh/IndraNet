@@ -90,6 +90,22 @@ struct GradientPlan {
 };
 GradientPlan plan_gradient_steps(const TransformerModel& m, int64_t steps, int64_t P);
 
+// Bound FP32 logit storage and GPU work separately. A single vocabulary row always runs.
+int64_t logits_row_limit(const TransformerModel& m);
+int64_t gpu_unembed_rows(const TransformerModel& m, int64_t rows);
+// Last-position gradient passes: segments per GPU unembedding and its backward product, or 1 for the
+// original per-segment CPU path. The two products share the same vocabulary-sized workspace.
+int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments);
+
+// Projection workspaces. At each group's end, tail rows use the CPU's direct multiply.
+int64_t projection_rows(int64_t rows, int64_t width);
+struct VocabularyRows;
+struct VocabularyPlan {
+    int64_t tail, direct_batch, batch;
+    Gpu* gpu = nullptr;
+};
+VocabularyPlan plan_vocabulary(const TransformerModel& m, const VocabularyRows& layout);
+
 // Work with no row batches (multiplies of weights only, as composition scores): the GPU when `work` multiply-adds
 // repay starting it, or null.
 Gpu* plan_work(const TransformerModel& m, double work);

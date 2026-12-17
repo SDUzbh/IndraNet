@@ -61,19 +61,6 @@ class JobBatch {
 // Job::output says (empty for none).
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
 
-// A group is one prompt's stages or one stage's positions. block preserves the original
-// CPU multiply shape (zero means the whole group), independent of the workspace limit.
-struct VocabularyRows {
-    int64_t groups, rows;
-    int64_t block = 0;
-    bool serial = false;  // keep individual lens and generation trace readouts on the CPU
-};
-
-// Fill one d_model row at a time. Independent done callbacks can run in parallel.
-void run_vocabulary(const TransformerModel& m, VocabularyRows layout,
-                    const std::function<void(int64_t, float*)>& fill,
-                    const std::function<void(int64_t, std::span<float>)>& done);
-
 // Attribution patching's GPU batches of steps (plan_gradient_steps' gpu_batches), one after another: each step a
 // whole sequence (pass(step), starting at position 0) with the metric's gradient on its logits (dlogits), the
 // gradients the filter names handed to done(step, gradients).
@@ -88,13 +75,5 @@ void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
 // Gpu::half_counts). False if the GPU did not run it (then the caller's CPU path does).
 class Gpu;
 bool run_weights_job(const TransformerModel& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run);
-
-// Fill each (rows, d_model) batch with prepare(first, x), then call done(layer, x, x W_layer)
-// in order. A null model weight gives an empty span. Results are borrowed until done returns.
-void run_layer_projections(const TransformerModel& m, int64_t rows, std::span<const Weight* const> weights,
-                           const std::function<void(int64_t, Tensor&)>& prepare,
-                           const std::function<void(int64_t, const Tensor&, std::span<const float>)>& done);
-// x W with a caller-owned matrix that need only live until this call returns.
-Tensor project_external(const TransformerModel& m, const Tensor& x, const Weight& w);
 
 }  // namespace tfi::detail

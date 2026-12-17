@@ -29,6 +29,7 @@
 #include "model/transformer/ops.h"
 #include "model/transformer/placement.h"
 #include "model/transformer/planner.h"
+#include "model/transformer/projection.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/settings.h"

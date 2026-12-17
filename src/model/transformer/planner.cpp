@@ -7,6 +7,7 @@
 #include "backend/backend.h"
 #include "core/gemm.h"
 #include "model/transformer/placement.h"
+#include "model/transformer/projection.h"
 #include "support/settings.h"
 #include "tfi/transformer.h"
 
@@ -158,6 +159,46 @@ GradientPlan plan_gradient_steps(const TransformerModel& m, int64_t steps, int64
         else g.cpu_steps.insert(g.cpu_steps.end(), b.items.begin(), b.items.end());
     }
     return g;
+}
+
+// Bound the FP32 input and projected rows of one submission to 64 MiB, or one wider row.
+int64_t projection_rows(int64_t rows, int64_t width) {
+    return std::min({rows, knob_int(Knob::batch_max_rows), std::max<int64_t>(1, (1 << 24) / width)});
+}
+
+int64_t logits_row_limit(const TransformerModel& m) {
+    return std::max<int64_t>(1, knob_int(Knob::batch_logits_bytes) / (4 * m.cfg().vocab_size));
+}
+
+int64_t gpu_unembed_rows(const TransformerModel& m, int64_t rows) {
+    const double by_work = gpu_chunk_flops() / (2.0 * m.unembed().numel());
+    return by_work < rows ? std::max<int64_t>(1, static_cast<int64_t>(by_work)) : rows;
+}
+
+int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments) {
+    if (segments < 2) return 1;
+    const double weights = static_cast<double>(m.unembed().numel());
+    const int64_t rows = gpu_unembed_rows(m, std::min(segments, logits_row_limit(m)));
+    // Two extra GPU submissions: on M5 Pro, worthwhile at 64 rows of 2048 x 128 or two rows of
+    // 32768 x 256, but slower at 16 rows of 2048 x 128. Keep the single-row path regardless of size.
+    return rows > 1 && rows * weights >= (1 << 24) ? rows : 1;
+}
+
+VocabularyPlan plan_vocabulary(const TransformerModel& m, const VocabularyRows& layout) {
+    const int64_t rows = layout.rows, block = layout.block ? layout.block : rows;
+    const int64_t limit = std::min<int64_t>({256, knob_int(Knob::batch_max_rows), logits_row_limit(m)});
+    // Direct dots and GEMM round differently. Separate short tails before stacking like rows.
+    const int64_t direct = knob_int(Knob::direct_max_rows);
+    VocabularyPlan plan;
+    plan.tail = block <= direct ? rows : (rows % block <= direct ? rows % block : 0);
+    plan.direct_batch = std::min({layout.groups * plan.tail, limit, direct});
+    const int64_t total = layout.groups * (rows - plan.tail);
+    plan.batch = std::min(total, limit);
+    if (total && !layout.serial) {
+        plan.gpu = projection_gpu(m, total, plan.batch, m.unembed().numel());
+        if (plan.gpu) plan.batch = gpu_unembed_rows(m, plan.batch);
+    }
+    return plan;
 }
 
 Gpu* plan_work(const TransformerModel& m, double work) { return gpu_for_work(m, work); }
