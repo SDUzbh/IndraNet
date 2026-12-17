@@ -27,7 +27,9 @@
   estimates and reproduces exact patching when every site is verified. Baseline
   metrics must match a last-row pass ending at the predictor, even with a suffix.
   Lens tests compare token IDs, probabilities and ranks across chunk boundaries,
-  including single-row chunks of a larger matrix product. Capture tests compare
+  including single-row chunks of a larger matrix product. Projection tests check
+  every logit and callback count for groups with short direct-product tails.
+  A failed consumer must propagate its error without replay. Capture tests compare
   edited full stores with explicit hooks and selected rows with full activations.
   Two-hop scores are checked against explicit sums over
   intermediate tokens, including tied pairs. Paired patch readouts are checked
@@ -44,6 +46,8 @@
   batched suffixes against whole prompts and check shared prefix reads, selected capture
   rows, layer joins, stale-tail rejection, repair and replay. They compare greedy speculative
   decoding with ordinary generation and check sampled distributions, hooks and traces.
+  A staggered batch tests explicit stops, optional EOS and the length limit
+  against single-stream decoding, including trace probabilities after edits.
 - **fp16 tests** ([fp16.cpp](../tests/unit/fp16.cpp)) cover round trips, nearest-even
   rounding and hardware conversion on arm64. They compare forward and backward
   passes with a float32 model built from the same rounded weights. GPU tests check

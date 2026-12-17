@@ -43,12 +43,43 @@ paths are never part of the public API.
 Both implementations use the core tensor and safetensors APIs. Neither depends on
 the other. The directories share the model layer's build target and dependency rules.
 
+### How callers reach the transformer
+
+The public headers describe the available operations. The internal components
+below keep token policy and analysis metrics separate from how a pass runs.
+
+| Request | Caller | Model path |
+|---|---|---|
+| Decode one stream | `generate` → `DecodeRuntime::next` | `forward_cached` with one KV cache |
+| Decode several streams | `generate_batch` | `forward_cached` with a KV batch and one hook set per active stream |
+| Verify draft tokens | `Speculative::advance` | Cached forward, then truncation, `rerun_cached` or `rerun_final` as needed |
+| Read a logit or Jacobian lens | `lens.cpp`, `jlens.cpp` | Capture or reuse residuals → `run_vocabulary` |
+| Attribute a logit to components | `attribution.cpp` | Capture or reuse activations → `run_layer_projections` |
+| Patch selected sites or ablate heads | `patching.cpp`, `ablation.cpp` | `run_job` → planned segments → `Forward` |
+| Estimate patch effects from gradients | `patching.cpp` | `run_gradient_job` → individual or stacked gradient passes |
+| Score attention paths or weight circuits | `attention.cpp`, `circuits.cpp` | Captured patterns or weight products through `run_weights_job` |
+
+In [analysis](../src/analysis/), `analysis.cpp` holds common metrics and
+per-prompt row selection. Each algorithm chooses its hook points, interventions,
+pruning and reductions. For example, mixed patching ranks estimates and submits
+only the selected sites for exact verification. The model schedules both jobs.
+
+In [generation](../src/generation/), `generate.cpp` owns the public loops.
+`runtime.cpp` owns a single stream's prompt cache, confirmed tokens and delivery.
+`speculative.cpp` borrows that session's KV cache and sampler for proposals,
+acceptance and repair. Only speculative sessions allocate draft state.
+`sampling.cpp` supplies the sampler and shared `StopRules`. A stop token appears
+in the output and trace before its stream retires. Batch sampling keeps the
+original prompt index for the seed even after earlier streams finish.
+`TraceRecorder::attach` in `trace.h` registers observations after user edits.
+
 ## How the layers are checked
 
 Both checks read the layers from `CMakeLists.txt` (`TFI_LAYERS`, `tfi_deps_<layer>`).
 
 - **Include checks** in `tools/check_layers.py` (the CTest test `layers`) verify that each local include in
-  `src/` and `include/tfi/` stays within its layer or below.
+  `src/` and `include/tfi/` stays within its layer or below. They also reject direct
+  includes of transformer planner and placement headers in analysis.
 - **Link checks** use `-DTFI_CHECK_LAYERS=ON`. CMake builds each layer as a shared library linked
   only to the layers below it. A call into a layer above then fails to link, even when the caller
   declared the function itself. CI builds this on pushes to `main` and on pull requests.
@@ -218,7 +249,8 @@ and runs independent batches in parallel. `JobBatch` makes the planner's item or
 and the execution layout available to the caller. Ordinary prompt captures run
 after shared edits and before local edits. Pattern captures include both shared
 and local masks. Job captures observe the edited segment.
-`Hooks::add_segments` translates local rows and can combine compatible exact-name
+`Hooks::add_segments` in [hooks.cpp](../src/model/transformer/hooks.cpp)
+translates local rows and can combine compatible exact-name
 edits across disjoint segments. It preserves the ordering of callbacks, captures,
 masks and edits within each segment.
 
@@ -234,8 +266,14 @@ for other row lists.
 Callbacks and stores that need the whole activation keep the full path.
 Attention patterns use the separate query-row operation described below.
 
-`run_gradient_batches` reuses the layout and input preparation, then calls
-`gradients_rows` with the activations needed for backward computation.
+`run_gradient_job` takes the clean and corrupted baselines, interpolation
+hooks and the metric derivative. When the first gradient step runs on the
+CPU, it can supply the corrupted baseline. A GPU gradient pass uses FP32
+inputs even with FP16 weights, so a separate forward pass preserves the
+baseline precision in that case. The executor runs independent steps in
+parallel and submits stacked GPU batches in sequence to limit memory use.
+Each batch reuses the forward layout and input preparation, then calls
+`gradients_rows`. Analysis averages gradients in step order.
 For last-position metrics, large GPU batches gather one final residual per
 segment and run the unembedding and its backward product in chunks bounded by
 `batching.logits_bytes` and `gpu.chunk_flops`. They reuse the logits buffer
@@ -247,6 +285,15 @@ request. Full captures use the activation store after any edits, including
 attention patterns when requested. The lens grid keeps every position.
 Single-position DLA and the logit and Jacobian lenses select one capture row.
 These analyses request zero output logits from the forward pass.
+
+### Projection execution
+
+[projection.cpp](../src/model/transformer/projection.cpp) runs products on
+rows supplied by the caller. The planner sets chunk and tail sizes, and
+placement decides GPU eligibility. Forward, gradient and lens paths share
+the CPU unembedding operation or record the GPU product into the enclosing
+pass with `record_unembed`. The enclosing pass controls input precision,
+submission and when to apply the logit softcap.
 
 `run_vocabulary` and `run_layer_projections` use `projection_chunks` to prepare
 rows, reuse GPU buffers and submit FP32 products. If a submission fails in
@@ -261,21 +308,22 @@ row. GPU vocabulary products also respect `gpu.chunk_flops`. `VocabularyRows`
 keeps each group's original multiply size separate from these limits so a
 short chunk cannot switch between direct dots and GEMM and change token ranks.
 
-Two-hop head scoring packs the writer and reader attention probabilities
-for each intermediate position into tiles. The CPU multiplies these tiles
-with double accumulation, using Accelerate where available. Only pairs
-with the writer in an earlier layer compete for the top five. A tie at
-or above the cutoff uses the full sort to preserve the original ordering.
-
 Direct logit attribution stacks the directions after applying each prompt's
-own final norm scale. `run_layer_projections` in the job executor reads each
+own final norm scale. `run_layer_projections` reads each
 layer's output projection once per chunk,
 using CPU matrix multiplication or `Gpu::Seq::linear_t` for all layers in one
 submission. The fitted Jacobian lens also batches selected token directions.
 Its matrix can have a shorter lifetime than the model, so `project_external`
 stages it once per GPU call in a `Gpu::Batch` outside the model's weight cache.
-Both projections keep
-FP32 inputs and outputs with either FP16 or FP32 weights.
+Both projections keep FP32 inputs and outputs with either FP16 or FP32 weights.
+
+### Attention and circuits
+
+Two-hop head scoring packs the writer and reader attention probabilities
+for each intermediate position into tiles. The CPU multiplies these tiles
+with double accumulation, using Accelerate where available. Only pairs
+with the writer in an earlier layer compete for the top five. A tie at
+or above the cutoff uses the full sort to preserve the original ordering.
 
 `run_weights_job` handles independent weight products and repeats a pass in
 float32 on fp16 overflow. `tools/check_layers.py` keeps row-level execution out
