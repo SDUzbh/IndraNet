@@ -1131,6 +1131,60 @@ void test_run_batch(const TransformerModel& m) {
     CHECK_THROWS(logit_lens_batch(m, prompts, {-8}));    // prompt 1 has 3 tokens
 }
 
+// Three independent streams end at an explicit stop, EOS, and the length limit.
+// Drive the final residual so the expected sequence and the trace after the edit are both known.
+void test_generation_stops() {
+    auto m = random_model(tiny(), 27);
+    const std::vector<Tokens> prompts = {{1, 2}, {4, 5, 6}, {3}};
+    const Tensor inputs = m.embed({1, 2, 3});
+    Tensor logits = m.logits_from_final(m.final_norm(inputs));
+    Tokens ids;
+    for (int i = 0; i < 3; ++i) {
+        auto p = logits.row_view(i);
+        ids.push_back(topk(p, 1).front());
+        softmax_(p);
+    }
+    CHECK(std::set<int64_t>(ids.begin(), ids.end()).size() == 3);
+    m.set_eos_tokens({ids[1]});
+    GenerateOptions opts;
+    opts.stop_tokens = {ids[0]};
+    opts.max_new_tokens = 4;
+    opts.trace.dla = false;
+    for (bool eos : {true, false}) {
+        opts.stop_at_eos = eos;
+        std::vector<Tokens> expected{{ids[0]}, {ids[2], ids[1]}, Tokens(4, ids[2])};
+        if (!eos) expected[1].resize(4, ids[1]);
+        auto edits = [&](int stream) {
+            Hooks h;
+            h.add("blocks.1.hook_resid_post", [&, stream](const std::string&, Tensor& a) {
+                const int source = stream == 1 && a.shape[0] > 1 ? 2 : stream;
+                std::ranges::copy(inputs.row_view(source), a.row_view(a.shape[0] - 1).begin());
+            });
+            return h;
+        };
+        auto a = edits(0), b = edits(1), c = edits(2);
+        std::vector<std::vector<TraceStep>> traces;
+        CHECK(generate_batch(m, prompts, opts, {&a, &b, &c}, &traces) == expected);
+        for (int i = 0; i < 3; ++i) {
+            auto h = edits(i);
+            std::vector<TraceStep> single;
+            CHECK(generate(m, prompts[i], opts, &h, &single) == expected[i]);
+            for (const auto* steps : {&single, &traces.at(i)}) {
+                CHECK(steps->size() == expected[i].size());
+                for (size_t k = 0; k < steps->size(); ++k) {
+                    const auto& s = steps->at(k);
+                    const auto token = expected[i].at(k);
+                    const auto source = std::ranges::find(ids, token) - ids.begin();
+                    CHECK(s.token == token && s.position == std::ssize(prompts[i]) - 1 + int64_t(k));
+                    CHECK_NEAR(s.prob, logits.row_view(source)[token], 1e-5);
+                    CHECK(!s.lens.empty());
+                    if (!s.lens.empty()) CHECK_NEAR(s.lens.back().target_prob, s.prob, 1e-5);
+                }
+            }
+        }
+    }
+}
+
 // generate_batch = generate() on each prompt (seed + i), hooks reaching only their sequence, early
 // stoppers sitting out, traces as generate()'s; bad arguments refused.
 void test_generate_batch(const TransformerModel& m) {

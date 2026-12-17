@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
     run("analysis", "lens readouts across vocabulary chunks and short tails", test_lens_readouts);
     run("analysis", "vocabulary projections keep row identities, direct tails and callback counts", test_vocabulary_rows);
     run("analysis", "sequence capture: edited full store, patterns and selected rows", test_sequence_capture);
+    run("analysis", "generation stops and edited traces with staggered streams", test_generation_stops);
     run("analysis", "two-hop head scores = explicit attention paths, including tied scores", test_two_hop_scores);
     run("analysis", "patch readout = full vocabulary with softcap, equal IDs and log probabilities", test_patch_readout);
     for (const auto& [name, cfg] : configs()) {

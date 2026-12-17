@@ -85,6 +85,7 @@ void test_linear_few_rows();
 void test_forward_cached(const TransformerModel& m);
 void test_forward_cached_batch(const TransformerModel& m);
 void test_generate_batch(const TransformerModel& m);
+void test_generation_stops();
 void test_fp16_kv(const TransformerModel& m16, const ModelConfig& cfg);
 void test_kv_clamped(const TransformerModel& m16, const TransformerModel& m32);
 void test_generate(const TransformerModel& m);

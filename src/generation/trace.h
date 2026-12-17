@@ -44,6 +44,11 @@ struct TraceRecorder {
                     "trace: direct logit attribution needs an additive residual stream; post-norm "
                     "models have none (set trace.dla = false)");
     }
+    // Register after the caller's edits. The recorder stays at the same address through the pass.
+    void attach(Hooks& hooks) {
+        hooks.add_capture([this](const std::string& n) { return points.contains(n); },
+                          [this](const std::string& n, Tensor& a) { capture(n, a); });
+    }
     void capture(const std::string& name, const Tensor& a) {
         if (all_rows) {
             last[name] = a;
