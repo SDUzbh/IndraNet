@@ -34,7 +34,7 @@
 #include "tfi/batch.h"
 #include "tfi/device.h"
 #include "tfi/generate.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 using namespace tfi;
 
@@ -45,7 +45,7 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
 // T random token ids, seeded: the same for every run, and away from the vocabulary's first (often special) ids.
-Tokens random_tokens(const Model& m, int64_t T, uint64_t seed) {
+Tokens random_tokens(const TransformerModel& m, int64_t T, uint64_t seed) {
     std::mt19937_64 g(seed);
     const int64_t lo = std::min<int64_t>(10, m.cfg().vocab_size - 1);
     const uint64_t span = static_cast<uint64_t>(std::max<int64_t>(1, std::min<int64_t>(m.cfg().vocab_size - lo, 20000)));
@@ -54,14 +54,14 @@ Tokens random_tokens(const Model& m, int64_t T, uint64_t seed) {
     return t;
 }
 
-std::vector<Tokens> random_prompts(const Model& m, int n, int64_t T, uint64_t seed) {
+std::vector<Tokens> random_prompts(const TransformerModel& m, int n, int64_t T, uint64_t seed) {
     std::vector<Tokens> ps;
     for (int i = 0; i < n; ++i) ps.push_back(random_tokens(m, T, seed + static_cast<uint64_t>(i)));
     return ps;
 }
 
 // A clean / corrupted pair differing in one token, a third of the way in.
-std::pair<Tokens, Tokens> patch_pair(const Model& m, int64_t T) {
+std::pair<Tokens, Tokens> patch_pair(const TransformerModel& m, int64_t T) {
     Tokens clean = random_tokens(m, T, 5), corrupt = clean;
     const size_t at = static_cast<size_t>(T / 3);
     corrupt[at] = clean[at] + 1 < m.cfg().vocab_size ? clean[at] + 1 : clean[at] - 1;
@@ -81,58 +81,58 @@ struct Workload {
     std::string what;
     bool slow;  // left out by --quick
     // Runs the workload once and returns how many `per` units it did (prompts, tokens, ...), 1 for a whole run.
-    std::function<double(const Model&)> run;
+    std::function<double(const TransformerModel&)> run;
     std::string per = "run";
     int repeats = 1;
     bool warm = false;  // run once untimed first
 };
 
 std::vector<Workload> workloads() {
-    auto rwc = [](const Model& m, const Tokens& t, NameFilter f) {
+    auto rwc = [](const TransformerModel& m, const Tokens& t, NameFilter f) {
         ActivationCache c;
         m.run_with_cache(t, c, std::move(f));
     };
     auto resid_post = [](const std::string& n) { return n.ends_with("hook_resid_post"); };
     std::vector<Workload> w;
     w.push_back({"loop_cold", "16 prompts of 128 tokens, one at a time, resid_post cached, in a fresh process", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      for (const Tokens& p : random_prompts(m, 16, 128, 100)) rwc(m, p, resid_post);
                      return 16.0;
                  },
                  "prompt"});
     w.push_back({"forward_first", "first forward pass of 256 tokens after loop_cold (pays the GPU's start-up)", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      m.forward(random_tokens(m, 256, 1));
                      return 1.0;
                  }});
     for (int64_t T : {1, 16, 64, 256, 1024})
         w.push_back({std::format("forward_{}", T), std::format("forward pass of {} token{}, all logits", T, T == 1 ? "" : "s"), false,
-                     [T](const Model& m) {
+                     [T](const TransformerModel& m) {
                          m.forward(random_tokens(m, T, 2));
                          return 1.0;
                      },
                      "run", 3, true});
     w.push_back({"forward_last_128", "forward pass of 128 tokens, last row's logits only", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      KVCache c;
                      m.forward_cached(random_tokens(m, 128, 2), c, nullptr, /*last_only=*/true);
                      return 1.0;
                  },
                  "run", 3, true});
     w.push_back({"cache_all_256", "run_with_cache of 256 tokens, every hook point", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      rwc(m, random_tokens(m, 256, 3), nullptr);
                      return 1.0;
                  },
                  "run", 2, true});
     w.push_back({"cache_resid_256", "run_with_cache of 256 tokens, resid_post only", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      rwc(m, random_tokens(m, 256, 3), resid_post);
                      return 1.0;
                  },
                  "run", 3, true});
     w.push_back({"steer_256", "forward pass of 256 tokens, a hook adding a vector to every layer's resid_post", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      const std::vector<float> v(static_cast<size_t>(m.cfg().d_model), 0.01f);
                      Hooks h;
                      h.add_filter([](const std::string& n) { return n.ends_with("hook_resid_post"); },
@@ -146,7 +146,7 @@ std::vector<Workload> workloads() {
                  },
                  "run", 3, true});
     w.push_back({"zero_heads_256", "forward pass of 256 tokens, a hook zeroing head 0 in every layer's hook_z", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      Hooks h;
                      h.add_filter([](const std::string& n) { return n.ends_with("attn.hook_z"); },
                                   [](const std::string&, Tensor& z) {  // (T, H, D)
@@ -159,7 +159,7 @@ std::vector<Workload> workloads() {
                  },
                  "run", 3, true});
     w.push_back({"steer_edit_256", "steer_256 as an intervention", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      Hooks h;
                      h.add_intervention([](const std::string& n) { return n.ends_with("hook_resid_post"); },
                                         Intervention::add(std::vector<float>(static_cast<size_t>(m.cfg().d_model), 0.01f)));
@@ -168,7 +168,7 @@ std::vector<Workload> workloads() {
                  },
                  "run", 3, true});
     w.push_back({"zero_edit_256", "zero_heads_256 as an intervention", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      Hooks h;
                      h.add_intervention([](const std::string& n) { return n.ends_with("attn.hook_z"); },
                                         Intervention::set_head(0, m.layer_cfg(0).head_dim()));
@@ -177,13 +177,13 @@ std::vector<Workload> workloads() {
                  },
                  "run", 3, true});
     w.push_back({"loop_warm", "64 prompts of 128 tokens, one at a time, resid_post cached, GPU started", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      for (const Tokens& p : random_prompts(m, 64, 128, 100)) rwc(m, p, resid_post);
                      return 64.0;
                  },
                  "prompt"});
     w.push_back({"loop_stacked", "the same 64 prompts, 16 at a time in one pass (KVBatch), resid_post captured", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      const std::vector<Tokens> ps = random_prompts(m, 64, 128, 100);
                      Hooks h;
                      h.add_capture(resid_post, [](const std::string&, Tensor&) {});
@@ -195,7 +195,7 @@ std::vector<Workload> workloads() {
                  },
                  "prompt"});
     w.push_back({"loop_short", "64 prompts of 16 tokens, one at a time, last row's logits, GPU started", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      for (const Tokens& p : random_prompts(m, 64, 16, 300)) {
                          KVCache c;
                          m.forward_cached(p, c, nullptr, true);
@@ -204,13 +204,13 @@ std::vector<Workload> workloads() {
                  },
                  "prompt"});
     w.push_back({"batch_short", "the same 64 short prompts through run_batch: last row's logits", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      run_batch(m, random_prompts(m, 64, 16, 300));
                      return 64.0;
                  },
                  "prompt"});
     w.push_back({"batch_cache", "the same 64 prompts through run_batch: every row's logits, resid_post at every row", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      BatchOptions o;
                      o.logits = BatchRows::all;
                      o.capture = resid_post;
@@ -219,7 +219,7 @@ std::vector<Workload> workloads() {
                  },
                  "prompt"});
     w.push_back({"batch_last", "the same 64 prompts through run_batch: last row's logits, resid_post at the last row", false,
-                 [=](const Model& m) {
+                 [=](const TransformerModel& m) {
                      BatchOptions o;
                      o.capture = resid_post;
                      o.capture_rows = BatchRows::last;
@@ -228,26 +228,26 @@ std::vector<Workload> workloads() {
                  },
                  "prompt"});
     w.push_back({"lens_128", "logit lens at the last of 128 tokens", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      logit_lens(m, random_tokens(m, 128, 4), 127, 50);
                      return 1.0;
                  },
                  "run", 3, true});
     w.push_back({"dla_128", "direct logit attribution at the last of 128 tokens", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      direct_logit_attribution(m, random_tokens(m, 128, 4), 127, 50, 60);
                      return 1.0;
                  },
                  "run", 3, true});
     for (int64_t T : {32, 128}) {
         w.push_back({std::format("patch_resid_{}", T), std::format("exact patching, resid_pre, {} tokens", T), T > 32,
-                     [T](const Model& m) {
+                     [T](const TransformerModel& m) {
                          const auto [clean, corrupt] = patch_pair(m, T);
                          patch_residual(m, clean, corrupt, "resid_pre", T - 1, 50, 60);
                          return 1.0;
                      }});
         w.push_back({std::format("patch_heads_{}", T), std::format("exact patching, heads, {} tokens", T), T > 32,
-                     [T](const Model& m) {
+                     [T](const TransformerModel& m) {
                          const auto [clean, corrupt] = patch_pair(m, T);
                          patch_heads(m, clean, corrupt, T - 1, 50, 60);
                          return 1.0;
@@ -256,21 +256,21 @@ std::vector<Workload> workloads() {
     for (int64_t steps : {1, 8})
         w.push_back({std::format("attribution_128_s{}", steps),
                      std::format("attribution patching, resid_pre, 128 tokens, {} step{}", steps, steps > 1 ? "s" : ""),
-                     false, [steps](const Model& m) {
+                     false, [steps](const TransformerModel& m) {
                          const auto [clean, corrupt] = patch_pair(m, 128);
                          attribution_patch_residual(m, clean, corrupt, "resid_pre", 127, 50, 60, steps);
                          return 1.0;
                      }});
-    w.push_back({"ablation_64", "zero ablation of every head, 64 tokens", true, [](const Model& m) {
+    w.push_back({"ablation_64", "zero ablation of every head, 64 tokens", true, [](const TransformerModel& m) {
                      head_ablation(m, random_tokens(m, 64, 6), Ablation::Zero);
                      return 1.0;
                  }});
-    w.push_back({"head_scores", "head pattern scores, 8 samples of 24 tokens", false, [](const Model& m) {
+    w.push_back({"head_scores", "head pattern scores, 8 samples of 24 tokens", false, [](const TransformerModel& m) {
                      head_scores(m, 24, 8, 0);
                      return 1.0;
                  }});
     w.push_back({"generate", "64 tokens after a 128-token prompt, greedy", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      GenerateOptions o;
                      o.max_new_tokens = 64;
                      o.stop_at_eos = false;
@@ -279,7 +279,7 @@ std::vector<Workload> workloads() {
                  },
                  "token"});
     w.push_back({"generate_batch", "8 sequences, 64 tokens each after 128, in one batch", false,
-                 [](const Model& m) {
+                 [](const TransformerModel& m) {
                      GenerateOptions o;
                      o.max_new_tokens = 64;
                      o.stop_at_eos = false;
@@ -380,7 +380,7 @@ int main(int argc, char** argv) {
             results.push_back(std::move(r));
         };
         const Clock::time_point t0 = Clock::now();
-        const Model m = Model::load(model, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+        const TransformerModel m = TransformerModel::load(model, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
         record({"load", ms_since(t0), 1, "run", ms_since(t0)});
         std::printf("# %s: %lld layers, d_model %lld, %.2fB parameters, %s weights, device %s, %d threads, %s\n",
                     model.c_str(), static_cast<long long>(m.cfg().n_layers), static_cast<long long>(m.cfg().d_model),

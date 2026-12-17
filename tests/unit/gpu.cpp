@@ -360,7 +360,7 @@ void test_gpu_seq() {
 
 void test_gpu_attention_long() {
     for (const auto& [name, c] : long_attention_configs()) {
-        const Model m = random_model(c, 51);
+        const TransformerModel m = random_model(c, 51);
         if (!m.gpu()) {
             std::printf("     (no GPU device: GPU path not tested)\n");
             return;
@@ -641,13 +641,13 @@ void test_gpu_attention_split() {
     }
 }
 
-// Single passes in GPU-only mode run on the GPU (Model::forward_from through run_rows), hooks
+// Single passes in GPU-only mode run on the GPU (TransformerModel::forward_from through run_rows), hooks
 // included: every activation run_with_cache keeps (hook_pattern too) and the logits = the CPU's,
 // with and without the resident path; hooks that edit every activation (the pattern too, so z is
 // recomputed from it) have the same effect as on the CPU and are called as often. In both mode,
 // short sequences stay on the CPU, bit for bit. Activations are compared relative to each one's
 // largest value: nearly one-hot patterns (the large random model) magnify rounding differences.
-void test_gpu_single_pass(const Model& m, int64_t T) {
+void test_gpu_single_pass(const TransformerModel& m, int64_t T) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -763,7 +763,7 @@ void test_gpu_single_pass(const Model& m, int64_t T) {
 // next to hooks that edit every activation, registered before and after them: in GPU-only mode the
 // captured activations and the logits = the CPU's, where a capture registered after an edit sees
 // the edited activation and one registered before sees it unedited.
-void test_gpu_captures(const Model& m, int64_t T) {
+void test_gpu_captures(const TransformerModel& m, int64_t T) {
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
         return;
@@ -833,7 +833,7 @@ void test_gpu_captures(const Model& m, int64_t T) {
 // Both mode with the default thresholds, once the GPU has started: a model with 3M weights per
 // layer sends a single pass of 2 rows to the GPU, and keeps one of 1 row on the CPU, bit for bit.
 void test_gpu_single_pass_defaults() {
-    const Model m = random_model(tiny([](ModelConfig& c) {
+    const TransformerModel m = random_model(tiny([](ModelConfig& c) {
                                      c.d_model = 512;
                                      c.n_heads = 8;
                                  }),
@@ -868,7 +868,7 @@ void test_gpu_start() {
     set_setting("placement.single_pass_layer_weights", 0);
     for (int start : {0, 1}) {
         set_setting("placement.gpu_start", start);
-        const Model m = random_model(tiny(), 91);
+        const TransformerModel m = random_model(tiny(), 91);
         CHECK((detail::single_pass_gpu(m, 0, 2) != nullptr) == (start == 1));
         CHECK(m.has_gpu() == (start == 1));
     }
@@ -877,10 +877,10 @@ void test_gpu_start() {
     reset_setting("placement.single_pass_layer_weights");
 }
 
-// Batched passes with the residual stream kept on the GPU (Model::run_rows): unpatched rows equal
+// Batched passes with the residual stream kept on the GPU (TransformerModel::run_rows): unpatched rows equal
 // the plain forward pass, and every pass equals the one-linear-layer-at-a-time GPU path, with hooks
 // on CPU-side activations (q, z) and on GPU-side ones (which bring that block back to the CPU).
-void test_gpu_resident(const Model& m) {
+void test_gpu_resident(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -984,9 +984,9 @@ void test_gpu_resident(const Model& m) {
     detail::set_gpu_min_work(0);
 }
 
-// Batched gradient passes on the GPU (Model::gradients_rows) = one run_with_gradients per sequence,
+// Batched gradient passes on the GPU (TransformerModel::gradients_rows) = one run_with_gradients per sequence,
 // at every hook point they support, for log p(target) and a logit difference at each sequence's end.
-void test_gpu_gradients(const Model& m, const std::vector<int64_t>& lens) {
+void test_gpu_gradients(const TransformerModel& m, const std::vector<int64_t>& lens) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -1064,9 +1064,10 @@ void test_gpu_gradients(const Model& m, const std::vector<int64_t>& lens) {
     CHECK_THROWS(m.gradients_rows(x0, later, [&](int64_t, const Tensor& l) { return Tensor(l.shape, 0.f); }, nullptr));
 }
 
-// Model::pull_back on the GPU = on the CPU, at every layer, with several backward passes from one forward pass and a
-// last group of fewer directions: in GPU-only mode, in both mode, and with fp16 multiplies (a model with fp16 weights).
-void test_gpu_pull_back(const Model& m, int64_t T) {
+// TransformerModel::pull_back on the GPU = on the CPU, at every layer, with several backward passes from one forward
+// pass and a last group of fewer directions: in GPU-only mode, in both mode, and with fp16 multiplies (a model with
+// fp16 weights).
+void test_gpu_pull_back(const TransformerModel& m, int64_t T) {
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
         return;
@@ -1108,18 +1109,18 @@ void test_gpu_pull_back(const Model& m, int64_t T) {
     if (m.weight_format() == WeightFormat::fp16) near(run(Device::Gpu, true), 2e-2, "fp16");
 }
 
-// Model::half_counts: each place that falls back to float32 counts its fp16 runs and its fallbacks, in fp16 only, per
-// model: single multiplies, whole passes, the circuits computations.
+// TransformerModel::half_counts: each place that falls back to float32 counts its fp16 runs and its fallbacks, in fp16
+// only, per model: single multiplies, whole passes, the circuits computations.
 void test_gpu_half_counts() {
     const ModelConfig cfg = tiny([](ModelConfig& c) { c.mlp = "none"; });
-    const Model m = random_model(cfg, 75, WeightFormat::fp16);
+    const TransformerModel m = random_model(cfg, 75, WeightFormat::fp16);
     CHECK(m.half_counts().runs == 0);
     detail::Gpu* g = m.gpu();
     if (!g) {
         std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
-    auto counted = [](const Model& model, const std::function<void()>& f) {
+    auto counted = [](const TransformerModel& model, const std::function<void()>& f) {
         const HalfWatch watch(model);
         f();
         return watch.counts();
@@ -1152,9 +1153,9 @@ void test_gpu_half_counts() {
     for (auto& [name, t] : w)
         if (name.find("v_proj.weight") != std::string::npos || name.find("o_proj.weight") != std::string::npos)
             for (float& v : t.data) v *= 30000.f;
-    const Model big(cfg, w, WeightFormat::fp16);
+    const TransformerModel big(cfg, w, WeightFormat::fp16);
     set_device(Device::Gpu);
-    for (const Model* model : {&m, &big}) {
+    for (const TransformerModel* model : {&m, &big}) {
         const int64_t over = model == &big;
         CHECK(is(counted(*model, [&] { composition_scores(*model); }), 1, over));
         CHECK(is(counted(*model, [&] { ov_copying_scores(*model); }), 1, over));
@@ -1177,7 +1178,7 @@ void test_gpu_half_counts() {
         const Tensor got_last({1, V}, std::vector<float>(got.ptr() + 7 * V, got.ptr() + 8 * V));
         CHECK(last.shape == got_last.shape && max_abs_diff(last, got_last) <= 1e-5f * std::max(1.f, max_abs(got_last)));
     }
-    const Model full = random_model(cfg, 75);
+    const TransformerModel full = random_model(cfg, 75);
     CHECK(is(counted(full, [&] {
                  full.forward(seq(8, 1));
                  ov_copying_scores(full);
@@ -1195,7 +1196,7 @@ void test_gpu_half_counts() {
 // beyond fp16's range. Then a whole pull_back so: each attention backward pass's dq, dk and dv are multiplied as they
 // are now, not from an earlier layer's fp16 copies.
 void test_gpu_half_linear_t() {
-    const Model m = random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 73, WeightFormat::fp16);
+    const TransformerModel m = random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 73, WeightFormat::fp16);
     detail::Gpu* g = m.gpu();
     if (!g) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -1253,7 +1254,7 @@ void test_gpu_half_linear_t() {
 // hooks, with hooks that edit every activation (q, k, v, the pattern, z and hook_final included), with hooks that
 // edit only the patterns, and with the activations wanted (captures). In GPU-only mode, and in both mode where a
 // single pass goes to the GPU (its attention there or on the CPU, by head size).
-void test_gpu_run_with_gradients(const Model& m, int64_t T) {
+void test_gpu_run_with_gradients(const TransformerModel& m, int64_t T) {
     const HalfTolerance half_tolerance(m);
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -1330,7 +1331,7 @@ void test_attribution_corrupted_run_matches_clean() {
         c.n_layers = 2;
     });
     for (const WeightFormat f : {WeightFormat::fp32, WeightFormat::fp16}) {
-        const Model m = random_model(cfg, 71, f);
+        const TransformerModel m = random_model(cfg, 71, f);
         if (!m.gpu()) {
             std::printf("     (no GPU device: GPU path not tested)\n");
             return;
@@ -1353,7 +1354,7 @@ void test_attribution_corrupted_run_matches_clean() {
 
 // Attribution and mixed patching with their gradient runs batched on the GPU: close to the CPU's
 // results for any batch size, the same for any thread count, and the CPU tests' invariants hold.
-void test_gpu_attribution(const Model& m) {
+void test_gpu_attribution(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -1426,7 +1427,7 @@ void test_gpu_attribution(const Model& m) {
 // a forward pass writes fp16 copies and leaves out float32 values, a run capturing every activation leaves none
 // out; an editing hook has the same effect either way. Through Gpu::Seq: a norm whose output fp16 can't hold is
 // flagged and the run repeated in float32, as half_k does; the float32 values the host reads after a run are kept.
-void test_gpu_half_outputs(const Model& m16) {
+void test_gpu_half_outputs(const TransformerModel& m16) {
     if (!m16.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
         return;
@@ -1517,8 +1518,8 @@ void test_gpu_half_outputs(const Model& m16) {
     set_device(Device::Both);
 }
 
-void test_gpu_fp16_matches_rounded(const Model& m16) {
-    const Model r = rounded_copy(m16);
+void test_gpu_fp16_matches_rounded(const TransformerModel& m16) {
+    const TransformerModel r = rounded_copy(m16);
     if (!m16.gpu() || !r.gpu()) return;
     detail::set_gpu_min_rows(1);
     detail::set_gpu_min_work(1);
@@ -1590,13 +1591,13 @@ void test_gpu_work_threshold() {
     detail::set_gpu_min_rows(1);  // every batch is GPU-sized
     CHECK(detail::gpu_min_work() == 6e10);
     {
-        const Model m = random_model(cfg, 2);
+        const TransformerModel m = random_model(cfg, 2);
         const Tensor r = patch_residual(m, clean, corrupt, "resid_pre", 11, 1, 2).effect;
         const Tensor h = attribution_patch_residual(m, clean, corrupt, "resid_pre", 11, 1, 2, 8).effect;
         const Tensor a = head_ablation(m, clean, Ablation::Zero, {});
         CHECK(!m.has_gpu());  // far below the threshold: everything ran on the CPU
         detail::set_gpu_min_work(1);
-        const Model g = random_model(cfg, 2);
+        const TransformerModel g = random_model(cfg, 2);
         check_close(patch_residual(g, clean, corrupt, "resid_pre", 11, 1, 2).effect, r);
         CHECK(g.has_gpu() || !detail::Gpu::create());  // now it starts (when there is a GPU device)
         check_close(attribution_patch_residual(g, clean, corrupt, "resid_pre", 11, 1, 2, 8).effect, h);
@@ -1684,7 +1685,7 @@ void test_gpu_batch() {
 // formula), OV copying and two-head paths exactly but for near-ties. Splitting the work into
 // smaller command buffers or runs changes nothing; a command buffer that fails is run again, with
 // the same results; one that keeps failing leaves the work to the CPU.
-void test_gpu_circuits(const Model& m) {
+void test_gpu_circuits(const TransformerModel& m) {
     if (!m.gpu()) return;
     const int64_t n = 64;
     set_use_gpu(false);
@@ -1732,7 +1733,7 @@ void test_gpu_circuits(const Model& m) {
     // float32 from the same fp16 weights), and really fp16 (composition differs from float32 in its last bits).
     std::map<std::string, Tensor> w;
     for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
-    const Model m16(m.cfg(), w, WeightFormat::fp16);
+    const TransformerModel m16(m.cfg(), w, WeightFormat::fp16);
     set_use_gpu(false);
     const Composition c16 = composition_scores(m16);
     const Tensor o16 = ov_copying_scores(m16, n), p16 = ov_pair_copying_scores(m16, n);
@@ -1755,7 +1756,7 @@ void test_gpu_circuits(const Model& m) {
         for (auto& [name, w] : wb)
             if (name.find("o_proj.weight") != std::string::npos || (scale < 1e6f && name == "embed.weight"))
                 for (float& v : w.data) v *= scale;
-        const Model big(m.cfg(), wb, WeightFormat::fp16);
+        const TransformerModel big(m.cfg(), wb, WeightFormat::fp16);
         set_use_gpu(false);
         const Composition bc = composition_scores(big);
         const Tensor oc_big = ov_copying_scores(big, n), pc_big = ov_pair_copying_scores(big, n);
@@ -1789,7 +1790,7 @@ void test_single_pass_rule() {
 // The rows from which a model's passes use the GPU: gpu_min_rows for small layers, fewer where the rows x one
 // layer's weights reach placement.gpu_row_work_fp16 / _fp32.
 void test_gpu_rows_rule() {
-    const Model m = random_model(tiny(), 3);
+    const TransformerModel m = random_model(tiny(), 3);
     const double per_layer = detail::block_weights_per_layer(m);
     CHECK(per_layer > 0 && per_layer * 256 < setting("placement.gpu_row_work_fp16"));
     CHECK(detail::gpu_rows(m, true) == 256 && detail::gpu_rows(m, false) == 256);  // small layers: gpu_min_rows
@@ -1826,7 +1827,7 @@ void test_device_modes() {
         t[5] = (t[5] + 1) % 50;
         return t;
     }();
-    const Model both = random_model(cfg, 2);
+    const TransformerModel both = random_model(cfg, 2);
     const Tensor rb = patch_residual(both, clean, corrupt, "resid_pre", 11, 1, 2).effect;
     const Tensor ab = attribution_patch_residual(both, clean, corrupt, "resid_pre", 11, 1, 2, 8).effect;
     const Tensor zb = head_ablation(both, clean, Ablation::Zero, {});
@@ -1835,7 +1836,7 @@ void test_device_modes() {
     set_device(Device::Gpu);
     CHECK(device() == Device::Gpu && use_gpu() && detail::gpu_only());
     CHECK(detail::gpu_min_rows() == 1 && detail::gpu_min_work() == 0);
-    const Model g = random_model(cfg, 2);
+    const TransformerModel g = random_model(cfg, 2);
     check_close(patch_residual(g, clean, corrupt, "resid_pre", 11, 1, 2).effect, rb);
     CHECK(g.has_gpu());
     check_close(attribution_patch_residual(g, clean, corrupt, "resid_pre", 11, 1, 2, 8).effect, ab);
@@ -1873,11 +1874,12 @@ void test_gpu_mapped_weights() {
     const std::string cfg_json = R"({"vocab_size": 50, "d_model": 16, "n_layers": 2, "n_heads": 4, "max_seq_len": 32, )"
                                  R"("mlp_multiple_of": 8, "bias": true, "norm": "layernorm"})";
     std::map<std::string, Tensor> w;
-    const Model source = random_model(cfg, 11);
+    const TransformerModel source = random_model(cfg, 11);
     for (const auto& [name, weight] : source.weights()) w[name] = weight.to_tensor();
     for (const char* type : {"F32", "F16"}) {
         write_safetensors(path, cfg_json, w, [&](const std::string&) { return std::string(type); }, true);
-        const Model m = Model::load(path, std::string(type) == "F16" ? WeightFormat::fp16 : WeightFormat::fp32);
+        const TransformerModel m =
+            TransformerModel::load(path, std::string(type) == "F16" ? WeightFormat::fp16 : WeightFormat::fp32);
         std::remove(path.c_str());
         CHECK(m.weight("blocks.0.mlp.up.weight").is_borrowed() && m.weight("embed.weight").is_borrowed());
         test_gpu_resident(m);
@@ -1890,14 +1892,14 @@ void test_gpu_mapped_weights() {
 // scheduler sends to the GPU keeps attention on the CPU and gives the CPU's result, hook_pattern
 // included; GPU-only mode refuses with the reason. Heads of exactly kMaxHeadDim run on the GPU.
 void test_gpu_wide_heads() {
-    const Model probe = random_model(tiny(), 1);
+    const TransformerModel probe = random_model(tiny(), 1);
     if (!probe.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
         return;
     }
     const Tokens t = seq(9, 61);
     for (int64_t D : {detail::Gpu::kMaxHeadDim + 8, detail::Gpu::kMaxHeadDim}) {
-        const Model m = random_model(tiny([D](ModelConfig& c) {
+        const TransformerModel m = random_model(tiny([D](ModelConfig& c) {
                                          c.n_heads = 2;
                                          c.d_head = D;
                                      }),
@@ -1944,7 +1946,7 @@ void test_gpu_wide_heads() {
 
 // forward_cached, run_batch and generate on the GPU: GPU-only mode, where every cached step runs there,
 // and both mode with chunks of 2 rows or more on the GPU.
-void test_gpu_forward_cached(const Model& m) {
+void test_gpu_forward_cached(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -1973,7 +1975,7 @@ void test_gpu_forward_cached(const Model& m) {
 // Gpu::Seq::run commits its work in several command buffers (every few linear layers) so the GPU starts
 // while the rest is encoded: the same kernels in the same order, so bit for bit what one command buffer
 // gives, for cached decoding, a batch, batched patching passes and gradient passes.
-void test_gpu_chunked_commits(const Model& m) {
+void test_gpu_chunked_commits(const TransformerModel& m) {
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
         return;
@@ -2006,7 +2008,7 @@ void test_gpu_chunked_commits(const Model& m) {
 // append on the GPU only): GPU and CPU steps in chunks, truncation, copies, keys(), clearing; single caches
 // and batches. After every step the logits = the whole pass on the same history, keys() = its hook_k, and
 // (set_check_kv) each cache's CPU and GPU copies agree wherever both are up to date.
-void test_kv_random(const Model& m, uint64_t seed) {
+void test_kv_random(const TransformerModel& m, uint64_t seed) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     if (!m.gpu()) {
         std::printf("     (no GPU device: GPU path not tested)\n");
@@ -2063,7 +2065,7 @@ void test_kv_random(const Model& m, uint64_t seed) {
             limit = std::min(limit, rs->original_max_position_embeddings - 4);
     }
     // One cache.
-    const Model twin = m;  // the same model, another GPU context
+    const TransformerModel twin = m;  // the same model, another GPU context
     KVCache cache;
     Tokens history;
     for (int op = 0; op < 40; ++op) {
@@ -2156,7 +2158,7 @@ void test_kv_random(const Model& m, uint64_t seed) {
 // fp32 pass. Also with the pass run in two parts (a hook function in the middle of block 1, whose run
 // reads block 1's input, written by the run before). And without overflow, fp16 stays close to fp32.
 void test_gpu_fp16_cached_repeat() {
-    const Model m = random_model(tiny([](ModelConfig& c) {
+    const TransformerModel m = random_model(tiny([](ModelConfig& c) {
                                      c.mlp = "none";
                                      c.norm = "none";
                                      c.n_layers = 3;
@@ -2201,7 +2203,7 @@ void test_gpu_forward_cached_long() {
     for (auto [name, c] : long_attention_configs()) {
         if (c.positional == "learned") continue;  // positions past max_seq_len
         c.max_seq_len = 1024;
-        const Model m = random_model(c, 58);
+        const TransformerModel m = random_model(c, 58);
         if (!m.gpu()) {
             std::printf("     (no GPU device: GPU path not tested)\n");
             return;
@@ -2234,7 +2236,7 @@ void test_gpu_forward_cached_batch_long() {
     for (auto [name, c] : long_attention_configs()) {
         if (c.positional == "learned") continue;  // positions past max_seq_len
         c.max_seq_len = 1024;
-        const Model m = random_model(c, 63);
+        const TransformerModel m = random_model(c, 63);
         if (!m.gpu()) {
             std::printf("     (no GPU device: GPU path not tested)\n");
             return;

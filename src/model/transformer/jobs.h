@@ -1,7 +1,7 @@
 // The job executor: runs a job of many passes for an analysis, which describes each pass in its own terms (where it
 // starts, its input rows, its interventions on its own rows) and gets each pass's output back. The executor does the
-// rest: the planner's batches (model/planner.h) and their device, fp16 multiplies for fp16 weights, the passes'
-// rows stacked into each batch with their offsets, the layers where passes join a batch, the earlier positions'
+// rest: the planner's batches (model/transformer/planner.h) and their device, fp16 multiplies for fp16 weights, the
+// passes' rows stacked into each batch with their offsets, the layers where passes join a batch, the earlier positions'
 // keys and values, interventions moved to the batch's rows, and the batches run in parallel. Analyses don't build
 // row batches (RowBatch) or choose devices. Internal.
 #pragma once
@@ -13,9 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "model/execution.h"
-#include "model/planner.h"
-#include "tfi/model.h"
+#include "model/transformer/execution.h"
+#include "model/transformer/planner.h"
+#include "tfi/transformer.h"
 
 namespace tfi::detail {
 
@@ -48,8 +48,8 @@ class JobBatch {
     ActivationCache& captured(int64_t s) { return caches_[static_cast<size_t>(s)]; }
 
   private:
-    friend void run_job(const Model&, const Job&, const std::function<void(JobBatch&, const Tensor&)>&);
-    const Model* m_ = nullptr;
+    friend void run_job(const TransformerModel&, const Job&, const std::function<void(JobBatch&, const Tensor&)>&);
+    const TransformerModel* m_ = nullptr;
     const RowBatch* rb_ = nullptr;
     std::vector<int64_t> items_, layers_;
     std::vector<ActivationCache> caches_;
@@ -57,12 +57,13 @@ class JobBatch {
 
 // Runs the job: done(batch, out) for each batch once it has run, batches in parallel (done too). `out` as
 // Job::output says (empty for none).
-void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
+void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
 
 // Attribution patching's GPU batches of steps (plan_gradient_steps' gpu_batches), one after another: each step a
 // whole sequence (pass(step), starting at position 0) with the metric's gradient on its logits (dlogits), the
 // gradients the filter names handed to done(step, gradients).
-void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::function<Segment(int64_t step)>& pass,
+void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
+                          const std::function<Segment(int64_t step)>& pass,
                           const std::function<Tensor(int64_t step, const Tensor& logits)>& dlogits,
                           const NameFilter& filter, const std::function<void(int64_t step, ActivationCache&&)>& done);
 
@@ -71,6 +72,6 @@ void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::f
 // again in float32 if it returns true (a value too large for fp16; counted as the GPU's own fallbacks,
 // Gpu::half_counts). False if the GPU did not run it (then the caller's CPU path does).
 class Gpu;
-bool run_weights_job(const Model& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run);
+bool run_weights_job(const TransformerModel& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run);
 
 }  // namespace tfi::detail

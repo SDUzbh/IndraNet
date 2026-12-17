@@ -22,7 +22,7 @@ struct HalfCounts {
 };
 
 struct NumericReport {
-    HalfCounts half;         // Model::half_counts, HalfWatch (tfi/model.h)
+    HalfCounts half;         // TransformerModel::half_counts, HalfWatch (tfi/transformer.h)
     int64_t kv_clamped = 0;  // KVCache::clamped: the output may differ
     int64_t left_out = 0;    // JacobianLensReport::non_finite: prompts not used
 };

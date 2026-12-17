@@ -1,9 +1,9 @@
-// The GPU lowering of the model's batched passes: Model::run_rows (several sequences' rows stacked through the
-// blocks, the residual stream kept on the GPU where placement.h says so; otherwise block by block, linear layers on
-// the GPU only where they are large) and Model::gradients_rows (forward and backward passes on the GPU, for
+// The GPU lowering of the model's batched passes: TransformerModel::run_rows (several sequences' rows stacked through
+// the blocks, the residual stream kept on the GPU where placement.h says so; otherwise block by block, linear layers on
+// the GPU only where they are large) and TransformerModel::gradients_rows (forward and backward passes on the GPU, for
 // attribution patching and run_with_gradients). GpuBlocks records each block's work, and its backward pass, as
-// Gpu::Seq operations (backend/backend.h), from the same weights and config as the CPU's Model::block (model.cpp) and
-// Backward::block (grad.cpp), which the tests hold it to.
+// Gpu::Seq operations (backend/backend.h), from the same weights and config as the CPU's TransformerModel::block
+// (transformer.cpp) and Backward::block (grad.cpp), which the tests hold it to.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,16 +15,16 @@
 
 #include "backend/backend.h"
 #include "core/buffers.h"
-#include "model/execution.h"
-#include "model/kv.h"
-#include "model/model_impl.h"
-#include "model/ops.h"
-#include "model/placement.h"
+#include "model/transformer/execution.h"
+#include "model/transformer/kv.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/ops.h"
+#include "model/transformer/placement.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/vmath.h"
 #include "tfi/device.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 namespace tfi {
 
@@ -189,9 +189,9 @@ AttnLayerSlots attn_slots(int64_t layer) {
 // - The residual gradients of a layer nobody asked about: two sets, by layer parity (a layer's are read
 //   while the next one down writes its own).
 struct PassSlots {
-    const Model& m;
+    const TransformerModel& m;
     int raw, mlp_raw, q, k, qn, kn, grads;
-    PassSlots(const Model& model, int& next_slot) : m(model) {
+    PassSlots(const TransformerModel& model, int& next_slot) : m(model) {
         raw = next_slot++;
         mlp_raw = next_slot++;
         q = next_slot++;
@@ -226,9 +226,9 @@ struct PassSlots {
 };
 
 // The GPU half of each block (everything but attention) for a batched pass, built from the same
-// weights and config as Model::block, and its backward pass (as grad.cpp's Backward::block).
+// weights and config as TransformerModel::block, and its backward pass (as grad.cpp's Backward::block).
 struct GpuBlocks {
-    const Model& m;
+    const TransformerModel& m;
     detail::Gpu::Seq& s;
     int64_t R, d;
     int qs = kQ, ks = kK, vs = kV;               // where before_attention puts q, k and v
@@ -264,7 +264,7 @@ struct GpuBlocks {
     bool async_captures = false;
     int bank = 0;                  // the bank new captures go to
     std::future<void> handing;     // the previous run's handover
-    GpuBlocks(const Model& m_, detail::Gpu::Seq& s_, int64_t R_, int64_t d_) : m(m_), s(s_), R(R_), d(d_) {}
+    GpuBlocks(const TransformerModel& m_, detail::Gpu::Seq& s_, int64_t R_, int64_t d_) : m(m_), s(s_), R(R_), d(d_) {}
     GpuBlocks(const GpuBlocks&) = delete;
     GpuBlocks& operator=(const GpuBlocks&) = delete;
     ~GpuBlocks() {
@@ -276,7 +276,7 @@ struct GpuBlocks {
     }
 
     // A hook point on the activation in `slot` (rows x width). If a hook wants it, everything
-    // recorded so far runs, the hook gets the activation as Model::block passes it ((rows, width);
+    // recorded so far runs, the hook gets the activation as TransformerModel::block passes it ((rows, width);
     // Heads: (width / D, rows, D), as q, k, v; RowsHeads: (rows, width / D, D), as z), and what the
     // hook leaves goes to a slot of its own, returned, that the rest of the pass reads instead (so no
     // later run overwrites a value it read, which Gpu::Seq::run's repeat of a run would need).
@@ -600,7 +600,7 @@ struct GpuBlocks {
         s.reserve(y, R * W.shape[0]);
         s.linear(x, y, R, W, m.weight_or_null(name + ".bias"));
     }
-    // Model::mlp (with sandwich's ln2_post) of slot `in`; returns the slot holding the result.
+    // TransformerModel::mlp (with sandwich's ln2_post) of slot `in`; returns the slot holding the result.
     int mlp(int64_t layer, int in, const LayerSlots& ls) {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer) + "mlp.";
@@ -974,9 +974,9 @@ struct GpuBlocks {
 // On the GPU, the residual stream stays on the GPU from `layer` to the end: one submission per block
 // (Gpu::Seq), the CPU doing only attention in between (or nothing, with attention on the GPU), and
 // hooks getting their activations through GpuBlocks::at. Otherwise (the CPU, or set_gpu_resident
-// false) Model::block, its linear layers still on the GPU if batch.gpu is set.
-Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks, bool last_rows,
-                       Tensor* logits, const std::vector<int64_t>* logit_rows) const {
+// false) TransformerModel::block, its linear layers still on the GPU if batch.gpu is set.
+Tensor TransformerModel::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks,
+                                  bool last_rows, Tensor* logits, const std::vector<int64_t>* logit_rows) const {
     const int64_t L = batch.stop >= 0 ? batch.stop : cfg_.n_layers;
     const int64_t d = cfg_.d_model, S = std::ssize(batch.start);
     const detail::GpuKV* device_kv = batch.state.device.get();
@@ -1263,13 +1263,13 @@ Tensor Model::run_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, c
 // next), with attention's backward on the CPU in between, per segment (detail::attention_backward).
 // With attention on the GPU (GPU-only mode), attention and its backward pass run inside those
 // submissions instead, from what the forward pass kept on the GPU (attn_slots).
-std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
+std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                    const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                    const NameFilter& filter) const {
     return gradients_rows(x0, batch, dmetric, filter, detail::GradientOptions{});
 }
 
-std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
+std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, const detail::RowBatch& batch,
                                                    const std::function<Tensor(int64_t, const Tensor&)>& dmetric,
                                                    const NameFilter& filter, const detail::GradientOptions& opt) const {
     const int64_t L = cfg_.n_layers, d = cfg_.d_model, R = batch.rows(), S = std::ssize(batch.start);
@@ -1540,9 +1540,10 @@ std::vector<ActivationCache> Model::gradients_rows(const Tensor& x0, const detai
 
 // run_with_gradients on the GPU (grad.cpp asks first), where a single pass of the tokens would run there: one
 // sequence through gradients_rows with the caller's hooks and requested logits. Embeddings are made on the CPU.
-bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,
-                              ActivationCache& grads, const NameFilter& filter, ActivationCache* acts,
-                              const Hooks* hooks, Tensor& logits, bool last_only) {
+bool detail::gradients_on_gpu(const TransformerModel& m, const Tokens& tokens,
+                              const std::function<Tensor(const Tensor&)>& dlogits, ActivationCache& grads,
+                              const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, Tensor& logits,
+                              bool last_only) {
     const int64_t T = std::ssize(tokens);
     detail::Gpu* g = T ? detail::single_pass_gpu(m, 0, T) : nullptr;
     if (!g) return false;
@@ -1572,8 +1573,8 @@ bool detail::gradients_on_gpu(const Model& m, const Tokens& tokens, const std::f
 // the GPU; then one backward pass per group of directions, a copy each, from the last block's output down to the
 // lowest layer asked for. Each backward pass is one submission, and the GPU sums each layer's gradient over the
 // positions, so only (copies, d_model) values a layer come back.
-bool detail::pull_back_on_gpu(const Model& m, const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
-                              const std::vector<int64_t>& layers, float scale, std::vector<Tensor>& into,
+bool detail::pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, const Tensor& U, int64_t first,
+                              int64_t last, const std::vector<int64_t>& layers, float scale, std::vector<Tensor>& into,
                               const PullBackOptions& opt) {
     const int64_t T = std::ssize(tokens), N = U.shape[0], d = m.cfg().d_model, L = m.cfg().n_layers;
     Gpu* gpu = pull_back_gpu(m, N * T);

@@ -136,7 +136,7 @@ void test_fp16_weight() {
 }
 
 // A model with fp16 weights computes what the float32 model with the rounded weights computes.
-void test_fp16_model(const Model& m16) {
+void test_fp16_model(const TransformerModel& m16) {
     CHECK(m16.weight_format() == WeightFormat::fp16);
     int64_t bytes = 0, bytes32 = 0;
     for (const auto& [name, w] : m16.weights()) {
@@ -146,7 +146,7 @@ void test_fp16_model(const Model& m16) {
     }
     CHECK(m16.weight_bytes() == bytes && bytes < bytes32);
     CHECK(m16.fp32_weights().empty());
-    const Model r = rounded_copy(m16);
+    const TransformerModel r = rounded_copy(m16);
     const Tokens t = seq(12, 7, m16.cfg().vocab_size);
     const Tensor a = m16.forward(t), want = r.forward(t);
     CHECK(max_abs_diff(a, want) <= 1e-5f * std::max(1.f, max_abs(want)));
@@ -161,14 +161,14 @@ void test_fp16_model(const Model& m16) {
     CHECK(g16.size() == gr.size());
     for (const auto& [name, t] : gr)
         CHECK(g16.contains(name) && max_abs_diff(g16.at(name), t) <= 1e-4f * std::max(1.f, max_abs(t)));
-    const Model copy = m16;  // copies share the fp16 values
+    const TransformerModel copy = m16;  // copies share the fp16 values
     CHECK(copy.forward(t).data == a.data);
     CHECK(copy.weight("embed.weight").f16() == m16.weight("embed.weight").f16() && copy.weight("embed.weight").f16());
     // A weight with a value outside fp16's range stays float32.
     std::map<std::string, Tensor> w;
     for (const auto& [name, weight] : m16.weights()) w[name] = weight.to_tensor();
     w["embed.weight"].data[3] = 1e5f;
-    const Model big(m16.cfg(), w, WeightFormat::fp16);
+    const TransformerModel big(m16.cfg(), w, WeightFormat::fp16);
     CHECK(!big.weight("embed.weight").is_fp16());
     CHECK(big.fp32_weights() == std::vector<std::string>{"embed.weight"});
 }
@@ -182,7 +182,7 @@ void test_fp16_load() {
     const std::string cfg_json = R"({"vocab_size": 50, "d_model": 16, "n_layers": 2, "n_heads": 4, "max_seq_len": 32, )"
                                  R"("mlp_multiple_of": 8, "bias": true, "norm": "layernorm"})";
     std::map<std::string, Tensor> w;
-    const Model m = random_model(cfg, 9);
+    const TransformerModel m = random_model(cfg, 9);
     for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
     // F16 embedding; a BF16 matrix and bias; the rest F32, one matrix with a value outside fp16's range
     // (with fp16, read again as float32).
@@ -202,7 +202,7 @@ void test_fp16_load() {
     w["embed.weight"].data[7] = INFINITY;
     check_load(path, cfg_json, cfg, w, mixed);
     write_safetensors(path, cfg_json, w, mixed);
-    const Model inf16 = Model::load(path, WeightFormat::fp16);
+    const TransformerModel inf16 = TransformerModel::load(path, WeightFormat::fp16);
     std::remove(path.c_str());
     CHECK(!inf16.weight("embed.weight").is_fp16() && std::isinf(inf16.weight("embed.weight").to_tensor().data[7]));
     CHECK(inf16.fp32_weights() == std::vector<std::string>{"embed.weight"});
@@ -216,7 +216,7 @@ void test_fp16_load() {
         R"({"vocab_size": 70000, "d_model": 16, "n_layers": 1, "n_heads": 4, "max_seq_len": 32, )"
         R"("mlp_multiple_of": 8})";
     std::map<std::string, Tensor> wb;
-    const Model mb = random_model(big, 3);
+    const TransformerModel mb = random_model(big, 3);
     for (const auto& [name, w] : mb.weights()) wb[name] = w.to_tensor();
     CHECK(wb.at("embed.weight").numel() > (int64_t(1) << 20));
     wb["embed.weight"].data[(int64_t(1) << 20) + 3] = -7e4f;  // in the second block: fp16 keeps it float32
@@ -282,7 +282,7 @@ void test_linear_few_rows() {
 // With fp16 weights the KV cache holds fp16 values: cached decoding (in chunks, and a batch) = the whole pass
 // with keys and values rounded to fp16, up to an fp16 step where the two round differently; keys() are
 // fp16 values; overflow is clamped, not infinite; a float32 model can't continue the cache, nor the reverse.
-void test_fp16_kv(const Model& m16, const ModelConfig& cfg) {
+void test_fp16_kv(const TransformerModel& m16, const ModelConfig& cfg) {
     const Hooks round = round_kv_to_half(m16);
     const Tokens t = seq(12, 74);
     ActivationCache acts;
@@ -363,7 +363,7 @@ void test_fp16_kv(const Model& m16, const ModelConfig& cfg) {
     for (float v : big.keys(0).data) finite = finite && std::isfinite(v) && std::fabs(v) <= 65504.f;
     CHECK(finite);
     // precisions don't mix
-    const Model m32 = random_model(cfg, 42);
+    const TransformerModel m32 = random_model(cfg, 42);
     CHECK_THROWS(m32.forward_cached({1}, cache));
     KVCache c32;
     m32.forward_cached({1, 2}, c32);

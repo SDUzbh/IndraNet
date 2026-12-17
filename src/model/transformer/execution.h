@@ -6,8 +6,8 @@
 #include <span>
 #include <vector>
 
-#include "model/ops.h"
-#include "tfi/model.h"
+#include "model/transformer/ops.h"
+#include "tfi/transformer.h"
 
 namespace tfi::detail {
 
@@ -48,7 +48,7 @@ enum class Output { logits, last_logits, final_rows, none };
 // The request owns the layout for the duration of the call, including asynchronous capture delivery.
 // Preparation is also used by the gradient batches, which run their own mathematical program.
 struct Forward {
-    const Model& m;
+    const TransformerModel& m;
     std::span<Segment> segments;
     Output output;
     RowBatch rows{};
@@ -72,8 +72,9 @@ struct Forward {
     void prepare_state(Hooks& hooks);
     void prepare_device();
     // Bind the immutable baseline once for the GPU batches of an exact patch job.
-    static std::shared_ptr<GpuKV> observed(const Model& m, std::span<const LayerKV> prefix, int64_t first);
-    static std::shared_ptr<GpuKV> allocate(const Model& m, std::vector<int64_t> starts, bool half, int64_t first);
+    static std::shared_ptr<GpuKV> observed(const TransformerModel& m, std::span<const LayerKV> prefix, int64_t first);
+    static std::shared_ptr<GpuKV> allocate(const TransformerModel& m, std::vector<int64_t> starts, bool half,
+                                           int64_t first);
     void commit_state();
 
     void layout();
@@ -81,14 +82,14 @@ struct Forward {
     Tensor run();
 
     // Compatibility entry for a caller that already has stacked residuals and a layout.
-    static Tensor blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
+    static Tensor blocks(const TransformerModel& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
                          Output output, std::span<const Segment> segments = {});
 };
 
 // Attribution steps consume only the final predictor. Generic callbacks still receive all logits.
 // The compact GPU path reports block gradients, as in run_gradient_batches.
-Tensor gradient_pass(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,
-                     ActivationCache& grads, const NameFilter& filter, ActivationCache* acts, const Hooks* hooks,
-                     bool last_only);
+Tensor gradient_pass(const TransformerModel& m, const Tokens& tokens,
+                     const std::function<Tensor(const Tensor&)>& dlogits, ActivationCache& grads,
+                     const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, bool last_only);
 
 }  // namespace tfi::detail

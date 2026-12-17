@@ -64,10 +64,11 @@ has an ablated attention head.
 #include "tfi/generate.h"
 #include "tfi/jlens.h"
 #include "tfi/runtime.h"
+#include "tfi/transformer.h"
 
 int main() {
     using namespace tfi;
-    Model m = Model::load("tiny.safetensors");
+    TransformerModel m = TransformerModel::load("tiny.safetensors");
     Tokens clean{5, 17, 3, 5, 17}, corrupt{5, 17, 8, 5, 17};
     ActivationCache acts;
     auto keep = [](const std::string& name) { return name == "blocks.1.hook_resid_pre"; };
@@ -133,13 +134,13 @@ With `make install` and `pkg-config` installed, compile directly with
 
 | Header | API |
 |---|---|
-| [model.h](../include/tfi/model.h) | `Model::load`, `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
+| [transformer.h](../include/tfi/transformer.h) | `TransformerModel::load`, `forward`, `forward_from`, `run_with_cache`, `run_with_gradients`, hooks and KV caches |
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |
 | [sparse.h](../include/tfi/sparse.h) | `SparseModel`, [sparse autoencoder and transcoder inference](#sparse-models) |
 | [generate.h](../include/tfi/generate.h) and [runtime.h](../include/tfi/runtime.h) | `generate`, `generate_batch`, `PromptCache`, traces and stepwise `DecodeRuntime::next` |
-| [weight.h](../include/tfi/weight.h) | `Model::weight` returns a `Weight`. Read matrices as FP32 with `rows`, `cols` or `to_tensor` and FP32 norm scales and biases with `f32`. |
+| [weight.h](../include/tfi/weight.h) | `TransformerModel::weight` returns a `Weight`. Read matrices as FP32 with `rows`, `cols` or `to_tensor` and FP32 norm scales and biases with `f32`. |
 | [numerics.h](../include/tfi/numerics.h) | `NumericReport` and `numeric_messages` describe precision warnings and fallbacks. |
 
 `Hooks::add` calls a function taking `(const std::string& name, Tensor& activation)`.
@@ -148,22 +149,22 @@ selected activations to an `ActivationCache`. Keep the store alive through
 the pass. Reuse its buffers or return them with `recycle(std::move(acts))`.
 Use `add_intervention` to apply an edit without a host callback.
 
-In C++, `Model::forward_cached` appends to one `KVCache` or to several
+In C++, `TransformerModel::forward_cached` appends to one `KVCache` or to several
 sequences in a `KVBatch`. In a batch, an empty token list skips that sequence.
-`Model::forward_after` reads a `KVBatch` without extending it. Use `run_batch`
+`TransformerModel::forward_after` reads a `KVBatch` without extending it. Use `run_batch`
 for [row selection and captures](#batches-and-prefixes) across suffixes.
 
 ## Python bindings
 
 The Python snippets below run in order after the example export. Load with
 `fp16=True` to request [half-precision storage](models.md#file-formats).
-Use `help(tfi.Model.run_batch)` or `help(tfi.patch)` for installed signatures.
+Use `help(tfi.TransformerModel.run_batch)` or `help(tfi.patch)` for installed signatures.
 
 ```python
 import numpy as np
 import tfi
 
-m = tfi.Model.load("tiny.safetensors")
+m = tfi.TransformerModel.load("tiny.safetensors")
 clean = [5, 17, 3, 5, 17]
 corrupt = [5, 17, 8, 5, 17]
 site = "blocks.1.hook_resid_pre"

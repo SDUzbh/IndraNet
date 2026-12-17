@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
     run("core", "planner: batches of one layer's items, or of several layers' (each joining at its own)", test_planner_batches);
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
     for (const auto& [name, cfg] : configs()) {
-        const Model m = random_model(cfg, 42);
+        const TransformerModel m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });
         run("analysis", "logit lens: " + name, [&] { test_logit_lens(m); });
         run("analysis", "direct logit attribution: " + name, [&] { test_dla(m); });
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
     run("fp16", "fp16 weights: reads, linear, matmul", test_fp16_weight);
     run("fp16", "fp16 weights: loading converts as it reads", test_fp16_load);
     for (const auto& [name, cfg] : configs()) {
-        const Model m16 = random_model(cfg, 42, WeightFormat::fp16);
+        const TransformerModel m16 = random_model(cfg, 42, WeightFormat::fp16);
         run("fp16", "fp16 weights = float32 with rounded weights: " + name, [&] { test_fp16_model(m16); });
         run("fp16", "fp16 weights: KV cache in fp16 = whole pass with rounded keys and values: " + name, [&] {
             set_device(Device::Cpu);
@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
         for (const auto& [name, cfg] : gpu_block_configs())
             run("gpu", "attention on the GPU: batched passes = per-layer and plain: " + name, [&] {
                 detail::set_gpu_attention(true);
-                const Model pm = random_model(cfg, 47);
+                const TransformerModel pm = random_model(cfg, 47);
                 for (bool tiled : {true, false}) {
                     detail::set_gpu_attention_tiled(tiled);
                     test_gpu_resident(random_model(cfg, 43));
@@ -237,7 +237,7 @@ int main(int argc, char** argv) {
             test_gpu_forward_cached_batch_long);
         for (const auto& [name, cfg] : gpu_block_configs())
             run("gpu", "KV cache in fp16 on the GPU = whole pass with rounded keys and values: " + name, [&] {
-                const Model m16 = random_model(cfg, 42, WeightFormat::fp16);
+                const TransformerModel m16 = random_model(cfg, 42, WeightFormat::fp16);
                 if (!m16.gpu()) return;
                 for (const Device dev : {Device::Gpu, Device::Both}) {
                     set_device(dev);

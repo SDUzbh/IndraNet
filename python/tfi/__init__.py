@@ -5,7 +5,7 @@ needs CMake and a C++20 compiler), then::
 
     import tfi
 
-    model = tfi.Model.load("model.safetensors")            # indranet.export or indranet_hf files
+    model = tfi.TransformerModel.load("model.safetensors")            # indranet.export or indranet_hf files
     tokens = model.tokenize("The capital of France is")
     logits, cache = model.run_with_cache(tokens, names=["blocks.0.attn.hook_pattern"])
     cache["blocks.0.attn.hook_pattern"].shape                # (heads, T, T), float32 numpy
@@ -28,8 +28,8 @@ dicts of arrays and lists. Engine calls release the GIL. The functions mirror in
 """
 try:
     from ._tfi import (  # noqa: F401
-        Intervention, JacobianLens, KVCache, Model, PromptCache, SparseModel, Tokenizer, composition_random_baseline,
-        composition_scores, device,
+        Intervention, JacobianLens, KVCache, PromptCache, SparseModel, Tokenizer, TransformerModel,
+        composition_random_baseline, composition_scores, device,
         direct_logit_attribution, direct_logit_attribution_batch, fit_jacobian_lens, generate, generate_batch,
         head_ablation, head_scores, head_weights, jacobian_lens, jacobian_token_vectors, lens_grid, logit_lens,
         logit_lens_batch, logit_metric, metric_gradients, next_token_loss, num_threads, ov_copying_scores, patch,
@@ -41,8 +41,9 @@ except ImportError as e:  # pragma: no cover - depends on the build
                       "or `make python` to build them in place (needs CMake and `pip install nanobind`)") from e
 
 __all__ = [
-    "Intervention", "JacobianLens", "KVCache", "Model", "PromptCache", "SparseModel", "Tokenizer", "composition_random_baseline",
-    "composition_scores", "device", "direct_logit_attribution", "direct_logit_attribution_batch", "fit_jacobian_lens",
+    "Intervention", "JacobianLens", "KVCache", "PromptCache", "SparseModel", "Tokenizer", "TransformerModel",
+    "composition_random_baseline", "composition_scores", "device", "direct_logit_attribution",
+    "direct_logit_attribution_batch", "fit_jacobian_lens",
     "generate", "generate_batch", "head_ablation", "head_scores", "head_weights", "jacobian_lens",
     "jacobian_token_vectors", "lens_grid", "logit_lens", "logit_lens_batch", "logit_metric", "metric_gradients",
     "next_token_loss", "num_threads", "ov_copying_scores", "patch", "read_metadata", "reload_settings",

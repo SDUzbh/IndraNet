@@ -6,10 +6,10 @@
 #include <future>
 #include <mutex>
 
-#include "model/model_impl.h"
-#include "model/jobs.h"  // internal: the job executor
+#include "model/transformer/impl.h"
+#include "model/transformer/jobs.h"  // internal: the job executor
 
-void test_cache_and_hooks(const std::string& name, const Model& m) {
+void test_cache_and_hooks(const std::string& name, const TransformerModel& m) {
     const Tokens t = seq(10, 3);
     ActivationCache cache;
     const Tensor logits = m.run_with_cache(t, cache);
@@ -54,7 +54,7 @@ void test_cache_and_hooks(const std::string& name, const Model& m) {
     (void)name;
 }
 
-void test_logit_lens(const Model& m) {
+void test_logit_lens(const TransformerModel& m) {
     const Tokens t = seq(9, 4);
     const auto lens = logit_lens(m, t, 8, 7, 3);
     CHECK(lens.front().stage == "embed");
@@ -67,7 +67,7 @@ void test_logit_lens(const Model& m) {
     CHECK(lens.back().top_tokens[0] == topk(last.data, 1)[0]);
 }
 
-void test_dla(const Model& m) {
+void test_dla(const TransformerModel& m) {
     const Tokens t = seq(11, 5);
     const DLAResult r = direct_logit_attribution(m, t, 10, 3, 4);
     CHECK_NEAR(r.sum, r.actual, 1e-3 * std::max(1.f, std::fabs(r.actual)));
@@ -80,7 +80,7 @@ void test_dla(const Model& m) {
     CHECK_NEAR(single.sum, single.actual, 1e-3 * std::max(1.f, std::fabs(single.actual)));
 }
 
-void test_patching(const Model& m) {
+void test_patching(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     const Tokens clean = seq(8, 6);
     Tokens corrupt = clean;
@@ -104,7 +104,7 @@ void test_patching(const Model& m) {
         if (!std::isnan(r.effect.data[i])) CHECK_NEAR(r.values.data[i], r.effect.data[i] / r.gap(), 1e-5);
 }
 
-void test_patching_edge_cases(const Model& m) {
+void test_patching_edge_cases(const TransformerModel& m) {
     const bool has_mlp = m.layer_cfg(0).has_mlp();
     // Identical inputs: zero gap. No NaN effects, values undefined (all NaN), nothing claims to restore.
     const Tokens t = seq(8, 11);
@@ -142,7 +142,7 @@ void test_patching_edge_cases(const Model& m) {
 
 // cpu_parts false leaves out what doesn't involve the GPU (forward_from, the CPU's batched passes), for
 // callers that already ran it on the same model and only change a GPU setting.
-void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
+void test_optimized_patching_matches_naive(const TransformerModel& m, bool cpu_parts) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     const Tokens t = seq(9, 51);
     if (cpu_parts) {  // forward_from reproduces forward exactly from any layer's cached input
@@ -228,7 +228,7 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
     if (m.gpu()) {
         detail::set_gpu_min_rows(1);
         detail::set_gpu_min_work(1);
-        const Model copy = m;
+        const TransformerModel copy = m;
         CHECK(copy.gpu() != nullptr && copy.gpu() != m.gpu());
         check_close(patch_residual(copy, t, corrupt, "resid_pre", 8, 1, 2).effect,
                     patch_residual(m, t, corrupt, "resid_pre", 8, 1, 2).effect);
@@ -248,7 +248,7 @@ void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts) {
         // count; with the GPU off, its CPU passes.
         std::map<std::string, Tensor> w;
         for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
-        const Model m16(m.cfg(), w, WeightFormat::fp16);
+        const TransformerModel m16(m.cfg(), w, WeightFormat::fp16);
         set_use_gpu(false);
         const Tensor cpu16 = patch_residual(m16, t, corrupt, "attn_out", 8, 1, 2).effect;
         set_use_gpu(true);
@@ -298,7 +298,7 @@ void test_patch_gap_threshold() {
     CHECK(!r.normalized());
 }
 
-void test_mean_ablation(const Model& m) {
+void test_mean_ablation(const TransformerModel& m) {
     const int64_t V = m.cfg().vocab_size;
     const Tokens t = seq(10, 21);
     const std::vector<Tokens> refs = {seq(10, 31), seq(10, 32), seq(10, 33)};
@@ -346,7 +346,7 @@ void test_mean_ablation(const Model& m) {
     CHECK_THROWS(ablate_head(m, 0, 99, Ablation::Zero));
 }
 
-void test_ablation_and_scores(const Model& m) {
+void test_ablation_and_scores(const TransformerModel& m) {
     const Tensor abl = head_ablation(m, seq(12, 7), Ablation::Mean, {seq(12, 8), seq(12, 9)});
     CHECK(abl.shape == (Shape{2, 4}));
     for (float v : abl.data) CHECK(std::isfinite(v));
@@ -356,7 +356,7 @@ void test_ablation_and_scores(const Model& m) {
     CHECK(s.top_two_hop.size() == 5);
 }
 
-void test_composition_matches_direct(const Model& m) {
+void test_composition_matches_direct(const TransformerModel& m) {
     // The low-rank formula must equal the direct d x d computation.
     const Composition c = composition_scores(m);
     const int64_t H = m.cfg().n_heads;
@@ -379,7 +379,7 @@ void test_composition_matches_direct(const Model& m) {
 
 // circuits: factored OV paths = the direct product (up to rounding at near-ties); the all-pairs
 // scores = one path at a time, bit for bit; nothing depends on the thread count.
-void test_circuits_fast_paths(const Model& m) {
+void test_circuits_fast_paths(const TransformerModel& m) {
     const int64_t n = 40, H = m.cfg().n_heads, N = 2 * H;
     const Tensor single = ov_copying_scores(m, n), pair = ov_pair_copying_scores(m, n);
     CHECK(pair.shape == (Shape{N, N}));
@@ -420,7 +420,7 @@ void test_circuits_fast_paths(const Model& m) {
 
 void test_copying_and_positional() {
     // A head whose OV circuit is the identity copies every token.
-    Model m = random_model(tiny([](ModelConfig& c) {
+    TransformerModel m = random_model(tiny([](ModelConfig& c) {
         c.mlp = "none";
         c.norm = "none";
         c.positional = "learned";
@@ -436,7 +436,7 @@ void test_copying_and_positional() {
         w[p + "v_proj.weight"] = I;
         w[p + "o_proj.weight"] = I;
     }
-    Model id(m.cfg(), w);
+    TransformerModel id(m.cfg(), w);
     const Tensor copy = ov_copying_scores(id);
     CHECK(copy.data[0] > 0.9f);
     CHECK_NEAR(ov_path_copying(id, {{0, 0}, {1, 0}}), copy.data[0], 1e-6);  // identity twice is still identity
@@ -450,13 +450,13 @@ void test_copying_and_positional() {
 }
 
 void test_post_norm_dla_refused() {
-    Model m = random_model(tiny([](ModelConfig& c) {
+    TransformerModel m = random_model(tiny([](ModelConfig& c) {
         c.norm_position = "post";
         c.norm = "layernorm";
     }));
     CHECK_THROWS(direct_logit_attribution(m, seq(5, 1), 4, 1));
     // A single post-norm layer in a pre-norm model breaks additivity just the same.
-    Model mixed = random_model(tiny([](ModelConfig& c) {
+    TransformerModel mixed = random_model(tiny([](ModelConfig& c) {
         c.norm = "layernorm";
         c.layer_overrides[1] = json::parse(R"({"norm_position": "post"})");
     }));
@@ -483,7 +483,7 @@ void test_heterogeneous_heads() {
         c.layer_overrides[0] = json::parse(R"({"n_heads": 2})");               // 2 heads of size 8
         c.layer_overrides[2] = json::parse(R"({"n_heads": 8, "d_head": 2})");  // 8 heads of size 2
     });
-    const Model m = random_model(c, 3);
+    const TransformerModel m = random_model(c, 3);
     CHECK(m.max_heads() == 8);
     const Tokens t = seq(10, 2);
     Tokens corrupt = t;
@@ -532,7 +532,7 @@ void test_heterogeneous_heads() {
 
 // forward_cached, in chunks of every size, gives forward()'s rows; the cache holds hook_k / hook_v; a
 // copy or a truncated cache continues on its own; hooks see the new rows and their edits carry over.
-void test_forward_cached(const Model& m) {
+void test_forward_cached(const TransformerModel& m) {
     const int64_t T = 12, L = m.cfg().n_layers;
     const Tokens t = seq(T, 61);
     ActivationCache acts;
@@ -684,7 +684,7 @@ void test_forward_cached(const Model& m) {
     {
         KVCache c;
         m.forward_cached(Tokens(t.begin(), t.begin() + 3), c);
-        const Model wider = random_model(tiny([](ModelConfig& cf) { cf.n_layers = 3; }), 1);
+        const TransformerModel wider = random_model(tiny([](ModelConfig& cf) { cf.n_layers = 3; }), 1);
         CHECK_THROWS(wider.forward_cached({1}, c));
         Hooks bad;
         bad.add("blocks.0.attn.hook_k", [](const std::string&, Tensor& k) { k = Tensor({1, 1, 1}); });
@@ -702,7 +702,7 @@ void test_forward_cached(const Model& m) {
 
 // forward_cached on a KVBatch: three sequences of different lengths, continued in uneven steps (one
 // sitting a step out), each = its own whole pass; hooks see the stacked rows; hook_pattern is refused.
-void test_forward_cached_batch(const Model& m) {
+void test_forward_cached_batch(const TransformerModel& m) {
     const std::vector<Tokens> text = {seq(14, 81), seq(11, 82), seq(16, 83)};
     std::vector<Tensor> full;
     for (const Tokens& t : text) full.push_back(m.forward(t));
@@ -748,7 +748,7 @@ void test_forward_cached_batch(const Model& m) {
 // run_batch: prompts of different lengths stacked into passes of at most max_rows rows (here 10: [7, 3], [12]
 // alone, [1, 9]), each prompt's logits and activations = its own pass's, at every row, the last, chosen positions or
 // none; hooks run on the stacked passes; bad arguments refused; the logit lens and DLA over prompt lists.
-void test_run_batch(const Model& m) {
+void test_run_batch(const TransformerModel& m) {
     const std::vector<Tokens> prompts = {seq(7, 101), seq(3, 102), seq(12, 103), seq(1, 104), seq(9, 105)};
     const std::vector<std::vector<int64_t>> where = {{0, -1, 3}, {2}, {-1, 0, 5, 5}, {0}, {}};
     const int64_t V = m.cfg().vocab_size;
@@ -856,7 +856,7 @@ void test_run_batch(const Model& m) {
 
 // generate_batch = generate() on each prompt (seed + i), hooks reaching only their sequence, early
 // stoppers sitting out, traces as generate()'s; bad arguments refused.
-void test_generate_batch(const Model& m) {
+void test_generate_batch(const TransformerModel& m) {
     const std::vector<Tokens> prompts = {seq(5, 91), seq(8, 92), seq(3, 93)};
     GenerateOptions o;
     o.max_new_tokens = 6;
@@ -930,7 +930,7 @@ void test_generate_batch(const Model& m) {
 // KVCache::clamped(): an fp16 cache counts the keys and values it cut off at fp16's limit as it stored them, from CPU
 // and GPU steps alike (on the current device); truncating drops the dropped positions' counts. A float32 cache, or
 // one whose values all fit, counts none. generate() and generate_batch() pass the count on (kv_clamped).
-void test_kv_clamped(const Model& m16, const Model& m32) {
+void test_kv_clamped(const TransformerModel& m16, const TransformerModel& m32) {
     const Tokens t = seq(7, 75);
     Hooks huge;
     huge.add("blocks.0.attn.hook_k", [](const std::string&, Tensor& a) {
@@ -990,7 +990,7 @@ void test_kv_clamped(const Model& m16, const Model& m32) {
 
 // generate(): greedy = argmax of forward() step by step; stop tokens, max_new_tokens, on_token; hooks
 // apply at every step; sampling is reproducible from its seed and follows top_k / top_p.
-void test_generate(const Model& m) {
+void test_generate(const TransformerModel& m) {
     const Tokens prompt = seq(5, 71);
     GenerateOptions o;
     o.max_new_tokens = 8;
@@ -1060,7 +1060,7 @@ void test_generate(const Model& m) {
 // ("blocks.11.attn.hook_k"), in float32 and with the fp16 cache's rounding.
 void test_forward_cached_many_layers() {
     const ModelConfig c = tiny([](ModelConfig& x) { x.n_layers = 12; });
-    const Model m = random_model(c, 61);
+    const TransformerModel m = random_model(c, 61);
     const Tokens t = seq(9, 62);
     const Tensor full = m.forward(t);
     KVCache cache;
@@ -1074,7 +1074,7 @@ void test_forward_cached_many_layers() {
     }
     CHECK(got.shape == full.shape && worst < 1e-4f * scale);
     CHECK(cache.keys(11).shape[1] == 9 && cache.values(10).shape[1] == 9);
-    const Model m16 = random_model(c, 61, WeightFormat::fp16);
+    const TransformerModel m16 = random_model(c, 61, WeightFormat::fp16);
     const Device before = device();
     set_device(Device::Cpu);
     test_fp16_kv(m16, c);
@@ -1091,7 +1091,7 @@ void test_forward_cached_many_layers() {
 // token runs) and leaves the cache holding its prompt and new tokens; the output is a fresh call's (up to rounding:
 // a differing token must be a near tie in the full pass's logits). A call stopped early leaves what it ran; another
 // model starts the cache over; editing hooks are refused, capture-only hooks allowed; speculation keeps it.
-void test_generate_prompt_cache(const Model& m, const Model& other) {
+void test_generate_prompt_cache(const TransformerModel& m, const TransformerModel& other) {
     GenerateOptions o;
     o.max_new_tokens = 6;
     o.stop_at_eos = false;
@@ -1172,7 +1172,7 @@ void test_generate_prompt_cache(const Model& m, const Model& other) {
     o.speculative.draft_tokens = 0;
 }
 
-void test_generate_trace(const Model& m) {
+void test_generate_trace(const TransformerModel& m) {
     const Tokens prompt = seq(6, 73);
     GenerateOptions o;
     o.max_new_tokens = 5;
@@ -1241,7 +1241,7 @@ void test_generate_trace(const Model& m) {
 
 // Speculative decoding: greedy output = plain greedy's whatever proposes (prompt lookup, another model,
 // the model itself), with hooks too; the trace = plain generation's; the counts; the position limit.
-void test_generate_speculative(const Model& m, const Model& other) {
+void test_generate_speculative(const TransformerModel& m, const TransformerModel& other) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     Tokens prompt = seq(6, 81);
     prompt.insert(prompt.end(), prompt.begin(), prompt.end());  // repeated: prompt lookup finds matches
@@ -1253,7 +1253,7 @@ void test_generate_speculative(const Model& m, const Model& other) {
     o.speculative.stats = &st;
     for (int64_t k : {1, 3, 8}) {
         o.speculative.draft_tokens = k;
-        for (const Model* d : {static_cast<const Model*>(nullptr), &other, &m}) {
+        for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &other, &m}) {
             o.speculative.draft = d;
             CHECK(generate(m, prompt, o) == plain);
             // Each pass gives the proposals it keeps and one token of the model's.
@@ -1278,7 +1278,7 @@ void test_generate_speculative(const Model& m, const Model& other) {
     o.speculative.draft_tokens = 0;
     const Tokens plain_hooked = generate(m, prompt, o, &half), plain_head = generate(m, prompt, o, &head);
     o.speculative.draft_tokens = 3;
-    for (const Model* d : {static_cast<const Model*>(nullptr), &m}) {
+    for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &m}) {
         o.speculative.draft = d;
         CHECK(generate(m, prompt, o, &half) == plain_hooked);
         CHECK(generate(m, prompt, o, &head) == plain_head);
@@ -1296,7 +1296,7 @@ void test_generate_speculative(const Model& m, const Model& other) {
         const Tokens want = generate(m, prompt, o, &zero);
         CHECK(want != plain);
         o.speculative.draft_tokens = 4;
-        for (const Model* d : {static_cast<const Model*>(nullptr), &m}) {
+        for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &m}) {
             o.speculative.draft = d;
             calls = 0;
             CHECK(generate(m, prompt, o, &zero) == want);
@@ -1352,7 +1352,7 @@ void test_generate_speculative(const Model& m, const Model& other) {
         const Tokens longest = generate(m, prompt, o);
         CHECK(std::ssize(longest) == most);
         o.speculative.draft_tokens = 8;
-        for (const Model* d : {static_cast<const Model*>(nullptr), &other}) {
+        for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &other}) {
             o.speculative.draft = d;
             got = 0;
             CHECK(generate(m, prompt, o) == longest);
@@ -1393,7 +1393,7 @@ void test_generate_speculative(const Model& m, const Model& other) {
 void test_speculative_sampling() {
     const ModelConfig c = tiny([](ModelConfig& x) { x.vocab_size = 5; });
     const ModelConfig c6 = tiny([](ModelConfig& x) { x.vocab_size = 6; });
-    const Model m = random_model(c, 3), draft = random_model(c6, 4);
+    const TransformerModel m = random_model(c, 3), draft = random_model(c6, 4);
     const Tokens prompt = {0, 1, 2, 3, 4, 0, 1, 2, 3, 4};  // every token occurs earlier: prompt lookup always proposes
     const int n = 4000;
     int64_t rejected = 0;  // over all settings: the test weights differ between standard libraries
@@ -1421,7 +1421,7 @@ void test_speculative_sampling() {
                 for (int64_t e = 0; e < 5; ++e) want[static_cast<size_t>((a * 5 + b) * 5 + e)] = p1[a] * p2[b] * p3[e];
             }
         }
-        for (const Model* d : {static_cast<const Model*>(nullptr), &draft}) {
+        for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &draft}) {
             o.speculative.draft = d;
             o.speculative.draft_tokens = 2;
             SpeculativeStats st;
@@ -1443,7 +1443,8 @@ void test_speculative_sampling() {
 // A draft with a smaller vocabulary: once the text holds a token it has no row for, the model continues
 // alone, from the prompt on if the prompt holds one.
 void test_speculative_small_draft() {
-    const Model m = random_model(tiny(), 42), draft = random_model(tiny([](ModelConfig& c) { c.vocab_size = 20; }), 43);
+    const TransformerModel m = random_model(tiny(), 42),
+                           draft = random_model(tiny([](ModelConfig& c) { c.vocab_size = 20; }), 43);
     GenerateOptions o;
     o.max_new_tokens = 8;
     o.stop_at_eos = false;
@@ -1476,7 +1477,7 @@ void test_speculative_small_draft() {
 
 // A hook that changes what it does once predictions trust it: the guesses in that pass hold the wrong edit, and
 // the real hook's output must replace it. The model is its own draft, so proposals survive until the edit starts.
-void test_runtime_mispredictions(const Model& m) {
+void test_runtime_mispredictions(const TransformerModel& m) {
     Tokens prompt = seq(6, 81);
     prompt.insert(prompt.end(), prompt.begin(), prompt.end());
     GenerateOptions o;
@@ -1522,7 +1523,7 @@ void test_runtime_mispredictions(const Model& m) {
 
 // DecodeRuntime: whatever the proposals, hooks get exactly the calls of decoding without speculation, keep the
 // same state, and the text is the same.
-void test_runtime_hooks(const Model& m, const Model& other) {
+void test_runtime_hooks(const TransformerModel& m, const TransformerModel& other) {
     Tokens prompt = seq(6, 81);
     prompt.insert(prompt.end(), prompt.begin(), prompt.end());
     GenerateOptions o;
@@ -1534,7 +1535,7 @@ void test_runtime_hooks(const Model& m, const Model& other) {
         const Tokens want = generate(m, prompt, o, &base.hooks);
         CHECK(base.calls.size() >= 14);
         for (int64_t k : {1, 3, 8})
-            for (const Model* d : {static_cast<const Model*>(nullptr), &other, &m}) {
+            for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &other, &m}) {
                 GenerateOptions s = o;
                 s.speculative.draft_tokens = k;
                 s.speculative.draft = d;
@@ -1550,7 +1551,7 @@ void test_runtime_hooks(const Model& m, const Model& other) {
 }
 
 void test_runtime_interface() {
-    const Model m = random_model(tiny(), 42), other = random_model(tiny(), 43);
+    const TransformerModel m = random_model(tiny(), 42), other = random_model(tiny(), 43);
     const Tokens prompt = {5, 9, 13, 2, 7, 5, 9, 13};
     GenerateOptions o;
     o.max_new_tokens = 10;
@@ -1633,7 +1634,7 @@ void test_runtime_interface() {
     // Four blocks: an edit at the end of block 0 that is mispredicted means computing the token again from block
     // 1 (most of the model), so it is only speculated on once predictions have earned trust; at the end of block 2,
     // from block 3, so it always is.
-    const Model m4 = random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 42);
+    const TransformerModel m4 = random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 42);
     const std::string low = "blocks.0.hook_resid_post", high = "blocks.2.hook_resid_post";
     // After a token is computed again from block 3, the guesses after it that its old values reached there are
     // computed again from there too, and their hooks from there on run only then: a capture of block 3 sees
@@ -1692,11 +1693,11 @@ void test_runtime_interface() {
     // Proposals that keep failing stop being made, and the draft stops running with them. The draft is the model
     // with its unembedding negated: it always proposes the token the model likes least.
     const ModelConfig untied = tiny([](ModelConfig& c) { c.tie_embeddings = false; });
-    const Model base = random_model(untied, 42);
+    const TransformerModel base = random_model(untied, 42);
     std::map<std::string, Tensor> flipped;
     for (const auto& [name, w] : base.weights()) flipped[name] = w.to_tensor();
     for (float& x : flipped.at("unembed.weight").data) x = -x;
-    const Model contrary(untied, flipped);
+    const TransformerModel contrary(untied, flipped);
     GenerateOptions u = o;
     u.max_new_tokens = 60;
     const Tokens alone = generate(base, prompt, u);
@@ -1873,7 +1874,7 @@ void test_runtime_interface() {
 // Attention masks (Intervention::mask) = hook functions zeroing the same pattern entries: a whole pass (CPU and GPU),
 // a KV cache's later chunk, stacked sequences with masks of their own (forward_cached, run_batch's prompt hooks,
 // generate_batch = generate), gradients; bad ones refused.
-void test_masks(const Model& m) {
+void test_masks(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);
     const int64_t L = m.cfg().n_layers, T = 11, H0 = m.layer_cfg(0).n_heads, HL = m.layer_cfg(L - 1).n_heads;
     const Tokens t = seq(T, 85), u = seq(7, 86);
@@ -2038,7 +2039,7 @@ void test_masks(const Model& m) {
 
 // Pattern rows (Hooks::add_pattern_rows, run_batch's captures of hook_pattern) = those rows of the whole pattern, masks
 // applied: a whole pass, a KV cache's later chunk, stacked prompts (run_batch, rows last and positions), CPU and GPU.
-void test_pattern_rows(const Model& m) {
+void test_pattern_rows(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);
     const int64_t L = m.cfg().n_layers;
     const std::vector<Tokens> prompts = {seq(11, 87), seq(7, 88), seq(1, 89), seq(9, 90)};
@@ -2121,7 +2122,7 @@ void test_pattern_rows(const Model& m) {
 // of the prompt edits only the prompt's pass, as a hook function editing passes of more than one row); CPU and GPU.
 // Refused: per-position values in a pass running some of them, positions in a batched pass's shared hooks, a pass
 // that doesn't place them (forward_from), rows and positions both.
-void test_intervention_positions(const Model& m) {
+void test_intervention_positions(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);
     const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
     const std::string at = "blocks.0.hook_resid_post";
@@ -2198,11 +2199,11 @@ void test_intervention_positions(const Model& m) {
     CHECK_THROWS(m.forward(t, &both));
 }
 
-// Suffixes after prefixes (prefill, run_batch with a prefix, Model::forward_after) = the whole prompts' passes: several
-// suffixes of 1-3 tokens after each of three prefixes, each with its own interventions (a set at its last row, a mask
-// of prefix keys) and captures at its last row (hook_resid_post, hook_pattern over every key); on the CPU and the
-// GPU, the prefixes there or not. The batch is left as it was; bad ones refused.
-void test_suffixes(const Model& m) {
+// Suffixes after prefixes (prefill, run_batch with a prefix, TransformerModel::forward_after) = the whole prompts'
+// passes: several suffixes of 1-3 tokens after each of three prefixes, each with its own interventions (a set at its
+// last row, a mask of prefix keys) and captures at its last row (hook_resid_post, hook_pattern over every key); on the
+// CPU and the GPU, the prefixes there or not. The batch is left as it was; bad ones refused.
+void test_suffixes(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, V = m.cfg().vocab_size;
     const std::vector<Tokens> prefixes = {seq(9, 91, V), seq(4, 92, V), seq(12, 93, V)};
@@ -2284,7 +2285,7 @@ void test_suffixes(const Model& m) {
 // Projections (Intervention::project) = the same made by hook functions: removing a subspace, keeping it, swapping
 // another run's component in (per-row targets of listed rows), a head's span at hook_z; on the CPU and the GPU (one
 // pass, a KV cache, stacked passes of a job whose projections merge); bad ones refused.
-void test_projections(const Model& m) {
+void test_projections(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, T = 9, k = std::min<int64_t>(5, d);
     const int64_t H0 = m.layer_cfg(0).n_heads, D0 = m.layer_cfg(0).head_dim(), kh = std::min<int64_t>(3, D0);
@@ -2455,7 +2456,7 @@ void test_projections(const Model& m) {
 // Interventions (Hooks::add_intervention) = the same edits made by hook functions, on the CPU exactly, on the GPU
 // (one pass, stacked passes, a KV cache) to rounding; captures before and after an edit at the same hook point see
 // it before and after; bad interventions are refused.
-void test_interventions(const Model& m) {
+void test_interventions(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, T = 9;
     const int64_t H0 = m.layer_cfg(0).n_heads, D0 = m.layer_cfg(0).head_dim();
@@ -2619,7 +2620,7 @@ void test_execution_requests() {
     const Tokens t = seq(9, 723);
     const int64_t T = std::ssize(t);
     for (auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
-        const Model m = random_model(cfg, 13, format);
+        const TransformerModel m = random_model(cfg, 13, format);
         const HalfTolerance tol(m);
         for (Device dev : {Device::Cpu, Device::Gpu}) {
             if (dev == Device::Gpu && !m.gpu()) continue;
@@ -2909,7 +2910,7 @@ void test_cached_join() {
     const std::vector<Tokens> prompts = {seq(8, 131), seq(10, 132), seq(12, 133)};
     const std::vector<Tokens> suffix = {seq(2, 141), seq(35, 142), seq(3, 143)};
     for (auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
-        const Model m = random_model(cfg, 27, format);
+        const TransformerModel m = random_model(cfg, 27, format);
         const HalfTolerance tolerance(m);
         for (Device dev : {Device::Cpu, Device::Gpu}) {
             if (dev == Device::Gpu && !m.gpu()) continue;
@@ -3067,7 +3068,7 @@ void test_cached_join() {
     // the next recording must preserve the earlier recording's scratch inputs.
     ModelConfig bare = cfg;
     bare.norm = bare.mlp = "none";
-    const Model m = random_model(bare, 42, WeightFormat::fp16);
+    const TransformerModel m = random_model(bare, 42, WeightFormat::fp16);
     if (m.gpu()) {
         set_device(Device::Cpu);
         const KVBatch base = prefill(m, prompts);

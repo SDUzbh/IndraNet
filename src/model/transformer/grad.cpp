@@ -1,6 +1,6 @@
 // Backward pass: gradients of a scalar function of the logits with respect to every hook point.
 //
-// The forward pass is Model::run_with_cache, so activations are exactly forward()'s. The backward
+// The forward pass is TransformerModel::run_with_cache, so activations are exactly forward()'s. The backward
 // pass reads them from the cache and recomputes the few intermediates that are not hook points
 // (pre-norm values and pre-softcap scores). Only activation gradients are
 // computed, no weight gradients, so it costs about as much as one forward pass.
@@ -9,13 +9,13 @@
 #include <format>
 #include <stdexcept>
 
-#include "model/execution.h"
-#include "model/model_impl.h"
-#include "model/ops.h"
-#include "model/placement.h"
+#include "model/transformer/execution.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/ops.h"
+#include "model/transformer/placement.h"
 #include "support/parallel.h"
 #include "support/vmath.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 namespace tfi {
 
@@ -38,7 +38,7 @@ Tensor linear_backward(const Tensor& dy, const Weight& W) {
 
 namespace detail {
 
-Tensor norm_backward(const Model& m, const std::string& prefix, const ModelConfig& c, const Tensor& x,
+Tensor norm_backward(const TransformerModel& m, const std::string& prefix, const ModelConfig& c, const Tensor& x,
                      const Tensor& dy) {
     if (!c.has_norm()) return dy;
     const Tensor& w = m.weight(prefix + ".weight").f32();
@@ -91,8 +91,9 @@ static void add_from(Tensor& dst, int64_t g, const Tensor& src) {
     for (int64_t i = 0; i < src.numel(); ++i) d[i] += src.data[i];
 }
 
-AttentionGrads attention_backward(const Model& m, int64_t layer, const Tensor& dz, const Tensor& q, const Tensor& k,
-                                  const Tensor& v, const Tensor& P, const Tensor* q0, const Tensor* k0) {
+AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, const Tensor& dz, const Tensor& q,
+                                  const Tensor& k, const Tensor& v, const Tensor& P, const Tensor* q0,
+                                  const Tensor* k0) {
     const ModelConfig& c = m.layer_cfg(layer);
     const std::string p = layer_prefix(layer) + "attn.";
     const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim(), rep = H / Hkv, T = q.shape[1];
@@ -165,7 +166,7 @@ using detail::norm_backward;
 namespace {
 
 struct Backward {
-    const Model& m;
+    const TransformerModel& m;
     const ActivationCache& a;
     ActivationCache& grads;
     const NameFilter& filter;
@@ -282,7 +283,7 @@ struct Backward {
         return norm_bwd(layer_prefix(layer) + "ln2_post", c, raw, g);
     }
 
-    // dL/d(hook_resid_pre) from dL/d(hook_resid_post), mirroring Model::block.
+    // dL/d(hook_resid_pre) from dL/d(hook_resid_post), mirroring TransformerModel::block.
     Tensor block(int64_t layer, const Tensor& g_post) const {
         const ModelConfig& c = m.layer_cfg(layer);
         const std::string p = layer_prefix(layer);
@@ -334,13 +335,14 @@ struct Backward {
 
 }  // namespace
 
-Tensor Model::run_with_gradients(const Tokens& tokens, const std::function<Tensor(const Tensor& logits)>& dlogits_fn,
-                                 ActivationCache& grads, NameFilter filter, ActivationCache* acts,
-                                 const Hooks* hooks) const {
+Tensor TransformerModel::run_with_gradients(const Tokens& tokens,
+                                            const std::function<Tensor(const Tensor& logits)>& dlogits_fn,
+                                            ActivationCache& grads, NameFilter filter, ActivationCache* acts,
+                                            const Hooks* hooks) const {
     return detail::gradient_pass(*this, tokens, dlogits_fn, grads, filter, acts, hooks, false);
 }
 
-Tensor detail::gradient_pass(const Model& m, const Tokens& tokens,
+Tensor detail::gradient_pass(const TransformerModel& m, const Tokens& tokens,
                              const std::function<Tensor(const Tensor&)>& dlogits_fn, ActivationCache& grads,
                              const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, bool last_only) {
     if (Tensor logits; gradients_on_gpu(m, tokens, dlogits_fn, grads, filter, acts, hooks, logits, last_only))
@@ -371,7 +373,7 @@ Tensor detail::gradient_pass(const Model& m, const Tokens& tokens,
     return logits;
 }
 
-void Model::pull_back(const Tokens& sequence, const Tensor& U, int64_t first, int64_t last,
+void TransformerModel::pull_back(const Tokens& sequence, const Tensor& U, int64_t first, int64_t last,
                       const std::vector<int64_t>& layers, std::vector<Tensor>& into,
                       const detail::PullBackOptions& opt) const {
     const int64_t d = cfg_.d_model, N = U.dim() == 2 ? U.shape[0] : 0, L = cfg_.n_layers;

@@ -33,9 +33,9 @@
 #include "backend/chunks.h"       // internal: chunked GPU work (portable half)
 #include "core/buffers.h"         // internal: the capture store's kept memory
 #include "core/gemm.h"            // internal: the CPU's linear algebra
-#include "model/ops.h"            // internal: the passes' building blocks
-#include "model/placement.h"      // internal: CPU or GPU, and the tests' switches
-#include "model/planner.h"        // internal: row batches of the passes of a job
+#include "model/transformer/ops.h"            // internal: the passes' building blocks
+#include "model/transformer/placement.h"      // internal: CPU or GPU, and the tests' switches
+#include "model/transformer/planner.h"        // internal: row batches of the passes of a job
 #include "support/half.h"         // internal: fp16 conversion
 #include "support/vmath.h"        // internal: vectorizable exp / erf / tanh
 #include "text/regex.h"            // internal: tokenizer split patterns
@@ -45,7 +45,7 @@
 #include "tfi/generate.h"
 #include "tfi/jlens.h"
 #include "tfi/json.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 #include "tfi/runtime.h"
 #include "tfi/safetensors.h"
 #include "tfi/settings.h"
@@ -92,19 +92,19 @@ inline int g_failures = 0, g_checks = 0;
 // With fp16 weights the GPU's multiplies take fp16 inputs (WeightFormat): a GPU result is then within about 1e-3
 // relative of the CPU's per multiply, compounded through the layers. The tolerance of a comparison that may involve
 // the GPU: fp32's own for a float32 model, at least 2e-2 for an fp16 one.
-inline double tol_for(const Model& m, double fp32) {
+inline double tol_for(const TransformerModel& m, double fp32) {
     return m.weight_format() == WeightFormat::fp16 ? std::max(fp32, 2e-2) : fp32;
 }
 // check_close's added tolerance while an fp16 model is tested (HalfTolerance); 0 for float32.
 inline double g_half_tol = 0;
 struct HalfTolerance {
     double prev;
-    explicit HalfTolerance(const Model& m) : prev(g_half_tol) { g_half_tol = std::max(prev, tol_for(m, 0)); }
+    explicit HalfTolerance(const TransformerModel& m) : prev(g_half_tol) { g_half_tol = std::max(prev, tol_for(m, 0)); }
     ~HalfTolerance() { g_half_tol = prev; }
 };
 
 // Random weights with exactly the tensor names and shapes indranet's state_dict uses.
-inline Model random_model(ModelConfig cfg, uint64_t seed = 0, WeightFormat format = WeightFormat::fp32) {
+inline TransformerModel random_model(ModelConfig cfg, uint64_t seed = 0, WeightFormat format = WeightFormat::fp32) {
     std::mt19937_64 rng(seed);
     std::normal_distribution<float> normal(0.f, 1.f);
     std::map<std::string, Tensor> w;
@@ -162,7 +162,7 @@ inline Model random_model(ModelConfig cfg, uint64_t seed = 0, WeightFormat forma
         }
     }
     if (cfg.norm_position != "post") norm("ln_final", cfg, d);
-    return Model(cfg, w, format);
+    return TransformerModel(cfg, w, format);
 }
 
 inline ModelConfig tiny(std::function<void(ModelConfig&)> edit = nullptr) {
@@ -227,8 +227,8 @@ inline std::vector<std::pair<std::string, ModelConfig>> configs() {
 
 // The straightforward versions the optimized tools must agree with: full sequences, full forward
 // passes, one at a time.
-inline Tensor naive_patch(const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site,
-                          int64_t pos, int64_t target, int64_t other) {
+inline Tensor naive_patch(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt,
+                          const std::string& site, int64_t pos, int64_t target, int64_t other) {
     const int64_t L = m.cfg().n_layers, T = std::ssize(clean), d = m.cfg().d_model;
     ActivationCache cc;
     m.run_with_cache(clean, cc);
@@ -249,8 +249,8 @@ inline Tensor naive_patch(const Model& m, const Tokens& clean, const Tokens& cor
     return out;
 }
 
-inline Tensor naive_patch_heads(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
-                                int64_t other) {
+inline Tensor naive_patch_heads(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                                int64_t target, int64_t other) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads();
     ActivationCache cc;
     m.run_with_cache(clean, cc);
@@ -317,7 +317,7 @@ struct NaiveAblation {
     float base = 0;
 };
 
-inline std::vector<NaiveAblation> naive_ablation(const Model& m, const Tokens& t) {
+inline std::vector<NaiveAblation> naive_ablation(const TransformerModel& m, const Tokens& t) {
     const int64_t T = std::ssize(t), L = m.cfg().n_layers;
     std::vector<NaiveAblation> out;
     for (const std::vector<Tokens>& refs : ablation_reference_sets(T)) {
@@ -362,7 +362,8 @@ inline std::vector<NaiveAblation> naive_ablation(const Model& m, const Tokens& t
 }
 
 // head_means and head_ablation (batched, possibly on the GPU) against the naive results.
-inline void check_ablation_matches_naive(const Model& m, const Tokens& t, const std::vector<NaiveAblation>& naive) {
+inline void check_ablation_matches_naive(const TransformerModel& m, const Tokens& t,
+                                         const std::vector<NaiveAblation>& naive) {
     const std::vector<std::vector<Tokens>> sets = ablation_reference_sets(std::ssize(t));
     for (size_t i = 0; i < sets.size() && i < naive.size(); ++i) {
         const HeadMeans means = head_means(m, sets[i], std::ssize(t));
@@ -391,7 +392,7 @@ struct NaiveRefs {
     std::vector<NaiveAblation> ablation;
 };
 
-inline NaiveRefs naive_refs(const Model& m, const Tokens& t, const Tokens& corrupt) {
+inline NaiveRefs naive_refs(const TransformerModel& m, const Tokens& t, const Tokens& corrupt) {
     const Device before = device();
     set_device(Device::Cpu);
     NaiveRefs r;
@@ -406,7 +407,8 @@ inline NaiveRefs naive_refs(const Model& m, const Tokens& t, const Tokens& corru
 }
 
 // The OV path through d_model, as before the factored form: embed -> W_V^T W_O^T per head -> unembed.
-inline float direct_ov_path(const Model& m, const std::vector<std::pair<int64_t, int64_t>>& path, int64_t max_tokens) {
+inline float direct_ov_path(const TransformerModel& m, const std::vector<std::pair<int64_t, int64_t>>& path,
+                            int64_t max_tokens) {
     const int64_t V = m.cfg().vocab_size, d = m.cfg().d_model, n = std::min(V, max_tokens);
     Tensor X({n, d});
     const Tensor E = m.weight("embed.weight").to_tensor();
@@ -427,10 +429,10 @@ inline float direct_ov_path(const Model& m, const std::vector<std::pair<int64_t,
 }
 
 // The same model in float32, with every weight rounded to fp16 values.
-inline Model rounded_copy(const Model& m) {
+inline TransformerModel rounded_copy(const TransformerModel& m) {
     std::map<std::string, Tensor> w;
     for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
-    return Model(m.cfg(), w);
+    return TransformerModel(m.cfg(), w);
 }
 
 // A safetensors file of `tensors` with `cfg_json` as its config; dtype(name) picks "F32", "F16" or
@@ -496,7 +498,7 @@ inline float stored(float v, const std::string& dtype) {
     return v;
 }
 
-// Model::load reads each 2-D tensor straight into its weight, converting as it reads when the file's
+// TransformerModel::load reads each 2-D tensor straight into its weight, converting as it reads when the file's
 // type differs from the one kept in memory: the same model as building it from the file's values.
 inline void check_load_layout(const std::string& path, const std::string& cfg_json, const ModelConfig& cfg,
                               std::map<std::string, Tensor> w,
@@ -504,8 +506,9 @@ inline void check_load_layout(const std::string& path, const std::string& cfg_js
     write_safetensors(path, cfg_json, w, dtype, aligned);
     for (auto& [name, weight] : w)
         for (float& v : weight.data) v = stored(v, dtype(name));  // what the file holds
-    const Model want16(cfg, w, WeightFormat::fp16), want32(cfg, w);
-    const Model got16 = Model::load(path, WeightFormat::fp16), got32 = Model::load(path);
+    const TransformerModel want16(cfg, w, WeightFormat::fp16), want32(cfg, w);
+    const TransformerModel got16 = TransformerModel::load(path, WeightFormat::fp16),
+                           got32 = TransformerModel::load(path);
     std::remove(path.c_str());
     CHECK(got16.weight_format() == WeightFormat::fp16 && got32.weight_format() == WeightFormat::fp32);
     CHECK(got16.weights().size() == want16.weights().size() && got32.weights().size() == want32.weights().size());
@@ -692,7 +695,7 @@ inline Tensor pattern_rows(const Tensor& P, int64_t first, int64_t n) {
 
 // Hooks rounding every layer's keys and values to fp16 values (clamped to fp16's range): what a model with
 // fp16 weights stores in its KV cache, as a whole pass's reference.
-inline Hooks round_kv_to_half(const Model& m) {
+inline Hooks round_kv_to_half(const TransformerModel& m) {
     Hooks h;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l)
         for (const char* n : {".attn.hook_k", ".attn.hook_v"})
@@ -712,7 +715,7 @@ struct RuntimeHookRun {
 };
 using RuntimeHookSetup = std::function<void(RuntimeHookRun&)>;
 
-inline std::vector<std::pair<std::string, RuntimeHookSetup>> runtime_hook_setups(const Model& m) {
+inline std::vector<std::pair<std::string, RuntimeHookSetup>> runtime_hook_setups(const TransformerModel& m) {
     const std::string first = "blocks.0.", last = std::format("blocks.{}.", m.cfg().n_layers - 1);
     const std::string A = first + "hook_resid_post", B = last + "hook_resid_post", Z = first + "attn.hook_z",
                       K = first + "attn.hook_k", P = first + "attn.hook_pattern";

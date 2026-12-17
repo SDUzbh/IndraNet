@@ -1,4 +1,4 @@
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 #include <algorithm>
 #include <bit>
@@ -16,9 +16,9 @@
 
 #include "backend/backend.h"
 #include "core/buffers.h"
-#include "model/model_impl.h"
-#include "model/ops.h"
-#include "model/placement.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/ops.h"
+#include "model/transformer/placement.h"
 #include "support/half.h"
 #include "support/settings.h"
 #include "support/parallel.h"
@@ -660,19 +660,19 @@ void for_each_block(const RawTensor& t, const std::function<void(int64_t, const 
 }
 }  // namespace
 
-Model::Model(ModelConfig cfg, std::map<std::string, Tensor> weights, WeightFormat format)
+TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Tensor> weights, WeightFormat format)
     : cfg_(std::move(cfg)), format_(format) {
     for (auto it = weights.begin(); it != weights.end(); it = weights.erase(it))
         w_.emplace(it->first, make_weight(std::move(it->second), format));
     check_shapes();
 }
 
-Model::Model(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format)
+TransformerModel::TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format)
     : cfg_(std::move(cfg)), format_(format), w_(std::move(weights)) {
     check_shapes();
 }
 
-void Model::check_shapes() {
+void TransformerModel::check_shapes() {
     (void)detail::knob(detail::Knob::threads);  // reads the settings' files here, so that a bad one is an error now
     cfg_.validate();
     for (const auto& [name, w] : w_)
@@ -750,7 +750,7 @@ void Model::check_shapes() {
     if (!cfg_.post_norm()) expect_norm("ln_final", cfg_, d);
 }
 
-Model Model::load(const std::string& path, WeightFormat format) {
+TransformerModel TransformerModel::load(const std::string& path, WeightFormat format) {
     std::map<std::string, Weight> weights;
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     // Each 2-D tensor goes from the file straight into its weight's storage: read as it is when the file
@@ -802,7 +802,7 @@ Model Model::load(const std::string& path, WeightFormat format) {
     auto it = st.metadata.find("config");
     if (it == st.metadata.end())
         throw std::runtime_error(path + " has no IndraNet model config; export it with indranet.export.export_model");
-    Model m(ModelConfig::from_json(it->second), std::move(weights), format);
+    TransformerModel m(ModelConfig::from_json(it->second), std::move(weights), format);
     auto v = st.metadata.find("vocab");
     if (v != st.metadata.end()) {
         std::vector<std::string> vocab;
@@ -833,14 +833,14 @@ struct TokenizerSlot {
 };
 }  // namespace detail
 
-bool Model::has_tokenizer() const { return tokenizer_ != nullptr; }
+bool TransformerModel::has_tokenizer() const { return tokenizer_ != nullptr; }
 
-void Model::set_tokenizer_json(std::string tokenizer_json) {
+void TransformerModel::set_tokenizer_json(std::string tokenizer_json) {
     tokenizer_ = std::make_shared<detail::TokenizerSlot>();
     tokenizer_->json = std::move(tokenizer_json);
 }
 
-const Tokenizer& Model::tokenizer() const {
+const Tokenizer& TransformerModel::tokenizer() const {
     if (!tokenizer_) throw std::runtime_error("this model file has no tokenizer");
     detail::TokenizerSlot& slot = *tokenizer_;
     std::call_once(slot.once, [&] {  // an exception leaves it unparsed, to throw again next time
@@ -851,18 +851,18 @@ const Tokenizer& Model::tokenizer() const {
     return *slot.tokenizer;
 }
 
-void Model::set_vocab(std::vector<std::string> vocab) {
+void TransformerModel::set_vocab(std::vector<std::string> vocab) {
     if (!vocab.empty() && std::ssize(vocab) != cfg_.vocab_size)
         throw std::runtime_error(std::format("vocabulary has {} entries, model has {}", vocab.size(), cfg_.vocab_size));
     vocab_ = std::move(vocab);
 }
 
-std::string Model::token_str(int64_t id) const {
+std::string TransformerModel::token_str(int64_t id) const {
     if (id >= 0 && id < std::ssize(vocab_)) return vocab_[id];
     return std::to_string(id);
 }
 
-std::string Model::decode(const Tokens& ids, bool skip_special_tokens) const {
+std::string TransformerModel::decode(const Tokens& ids, bool skip_special_tokens) const {
     if (tokenizer_) return tokenizer().decode(ids, skip_special_tokens);
     if (vocab_.empty())
         throw std::runtime_error("this model file has no vocabulary or tokenizer to decode tokens with");
@@ -875,14 +875,14 @@ std::string Model::decode(const Tokens& ids, bool skip_special_tokens) const {
     return out;
 }
 
-void Model::set_eos_tokens(std::vector<int64_t> ids) {
+void TransformerModel::set_eos_tokens(std::vector<int64_t> ids) {
     for (int64_t id : ids)
         if (id < 0 || id >= cfg_.vocab_size)
             throw std::out_of_range(std::format("eos token {} is outside the vocabulary", id));
     eos_ = std::move(ids);
 }
 
-Tokens Model::tokenize(const std::string& text, bool add_special_tokens) const {
+Tokens TransformerModel::tokenize(const std::string& text, bool add_special_tokens) const {
     if (tokenizer_) return tokenizer().encode(text, add_special_tokens);
     if (vocab_.empty()) throw std::runtime_error("this model file has no vocabulary; pass token ids instead");
     return tokenize_longest_match(vocab_, text);
@@ -910,42 +910,42 @@ std::vector<int64_t> tokenize_longest_match(const std::vector<std::string>& voca
     return out;
 }
 
-const Weight* Model::weight_or_null(const std::string& name) const {
+const Weight* TransformerModel::weight_or_null(const std::string& name) const {
     auto it = w_.find(name);
     return it == w_.end() ? nullptr : &it->second;
 }
 
-const Weight& Model::weight(const std::string& name) const {
+const Weight& TransformerModel::weight(const std::string& name) const {
     const Weight* t = weight_or_null(name);
     if (!t) throw std::runtime_error(std::format("model file is missing tensor '{}'", name));
     return *t;
 }
 
-const Weight& Model::unembed() const {
+const Weight& TransformerModel::unembed() const {
     if (const Weight* u = weight_or_null("unembed.weight")) return *u;
     if (!cfg_.tie_embeddings) throw std::runtime_error("model file is missing tensor 'unembed.weight'");
     return weight("embed.weight");
 }
 
-int64_t Model::max_heads() const {
+int64_t TransformerModel::max_heads() const {
     int64_t h = 0;
     for (const auto& c : layer_cfgs_) h = std::max(h, c.n_heads);
     return h;
 }
 
-int64_t Model::num_parameters() const {
+int64_t TransformerModel::num_parameters() const {
     int64_t n = 0;
     for (const auto& [name, w] : w_) n += w.numel();
     return n;
 }
 
-int64_t Model::weight_bytes() const {
+int64_t TransformerModel::weight_bytes() const {
     int64_t n = 0;
     for (const auto& [name, w] : w_) n += w.bytes();
     return n;
 }
 
-std::vector<std::string> Model::fp32_weights() const {
+std::vector<std::string> TransformerModel::fp32_weights() const {
     std::vector<std::string> out;
     if (format_ == WeightFormat::fp16)
         for (const auto& [name, w] : w_)
@@ -953,7 +953,7 @@ std::vector<std::string> Model::fp32_weights() const {
     return out;
 }
 
-std::vector<std::string> Model::hook_names() const {
+std::vector<std::string> TransformerModel::hook_names() const {
     std::vector<std::string> names = {"hook_embed"};
     if (cfg_.embedding_positional()) names.push_back("hook_pos_embed");
     for (int64_t i = 0; i < cfg_.n_layers; ++i) {
@@ -974,20 +974,20 @@ std::vector<std::string> Model::hook_names() const {
     return names;
 }
 
-const std::string& Model::hook_name(int64_t layer, int point) const {
+const std::string& TransformerModel::hook_name(int64_t layer, int point) const {
     return hook_names_[static_cast<size_t>(layer * kHookPoints + point)];
 }
 
-const std::string& Model::param_name(int64_t layer, int param, bool bias) const {
+const std::string& TransformerModel::param_name(int64_t layer, int param, bool bias) const {
     return param_names_[static_cast<size_t>((layer * kParams + param) * 2 + (bias ? 1 : 0))];
 }
 
-Tensor Model::norm(const std::string& prefix, const ModelConfig& c, const Tensor& x) const {
+Tensor TransformerModel::norm(const std::string& prefix, const ModelConfig& c, const Tensor& x) const {
     if (!c.has_norm()) return x;
     return norm_named(prefix + ".weight", prefix + ".bias", c, x);
 }
 
-Tensor Model::norm_named(const std::string& weight_name, const std::string& bias_name, const ModelConfig& c,
+Tensor TransformerModel::norm_named(const std::string& weight_name, const std::string& bias_name, const ModelConfig& c,
                          const Tensor& x) const {
     if (!c.has_norm()) return x;
     const Tensor& w = weight(weight_name).f32();
@@ -1013,13 +1013,13 @@ Tensor Model::norm_named(const std::string& weight_name, const std::string& bias
     return y;
 }
 
-Tensor Model::positional_embedding(int64_t start, int64_t T) const {
+Tensor TransformerModel::positional_embedding(int64_t start, int64_t T) const {
     std::vector<int64_t> pos(static_cast<size_t>(T));
     for (int64_t t = 0; t < T; ++t) pos[t] = start + t;
     return positional_embedding_at(pos);
 }
 
-Tensor Model::positional_embedding_at(const std::vector<int64_t>& positions) const {
+Tensor TransformerModel::positional_embedding_at(const std::vector<int64_t>& positions) const {
     const int64_t d = cfg_.d_model, T = std::ssize(positions);
     Tensor pe({T, d});
     if (cfg_.learned_positions()) {
@@ -1049,7 +1049,7 @@ Tensor Model::positional_embedding_at(const std::vector<int64_t>& positions) con
 namespace {
 
 // linear() with the weight named `weight_name` (and the bias `bias_name` if present); on the GPU for large batches.
-Tensor project(const Model& m, const Tensor& x, const std::string& weight_name, const std::string& bias_name,
+Tensor project(const TransformerModel& m, const Tensor& x, const std::string& weight_name, const std::string& bias_name,
                const detail::RowBatch* batch) {
     const Weight& W = m.weight(weight_name);
     const Weight* b = m.weight_or_null(bias_name);
@@ -1059,7 +1059,7 @@ Tensor project(const Model& m, const Tensor& x, const std::string& weight_name, 
 
 // project() for several weights that read the same x; on the GPU they share one submission.
 // (weight, bias) names: each pair as project()'s.
-std::vector<Tensor> project_many(const Model& m, const Tensor& x,
+std::vector<Tensor> project_many(const TransformerModel& m, const Tensor& x,
                                  std::initializer_list<std::pair<const std::string*, const std::string*>> names,
                                  const detail::RowBatch* batch) {
     std::vector<const Weight*> Ws, bs;
@@ -1215,7 +1215,7 @@ void apply_half(const float* probs, int64_t rows, int64_t first, int64_t ld, int
 // rows of D floats. `probs` (n rows, stride ld >= first + n) receives the attention pattern: each
 // row is masked and softmaxed over the keys it may attend to (j <= its position, within the
 // window); disallowed entries are exactly 0.
-// Query rows per block of a whole sequence's attention on the CPU (Model::attend_into): the setting
+// Query rows per block of a whole sequence's attention on the CPU (TransformerModel::attend_into): the setting
 // cpu.causal_block_rows (128).
 
 struct HeadAttention {
@@ -1281,7 +1281,7 @@ static Tensor gather_rows(const Tensor& a, const std::vector<int64_t>& rows) {
     return out;
 }
 
-Tensor Model::attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,
+Tensor TransformerModel::attention(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch,
                         const std::vector<int64_t>* keep) const {
     auto names = [&](int param) { return std::make_pair(&param_name(layer, param), &param_name(layer, param, true)); };
     std::vector<Tensor> qkv = project_many(*this, x, {names(kParamQ), names(kParamK), names(kParamV)}, batch);
@@ -1290,7 +1290,7 @@ Tensor Model::attention(int64_t layer, const Tensor& x, const Hooks* hooks, cons
     return project(*this, z, param_name(layer, kParamO), param_name(layer, kParamO, true), batch);
 }
 
-Tensor Model::attend(int64_t layer, Tensor q2, Tensor k2, Tensor v2, const Hooks* hooks,
+Tensor TransformerModel::attend(int64_t layer, Tensor q2, Tensor k2, Tensor v2, const Hooks* hooks,
                      const detail::RowBatch* batch) const {
     const ModelConfig& c = layer_cfgs_[layer];
     const int64_t T = q2.shape[0], Hd = c.n_heads * c.head_dim(), KVd = c.kv_heads() * c.head_dim();
@@ -1354,8 +1354,8 @@ static void pattern_rows(int64_t layer, const std::string& name, const ModelConf
     }
 }
 
-void Model::attend_into(int64_t layer, const float* q2, const float* k2, const float* v2, int64_t T, const Hooks* hooks,
-                        const detail::RowBatch* batch, float* z_out) const {
+void TransformerModel::attend_into(int64_t layer, const float* q2, const float* k2, const float* v2, int64_t T,
+                                   const Hooks* hooks, const detail::RowBatch* batch, float* z_out) const {
     const ModelConfig& c = layer_cfgs_[layer];
     const int64_t H = c.n_heads, Hkv = c.kv_heads(), D = c.head_dim(), rep = H / Hkv;
     if (batch && batch->whole) batch = nullptr;  // one whole sequence: as a single pass, hook_pattern included
@@ -1528,7 +1528,7 @@ void Model::attend_into(int64_t layer, const float* q2, const float* k2, const f
     }
 }
 
-Tensor Model::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const {
+Tensor TransformerModel::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const detail::RowBatch* batch) const {
     const ModelConfig& c = layer_cfgs_[layer];
     const std::string act = c.mlp_activation();
     Tensor post;
@@ -1552,7 +1552,7 @@ Tensor Model::mlp(int64_t layer, const Tensor& x, const Hooks* hooks, const deta
     return project(*this, post, param_name(layer, kParamDown), param_name(layer, kParamDown, true), batch);
 }
 
-Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch,
+Tensor TransformerModel::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::RowBatch* batch,
                     const std::vector<int64_t>* keep) const {
     const ModelConfig& c = layer_cfgs_[layer];
     auto norm_ = [&](int param, const Tensor& t) {
@@ -1595,14 +1595,14 @@ Tensor Model::block(int64_t layer, Tensor x, const Hooks* hooks, const detail::R
     return x;
 }
 
-Tensor Model::final_norm(const Tensor& resid) const {
+Tensor TransformerModel::final_norm(const Tensor& resid) const {
     if (cfg_.post_norm()) return resid;  // post-norm blocks already end in a norm
     return norm("ln_final", cfg_, resid);
 }
 
-Tensor Model::logits_from_final(const Tensor& normed) const { return logits_from_final(normed, nullptr); }
+Tensor TransformerModel::logits_from_final(const Tensor& normed) const { return logits_from_final(normed, nullptr); }
 
-Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* batch) const {
+Tensor TransformerModel::logits_from_final(const Tensor& normed, const detail::RowBatch* batch) const {
     Tensor logits;
     if (detail::unembed_on_gpu(*this, batch, normed))
         logits = batch->gpu->linear(normed, unembed(), nullptr, batch->fp16);
@@ -1612,14 +1612,15 @@ Tensor Model::logits_from_final(const Tensor& normed, const detail::RowBatch* ba
     return logits;
 }
 
-Tensor Model::embed(const Tokens& tokens, const Hooks* hooks, int64_t start) const {
+Tensor TransformerModel::embed(const Tokens& tokens, const Hooks* hooks, int64_t start) const {
     if (start < 0) throw std::invalid_argument("embed: negative start position");
     std::vector<int64_t> pos(tokens.size());
     for (size_t t = 0; t < tokens.size(); ++t) pos[t] = start + static_cast<int64_t>(t);
     return embed_at(tokens, pos, hooks);
 }
 
-Tensor Model::embed_at(const Tokens& tokens, const std::vector<int64_t>& positions, const Hooks* hooks) const {
+Tensor TransformerModel::embed_at(const Tokens& tokens, const std::vector<int64_t>& positions,
+                                  const Hooks* hooks) const {
     const int64_t T = std::ssize(tokens), d = cfg_.d_model;
     if (T == 0) throw std::invalid_argument("forward needs at least one token");
     const Weight& E = weight("embed.weight");
@@ -1643,7 +1644,7 @@ namespace {
 std::mutex g_gpu_mutex;  // guards each model's one-time GPU context creation; Gpu itself is thread-safe
 }  // namespace
 
-detail::Gpu* Model::gpu() const {
+detail::Gpu* TransformerModel::gpu() const {
     std::scoped_lock lock(g_gpu_mutex);
     if (!gpu_.checked) {
         gpu_.gpu = detail::Gpu::create();
@@ -1652,18 +1653,18 @@ detail::Gpu* Model::gpu() const {
     return gpu_.gpu.get();
 }
 
-bool Model::has_gpu() const {
+bool TransformerModel::has_gpu() const {
     std::scoped_lock lock(g_gpu_mutex);
     return gpu_.gpu != nullptr;
 }
 
-HalfCounts Model::half_counts() const {
+HalfCounts TransformerModel::half_counts() const {
     std::scoped_lock lock(g_gpu_mutex);
     if (gpu_.gpu) return gpu_.gpu->half_counts();
     return {};
 }
 
-Tensor Model::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter,
+Tensor TransformerModel::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter,
                              const Hooks* hooks, bool last_only) const {
     Hooks all;
     if (hooks) all.extend(*hooks);

@@ -30,7 +30,7 @@
 #include "tfi/batch.h"
 #include "tfi/generate.h"
 #include "tfi/jlens.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 #include "tfi/safetensors.h"
 #include "tfi/settings.h"
 #include "tfi/sparse.h"
@@ -96,7 +96,7 @@ nb::dict cache_to_dict(ActivationCache&& cache) {
 // One lazy lookup per Python call, shared by the filter and every prompt's dictionaries.
 // Do not retain model-specific names or Python handles between calls.
 struct HookNames {
-    const Model& model;
+    const TransformerModel& model;
     mutable std::set<std::string> known{};
 
     void check(const std::string& name) const {
@@ -105,7 +105,8 @@ struct HookNames {
             known.insert(all.begin(), all.end());
         }
         if (!known.contains(name))
-            throw std::invalid_argument(std::format("no hook point named '{}' (Model.hook_names() lists them)", name));
+            throw std::invalid_argument(
+                std::format("no hook point named '{}' (TransformerModel.hook_names() lists them)", name));
     }
 };
 
@@ -133,7 +134,7 @@ BatchRows batch_rows(const std::string& s, const char* what) {
 }
 
 // A RuntimeWarning for each way limited precision may have changed the result, as the CLI's warnings. Its notes, where
-// only the time is affected, are left to Model.half_counts.
+// only the time is affected, are left to TransformerModel.half_counts.
 void warn_numerics(const NumericReport& r) {
     for (const NumericMessage& msg : numeric_messages(r, {"fp16=False", "loading with fp16=False"}))
         if (msg.warning && PyErr_WarnEx(PyExc_RuntimeWarning, msg.text.c_str(), 1) != 0) throw nb::python_error();
@@ -299,7 +300,7 @@ JacobianLensOptions jlens_options(const std::vector<int64_t>& layers, int64_t ma
 }
 
 // The logit-lens stages, as logit_lens defines them: (label, hook point of the residual stream).
-std::vector<std::pair<std::string, std::string>> lens_stages(const Model& m) {
+std::vector<std::pair<std::string, std::string>> lens_stages(const TransformerModel& m) {
     std::vector<std::pair<std::string, std::string>> stages = {{"embed", "blocks.0.hook_resid_pre"}};
     for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
         const std::string L = std::format("L{}", i), p = std::format("blocks.{}.", i);
@@ -521,7 +522,7 @@ NB_MODULE(_tfi, mod) {
 
     // --- KV cache ------------------------------------------------------------------------
     nb::class_<KVCache>(mod, "KVCache",
-                        "Every layer's keys and values for the positions run so far (Model.forward_cached). "
+                        "Every layer's keys and values for the positions run so far (TransformerModel.forward_cached). "
                         "copy() continues separately, e.g. several continuations of one prompt.")
         .def(nb::init<>())
         .def_prop_ro("size", &KVCache::size, "Positions held.")
@@ -541,9 +542,10 @@ NB_MODULE(_tfi, mod) {
         .def("__copy__", [](const KVCache& c) { return KVCache(c); })
         .def("__deepcopy__", [](const KVCache& c, nb::handle) { return KVCache(c); }, "memo"_a);
 
-    nb::class_<KVBatch>(mod, "KVBatch",
-                        "Several sequences' keys and values (Model.prefill), read by run_batch's suffixes (prefix=). "
-                        "On the GPU it keeps its copy there until it is dropped.")
+    nb::class_<KVBatch>(
+        mod, "KVBatch",
+        "Several sequences' keys and values (TransformerModel.prefill), read by run_batch's suffixes (prefix=). "
+        "On the GPU it keeps its copy there until it is dropped.")
         .def_prop_ro("size", &KVBatch::size, "Sequences held.")
         .def("__len__", &KVBatch::size)
         .def_prop_ro(
@@ -558,67 +560,68 @@ NB_MODULE(_tfi, mod) {
             "keys", [](const KVBatch& b, int64_t i, int64_t layer) { return to_numpy(b[i].keys(layer)); }, "i"_a,
             "layer"_a, "Sequence i's keys in layer (kv_heads, positions, d_head), as hook_k gave them.")
         .def(
-            "values", [](const KVBatch& b, int64_t i, int64_t layer) { return to_numpy(b[i].values(layer)); },
-            "i"_a, "layer"_a, "Sequence i's values in layer (kv_heads, positions, d_head), as hook_v gave them.");
+            "values", [](const KVBatch& b, int64_t i, int64_t layer) { return to_numpy(b[i].values(layer)); }, "i"_a,
+            "layer"_a, "Sequence i's values in layer (kv_heads, positions, d_head), as hook_v gave them.");
 
     // --- model ---------------------------------------------------------------------------
-    nb::class_<Model>(mod, "Model", "A model loaded from a safetensors file (indranet.export or indranet_hf).")
+    nb::class_<TransformerModel>(mod, "TransformerModel",
+                                 "A transformer loaded from a safetensors file (indranet.export or indranet_hf).")
         .def_static(
             "load",
             [](const std::string& path, bool fp16) {
                 nb::gil_scoped_release release;
-                return Model::load(path, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+                return TransformerModel::load(path, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
             },
             "path"_a, "fp16"_a = false, "Load a model; fp16 keeps the matrices in half precision (half the memory).")
-        .def_prop_ro("n_layers", [](const Model& m) { return m.cfg().n_layers; })
-        .def_prop_ro("d_model", [](const Model& m) { return m.cfg().d_model; })
-        .def_prop_ro("vocab_size", [](const Model& m) { return m.cfg().vocab_size; })
-        .def_prop_ro("max_seq_len", [](const Model& m) { return m.cfg().max_seq_len; })
-        .def_prop_ro("max_heads", &Model::max_heads)
+        .def_prop_ro("n_layers", [](const TransformerModel& m) { return m.cfg().n_layers; })
+        .def_prop_ro("d_model", [](const TransformerModel& m) { return m.cfg().d_model; })
+        .def_prop_ro("vocab_size", [](const TransformerModel& m) { return m.cfg().vocab_size; })
+        .def_prop_ro("max_seq_len", [](const TransformerModel& m) { return m.cfg().max_seq_len; })
+        .def_prop_ro("max_heads", &TransformerModel::max_heads)
         .def_prop_ro(
             "layer_heads",
-            [](const Model& m) {
+            [](const TransformerModel& m) {
                 std::vector<int64_t> h;
                 for (int64_t i = 0; i < m.cfg().n_layers; ++i) h.push_back(m.layer_cfg(i).n_heads);
                 return h;
             },
             "Number of attention heads of each layer.")
-        .def_prop_ro("num_parameters", &Model::num_parameters)
-        .def_prop_ro("weight_bytes", &Model::weight_bytes)
-        .def_prop_ro("fp16", [](const Model& m) { return m.weight_format() == WeightFormat::fp16; })
-        .def_prop_ro("vocab", &Model::vocab, "One string per token id, or empty.")
+        .def_prop_ro("num_parameters", &TransformerModel::num_parameters)
+        .def_prop_ro("weight_bytes", &TransformerModel::weight_bytes)
+        .def_prop_ro("fp16", [](const TransformerModel& m) { return m.weight_format() == WeightFormat::fp16; })
+        .def_prop_ro("vocab", &TransformerModel::vocab, "One string per token id, or empty.")
         .def_prop_ro(
             "half_counts",
-            [](const Model& m) {
+            [](const TransformerModel& m) {
                 const HalfCounts c = m.half_counts();
                 return nb::make_tuple(c.runs, c.fell_back);
             },
             "(runs, fell back): GPU runs with fp16 multiplies so far, and those of them done in float32 instead "
             "because a value was beyond fp16's range: right, but slower.")
-        .def_prop_ro("has_tokenizer", &Model::has_tokenizer)
-        .def("token_str", &Model::token_str, "id"_a, "The token's text, or its id.")
-        .def("tokenize", &Model::tokenize, "text"_a, "add_special_tokens"_a = true,
+        .def_prop_ro("has_tokenizer", &TransformerModel::has_tokenizer)
+        .def("token_str", &TransformerModel::token_str, "id"_a, "The token's text, or its id.")
+        .def("tokenize", &TransformerModel::tokenize, "text"_a, "add_special_tokens"_a = true,
              nb::call_guard<nb::gil_scoped_release>(),
              "Token ids: the model's tokenizer, or the longest vocabulary match.")
         .def(
             "decode",
-            [](const Model& m, const Tokens& ids, bool skip_special_tokens) {
+            [](const TransformerModel& m, const Tokens& ids, bool skip_special_tokens) {
                 return utf8_str(m.decode(ids, skip_special_tokens));
             },
             "ids"_a, "skip_special_tokens"_a = false,
             "Text for token ids: the model's tokenizer, or its vocabulary's strings joined.")
-        .def_prop_rw("eos_tokens", &Model::eos_tokens, &Model::set_eos_tokens,
+        .def_prop_rw("eos_tokens", &TransformerModel::eos_tokens, &TransformerModel::set_eos_tokens,
                      "Token ids that end a text (Hugging Face's eos_token_id for converted models).")
-        .def("hook_names", &Model::hook_names)
+        .def("hook_names", &TransformerModel::hook_names)
         .def("weight_names",
-             [](const Model& m) {
+             [](const TransformerModel& m) {
                  std::vector<std::string> n;
                  for (const auto& [name, w] : m.weights()) n.push_back(name);
                  return n;
              })
         .def(
             "weight",
-            [](const Model& m, const std::string& name) {
+            [](const TransformerModel& m, const std::string& name) {
                 const Weight& w = m.weight(name);
                 Tensor t = w.dim() == 2 ? w.to_tensor() : w.f32();
                 return to_numpy(std::move(t));
@@ -626,8 +629,8 @@ NB_MODULE(_tfi, mod) {
             "name"_a, "A weight's values as float32 (a copy).")
         .def(
             "forward",
-            [](const Model& m, const Tokens& tokens, std::optional<nb::dict> hooks, std::optional<nb::dict> captures,
-               bool last_only) {
+            [](const TransformerModel& m, const Tokens& tokens, std::optional<nb::dict> hooks,
+               std::optional<nb::dict> captures, bool last_only) {
                 std::optional<Hooks> h = python_hooks({m}, hooks, captures);
                 Tensor logits;
                 {
@@ -642,8 +645,8 @@ NB_MODULE(_tfi, mod) {
             "captures: the same, only reading (the return value is ignored; a GPU pass doesn't stop for them).")
         .def(
             "forward_cached",
-            [](const Model& m, const Tokens& tokens, KVCache& cache, std::optional<nb::dict> hooks, bool last_only,
-               std::optional<nb::dict> captures) {
+            [](const TransformerModel& m, const Tokens& tokens, KVCache& cache, std::optional<nb::dict> hooks,
+               bool last_only, std::optional<nb::dict> captures) {
                 std::optional<Hooks> h = python_hooks({m}, hooks, captures);
                 Tensor logits;
                 {
@@ -657,7 +660,7 @@ NB_MODULE(_tfi, mod) {
             "with last_only. Hooks see only the new rows; hook_pattern is (H, T, cache.size + T).")
         .def(
             "run_with_cache",
-            [](const Model& m, const Tokens& tokens, std::optional<std::vector<std::string>> names,
+            [](const TransformerModel& m, const Tokens& tokens, std::optional<std::vector<std::string>> names,
                std::optional<nb::dict> hooks, std::optional<nb::dict> captures, bool last_only) {
                 HookNames points{m};
                 NameFilter filter = names_filter(points, names);
@@ -676,7 +679,7 @@ NB_MODULE(_tfi, mod) {
             "forward gives them (last_only: the last row's).")
         .def(
             "run_batch",
-            [](const Model& m, const nb::list& prompts, const std::string& logits,
+            [](const TransformerModel& m, const nb::list& prompts, const std::string& logits,
                std::optional<std::vector<std::string>> names, const std::string& rows,
                std::optional<std::vector<std::vector<int64_t>>> positions, nb::object hooks, int64_t max_rows,
                KVBatch* prefix, std::optional<std::vector<int64_t>> prefix_of) {
@@ -752,7 +755,7 @@ NB_MODULE(_tfi, mod) {
             "sequence's, prefix included.")
         .def(
             "prefill",
-            [](const Model& m, const nb::list& prompts, int64_t max_rows) {
+            [](const TransformerModel& m, const nb::list& prompts, int64_t max_rows) {
                 std::vector<Tokens> toks;
                 for (nb::handle p : prompts) {
                     if (nb::isinstance<nb::str>(p)) {
@@ -771,7 +774,7 @@ NB_MODULE(_tfi, mod) {
             "prefix=).")
         .def(
             "embed",
-            [](const Model& m, const Tokens& tokens) {
+            [](const TransformerModel& m, const Tokens& tokens) {
                 Tensor t;
                 {
                     nb::gil_scoped_release release;
@@ -782,7 +785,7 @@ NB_MODULE(_tfi, mod) {
             "tokens"_a, "The input to block 0, (T, d_model).")
         .def(
             "forward_from",
-            [](const Model& m, int64_t layer, const FloatIn& resid) {
+            [](const TransformerModel& m, int64_t layer, const FloatIn& resid) {
                 Tensor r = from_numpy(resid), logits;
                 {
                     nb::gil_scoped_release release;
@@ -793,7 +796,7 @@ NB_MODULE(_tfi, mod) {
             "layer"_a, "resid"_a, "Run blocks layer.. from their input resid (T, d_model); returns the logits.")
         .def(
             "final_norm",
-            [](const Model& m, const FloatIn& resid) {
+            [](const TransformerModel& m, const FloatIn& resid) {
                 Tensor r = from_numpy(resid), out;
                 {
                     nb::gil_scoped_release release;
@@ -804,7 +807,7 @@ NB_MODULE(_tfi, mod) {
             "resid"_a)
         .def(
             "logits_from_final",
-            [](const Model& m, const FloatIn& normed) {
+            [](const TransformerModel& m, const FloatIn& normed) {
                 Tensor r = from_numpy(normed), out;
                 {
                     nb::gil_scoped_release release;
@@ -832,11 +835,12 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "generate",
-        [](const Model& m, nb::object prompt, int64_t max_new_tokens, double temperature, int64_t top_k, double top_p,
-           uint64_t seed, std::optional<Tokens> stop_tokens, bool stop_at_eos, std::optional<nb::dict> hooks,
-           nb::object on_token, std::optional<nb::dict> captures, bool trace, int64_t trace_top_k, bool trace_lens,
-           bool trace_dla, int64_t trace_attention, int64_t speculate, const Model* draft, int64_t ngram,
-           std::optional<nb::dict> stats, PromptCache* prompt_cache) -> nb::object {
+        [](const TransformerModel& m, nb::object prompt, int64_t max_new_tokens, double temperature, int64_t top_k,
+           double top_p, uint64_t seed, std::optional<Tokens> stop_tokens, bool stop_at_eos,
+           std::optional<nb::dict> hooks, nb::object on_token, std::optional<nb::dict> captures, bool trace,
+           int64_t trace_top_k, bool trace_lens, bool trace_dla, int64_t trace_attention, int64_t speculate,
+           const TransformerModel* draft, int64_t ngram, std::optional<nb::dict> stats,
+           PromptCache* prompt_cache) -> nb::object {
             Tokens tokens;
             if (nb::isinstance<nb::str>(prompt)) {
                 const std::string text = nb::cast<std::string>(prompt);
@@ -918,9 +922,9 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "generate_batch",
-        [](const Model& m, nb::list prompts, int64_t max_new_tokens, double temperature, int64_t top_k, double top_p,
-           uint64_t seed, std::optional<Tokens> stop_tokens, bool stop_at_eos, nb::object hooks, nb::object captures,
-           bool trace, int64_t trace_top_k, bool trace_lens, bool trace_dla) -> nb::object {
+        [](const TransformerModel& m, nb::list prompts, int64_t max_new_tokens, double temperature, int64_t top_k,
+           double top_p, uint64_t seed, std::optional<Tokens> stop_tokens, bool stop_at_eos, nb::object hooks,
+           nb::object captures, bool trace, int64_t trace_top_k, bool trace_lens, bool trace_dla) -> nb::object {
             std::vector<Tokens> ps;
             for (nb::handle p : prompts) {
                 if (nb::isinstance<nb::str>(p)) {
@@ -1006,7 +1010,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "logit_lens",
-        [](const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t k) {
+        [](const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t k) {
             std::vector<LensEntry> entries;
             {
                 nb::gil_scoped_release release;
@@ -1019,7 +1023,8 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "logit_lens_batch",
-        [](const Model& m, const std::vector<Tokens>& prompts, nb::object pos, nb::object target, int64_t k) {
+        [](const TransformerModel& m, const std::vector<Tokens>& prompts, nb::object pos, nb::object target,
+           int64_t k) {
             const std::vector<int64_t> p = int_list(pos), tg = int_list(target);
             std::vector<std::vector<LensEntry>> entries;
             {
@@ -1037,7 +1042,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "lens_grid",
-        [](const Model& m, const Tokens& tokens, int64_t k) {
+        [](const TransformerModel& m, const Tokens& tokens, int64_t k) {
             const auto stages = lens_stages(m);
             const int64_t T = std::ssize(tokens), V = m.cfg().vocab_size, S = std::ssize(stages);
             if (T == 0) throw std::invalid_argument("no tokens");
@@ -1090,7 +1095,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "direct_logit_attribution",
-        [](const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other) {
+        [](const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other) {
             DLAResult r;
             {
                 nb::gil_scoped_release release;
@@ -1109,7 +1114,8 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "direct_logit_attribution_batch",
-        [](const Model& m, const std::vector<Tokens>& prompts, nb::object pos, nb::object target, nb::object other) {
+        [](const TransformerModel& m, const std::vector<Tokens>& prompts, nb::object pos, nb::object target,
+           nb::object other) {
             const std::vector<int64_t> p = int_list(pos), tg = int_list(target), ot = int_list(other);
             std::vector<DLAResult> rs;
             {
@@ -1134,7 +1140,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "head_scores",
-        [](const Model& m, int64_t segment_len, int64_t n_samples, uint64_t seed) {
+        [](const TransformerModel& m, int64_t segment_len, int64_t n_samples, uint64_t seed) {
             HeadScores s;
             {
                 nb::gil_scoped_release release;
@@ -1156,7 +1162,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "patch",
-        [](const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site, int64_t pos,
+        [](const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, const std::string& site, int64_t pos,
            int64_t target, int64_t other, const std::string& method, int64_t steps, int64_t verify) {
             if (method != "exact" && method != "attribution" && method != "mixed")
                 throw std::invalid_argument(
@@ -1252,15 +1258,15 @@ NB_MODULE(_tfi, mod) {
             "layer"_a, "h"_a, "J_l h, for one residual-stream vector or each row.")
         .def(
             "token_vector",
-            [](const JacobianLens& l, const Model& m, int64_t layer, int64_t token) {
+            [](const JacobianLens& l, const TransformerModel& m, int64_t layer, int64_t token) {
                 return to_numpy(l.token_vector(m, layer, token));
             },
             "model"_a, "layer"_a, "token"_a, "The token's J-lens vector at a layer: row `token` of W_U J_l.");
 
     mod.def(
         "fit_jacobian_lens",
-        [](const Model& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& layers, int64_t max_len,
-           int64_t skip_first, bool fp16, const std::string& checkpoint, double checkpoint_seconds,
+        [](const TransformerModel& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& layers,
+           int64_t max_len, int64_t skip_first, bool fp16, const std::string& checkpoint, double checkpoint_seconds,
            const nb::object& progress) {
             JacobianLensOptions o = jlens_options(layers, max_len, skip_first, fp16, progress);
             o.checkpoint = checkpoint;
@@ -1284,7 +1290,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "jacobian_token_vectors",
-        [](const Model& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& token_ids,
+        [](const TransformerModel& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& token_ids,
            const std::vector<int64_t>& layers, int64_t max_len, int64_t skip_first, bool fp16,
            const nb::object& progress) {
             JacobianLensOptions o = jlens_options(layers, max_len, skip_first, fp16, progress);
@@ -1305,7 +1311,8 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "jacobian_lens",
-        [](const Model& m, const JacobianLens& lens, const Tokens& tokens, int64_t pos, int64_t target, int64_t k) {
+        [](const TransformerModel& m, const JacobianLens& lens, const Tokens& tokens, int64_t pos, int64_t target,
+           int64_t k) {
             std::vector<LensEntry> entries;
             {
                 nb::gil_scoped_release release;
@@ -1318,7 +1325,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "metric_gradients",
-        [](const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other,
+        [](const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other,
            std::optional<std::vector<std::string>> names) {
             NameFilter filter = names_filter({m}, names);
             ActivationCache grads;
@@ -1334,7 +1341,8 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "head_ablation",
-        [](const Model& m, const Tokens& tokens, const std::string& mode, const std::vector<Tokens>& reference) {
+        [](const TransformerModel& m, const Tokens& tokens, const std::string& mode,
+           const std::vector<Tokens>& reference) {
             if (mode != "zero" && mode != "mean") throw std::invalid_argument("mode must be 'zero' or 'mean'");
             Tensor t;
             {
@@ -1348,7 +1356,7 @@ NB_MODULE(_tfi, mod) {
 
     mod.def(
         "composition_scores",
-        [](const Model& m) {
+        [](const TransformerModel& m) {
             Composition c;
             {
                 nb::gil_scoped_release release;
@@ -1366,7 +1374,7 @@ NB_MODULE(_tfi, mod) {
             nb::call_guard<nb::gil_scoped_release>());
     mod.def(
         "ov_copying_scores",
-        [](const Model& m, int64_t max_tokens) {
+        [](const TransformerModel& m, int64_t max_tokens) {
             Tensor t;
             {
                 nb::gil_scoped_release release;
@@ -1378,7 +1386,7 @@ NB_MODULE(_tfi, mod) {
         "How often each head's OV circuit copies a token to itself: (n_layers, max_heads).");
     mod.def(
         "head_weights",
-        [](const Model& m, int64_t layer, int64_t head) {
+        [](const TransformerModel& m, int64_t layer, int64_t head) {
             HeadWeights h;
             {
                 nb::gil_scoped_release release;

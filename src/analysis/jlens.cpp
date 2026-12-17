@@ -12,7 +12,7 @@
 #include <stdexcept>
 
 #include "analysis/lens.h"
-#include "model/ops.h"
+#include "model/transformer/ops.h"
 #include "support/half.h"
 #include "tfi/safetensors.h"
 
@@ -38,7 +38,7 @@ struct Hash {
 };
 
 // Of the weights as loaded: names, shapes and some values of each.
-std::string model_hash(const Model& m) {
+std::string model_hash(const TransformerModel& m) {
     Hash h;
     for (const auto& [name, w] : m.weights()) {
         h.bytes(name.data(), name.size());
@@ -61,7 +61,7 @@ std::string prompts_hash(const std::vector<Tokens>& prompts, int64_t n, int64_t 
     return std::format("{:016x}", h.h);
 }
 
-std::vector<int64_t> layers_of(const Model& m, const JacobianLensOptions& o) {
+std::vector<int64_t> layers_of(const TransformerModel& m, const JacobianLensOptions& o) {
     const int64_t L = m.cfg().n_layers;
     std::vector<int64_t> layers = o.layers;
     if (layers.empty()) {
@@ -83,7 +83,7 @@ void check_options(const JacobianLensOptions& o) {
         throw std::invalid_argument("max_len must leave at least one position after skip_first and before the last");
 }
 
-bool half_multiplies(const Model& m, const JacobianLensOptions& o) {
+bool half_multiplies(const TransformerModel& m, const JacobianLensOptions& o) {
     return o.fp16 && m.weight_format() == WeightFormat::fp16;
 }
 
@@ -95,7 +95,7 @@ bool finite(const Tensor& t) {
 
 // Adds a prompt's pullback of the directions U to `sum`, through `one` (the same shapes): false, and nothing added, if
 // the prompt has no valid position or the result isn't finite.
-bool add_prompt(const Model& m, const Tokens& prompt, const Tensor& U, const std::vector<int64_t>& layers,
+bool add_prompt(const TransformerModel& m, const Tokens& prompt, const Tensor& U, const std::vector<int64_t>& layers,
                 const JacobianLensOptions& o, std::vector<Tensor>& one, std::vector<Tensor>& sum,
                 JacobianLensReport& report) {
     const Tokens t(prompt.begin(), prompt.begin() + std::min<int64_t>(std::ssize(prompt), o.max_len));
@@ -138,7 +138,7 @@ struct Progress {
     JacobianLensReport report;
 };
 
-std::map<std::string, std::string> fit_metadata(const Model& m, const std::vector<int64_t>& layers,
+std::map<std::string, std::string> fit_metadata(const TransformerModel& m, const std::vector<int64_t>& layers,
                                                 const JacobianLensOptions& o) {
     return {{"layers", joined(layers)},
             {"n_layers", std::to_string(m.cfg().n_layers)},
@@ -146,7 +146,7 @@ std::map<std::string, std::string> fit_metadata(const Model& m, const std::vecto
             {"max_len", std::to_string(o.max_len)}};
 }
 
-void save_checkpoint(const Model& m, const std::vector<int64_t>& layers, const JacobianLensOptions& o,
+void save_checkpoint(const TransformerModel& m, const std::vector<int64_t>& layers, const JacobianLensOptions& o,
                      const std::vector<Tokens>& prompts, const Progress& p) {
     std::map<std::string, std::string> meta = fit_metadata(m, layers, o);
     meta["format"] = "indranet-jlens-checkpoint";
@@ -162,7 +162,7 @@ void save_checkpoint(const Model& m, const std::vector<int64_t>& layers, const J
     save_safetensors(o.checkpoint, out, meta);
 }
 
-void load_checkpoint(const Model& m, const std::vector<int64_t>& layers, const JacobianLensOptions& o,
+void load_checkpoint(const TransformerModel& m, const std::vector<int64_t>& layers, const JacobianLensOptions& o,
                      const std::vector<Tokens>& prompts, Progress& p) {
     SafeTensors f = load_safetensors(o.checkpoint);
     auto get = [&](const std::string& k) {
@@ -208,14 +208,14 @@ const Weight& JacobianLens::at(int64_t layer) const {
 
 Tensor JacobianLens::transport(int64_t layer, const Tensor& h) const { return linear(h, at(layer)); }
 
-Tensor JacobianLens::token_vector(const Model& model, int64_t layer, int64_t token) const {
+Tensor JacobianLens::token_vector(const TransformerModel& model, int64_t layer, int64_t token) const {
     check(model);
     if (token < 0 || token >= model.cfg().vocab_size) throw std::out_of_range("token is outside the vocabulary");
     const int64_t d = d_model();
     return matmul(model.unembed().row(token).reshape({1, d}), at(layer)).reshape({d});
 }
 
-void JacobianLens::check(const Model& m) const {
+void JacobianLens::check(const TransformerModel& m) const {
     const int64_t d = m.cfg().d_model, L = m.cfg().n_layers;
     if (layers.empty() || layers.size() != J.size()) throw std::invalid_argument("the Jacobian lens is empty");
     if (d_model() != d)
@@ -321,7 +321,8 @@ JacobianLens JacobianLens::merge(const std::vector<JacobianLens>& lenses) {
 
 // --- fitting ------------------------------------------------------------------------
 
-JacobianLens fit_jacobian_lens(const Model& m, const std::vector<Tokens>& prompts, const JacobianLensOptions& o) {
+JacobianLens fit_jacobian_lens(const TransformerModel& m, const std::vector<Tokens>& prompts,
+                               const JacobianLensOptions& o) {
     check_options(o);
     const std::vector<int64_t> layers = layers_of(m, o);
     const int64_t d = m.cfg().d_model, n = std::ssize(prompts);
@@ -356,8 +357,8 @@ JacobianLens fit_jacobian_lens(const Model& m, const std::vector<Tokens>& prompt
     return lens;
 }
 
-Tensor jacobian_token_vectors(const Model& m, const std::vector<Tokens>& prompts, const std::vector<int64_t>& ids,
-                              const JacobianLensOptions& o) {
+Tensor jacobian_token_vectors(const TransformerModel& m, const std::vector<Tokens>& prompts,
+                              const std::vector<int64_t>& ids, const JacobianLensOptions& o) {
     check_options(o);
     const std::vector<int64_t> layers = layers_of(m, o);
     const int64_t d = m.cfg().d_model, N = std::ssize(ids);
@@ -384,7 +385,7 @@ Tensor jacobian_token_vectors(const Model& m, const std::vector<Tokens>& prompts
 
 // --- applying -----------------------------------------------------------------------
 
-std::vector<std::string> jacobian_lens_hook_points(const Model& m, const JacobianLens& lens) {
+std::vector<std::string> jacobian_lens_hook_points(const TransformerModel& m, const JacobianLens& lens) {
     lens.check(m);
     std::vector<std::string> out;
     for (const int64_t l : lens.layers)
@@ -393,8 +394,8 @@ std::vector<std::string> jacobian_lens_hook_points(const Model& m, const Jacobia
     return out;
 }
 
-std::vector<LensEntry> jacobian_lens_from(const Model& m, const JacobianLens& lens, const ActivationCache& cache,
-                                          int64_t row, int64_t target, int64_t k) {
+std::vector<LensEntry> jacobian_lens_from(const TransformerModel& m, const JacobianLens& lens,
+                                          const ActivationCache& cache, int64_t row, int64_t target, int64_t k) {
     if (target >= m.cfg().vocab_size) throw std::out_of_range("target token is outside the vocabulary");
     const std::vector<std::string> points = jacobian_lens_hook_points(m, lens);
     const int64_t d = m.cfg().d_model, S = std::ssize(points), last = m.cfg().n_layers - 1;
@@ -414,8 +415,8 @@ std::vector<LensEntry> jacobian_lens_from(const Model& m, const JacobianLens& le
     return detail::decode_stages(m, labels, stack, target, k);
 }
 
-std::vector<LensEntry> jacobian_lens(const Model& m, const JacobianLens& lens, const Tokens& tokens, int64_t pos,
-                                     int64_t target, int64_t k) {
+std::vector<LensEntry> jacobian_lens(const TransformerModel& m, const JacobianLens& lens, const Tokens& tokens,
+                                     int64_t pos, int64_t target, int64_t k) {
     if (pos < 0 || pos >= std::ssize(tokens))
         throw std::out_of_range(std::format("position {} is outside the sequence", pos));
     const std::vector<std::string> points = jacobian_lens_hook_points(m, lens);

@@ -20,7 +20,7 @@ RMSNorm changes the learning problem. Attention-only blocks lack these hooks.
 [Install the Python package and build TFI](api.md#build). This small example
 checks the whole path with a random transformer. For research use a trained
 source model, a representative stream of tokenized text and disjoint evaluation
-prompts. The same training calls accept a native `tfi.Model` in place of
+prompts. The same training calls accept a native `tfi.TransformerModel` in place of
 `source`.
 
 ```python
@@ -97,7 +97,7 @@ when reusing a file.
 ```python
 import tfi
 
-model = tfi.Model.load("tiny.safetensors")
+model = tfi.TransformerModel.load("tiny.safetensors")
 sparse = tfi.SparseModel.load("transcoder.safetensors")
 tokens = prompts[-1]
 _, cache = model.run_batch([tokens], names=[sparse.input_hook],

@@ -20,7 +20,7 @@ The example exports an untrained model in three formats. File format and
 execution precision are separate choices. The default loader widens FP16
 and BF16 values to float32. Widening preserves the stored values but cannot
 recover precision lost at export. Use `--fp16`, `WeightFormat::fp16` or
-`tfi.Model.load(path, fp16=True)` to request FP16 weights in memory.
+`tfi.TransformerModel.load(path, fp16=True)` to request FP16 weights in memory.
 Loading BF16 in that mode converts it to FP16. Very small values can round
 and out-of-range matrices stay in float32. Norm scales and biases remain float32.
 
@@ -91,6 +91,6 @@ With neither, or with `--no-vocab`, pass token IDs. Use IDs also when exact
 tokenization matters and the source tokenizer uses unsupported features.
 The engine's Unicode data is version 13.0, so newer characters can split differently.
 
-Decoding (`generate`'s output, `Model::decode`) is worked out from the same pipeline: byte-level
+Decoding (`generate`'s output, `TransformerModel::decode`) is worked out from the same pipeline: byte-level
 tokens become their bytes, SentencePiece-style tokens get their spaces and `<0xNN>` bytes back, and
 added tokens are their text. This gives what Hugging Face's decoders give for these models.

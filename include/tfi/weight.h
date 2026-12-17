@@ -10,7 +10,7 @@
 
 namespace tfi {
 
-// How a model keeps its weights in memory (Model::load). fp16 stores every 2-D weight (embeddings,
+// How a model keeps its weights in memory (TransformerModel::load). fp16 stores every 2-D weight (embeddings,
 // attention and MLP projections, unembedding) in half precision, halving the model's memory. Each
 // value is rounded to the nearest fp16 value, a relative error of at most 2^-11 (about 5e-4); a
 // weight with a value outside fp16's range (|v| > 65504, or not finite) stays float32. 1-D weights

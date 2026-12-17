@@ -4,9 +4,9 @@
 #include <format>
 #include <stdexcept>
 
-#include "model/execution.h"
-#include "model/model_impl.h"
-#include "model/planner.h"
+#include "model/transformer/execution.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/planner.h"
 
 namespace tfi {
 
@@ -17,7 +17,7 @@ using detail::Output;
 using detail::Segment;
 using detail::StateUpdate;
 
-void check_hooks(const Model& m, const Hooks* shared, const std::vector<const Hooks*>* own) {
+void check_hooks(const TransformerModel& m, const Hooks* shared, const std::vector<const Hooks*>* own) {
     if (shared && shared->has_positions())
         throw std::invalid_argument("forward_cached: interventions given positions go in each sequence's own hooks "
                                     "in a batched pass (whose sequences' positions differ)");
@@ -41,7 +41,7 @@ void check_prefixes(const KVBatch& batch, const std::vector<int64_t>& sources, i
 
 // Bound a capture-only pass by its last observation. External hooks may observe later rows,
 // reject an edit, or have side effects. Prefill and other writers never take this path.
-int64_t capture_stop(const Model& m, const BatchOptions& opt) {
+int64_t capture_stop(const TransformerModel& m, const BatchOptions& opt) {
     if (opt.logits != BatchRows::none || !opt.capture || (opt.hooks && !opt.hooks->empty()) ||
         std::ranges::any_of(opt.prompt_hooks, [](const Hooks* h) { return h && !h->empty(); }))
         return -1;
@@ -64,7 +64,7 @@ std::optional<std::vector<int64_t>> kept(BatchRows mode, int64_t n, const std::v
     return p;
 }
 
-std::vector<int64_t> plan(const Model& m, const std::vector<Tokens>& prompts, int64_t limit, bool all,
+std::vector<int64_t> plan(const TransformerModel& m, const std::vector<Tokens>& prompts, int64_t limit, bool all,
                           KVBatch* prefill = nullptr) {
     std::vector<int64_t> lengths;
     for (const Tokens& tokens : prompts) {
@@ -98,28 +98,30 @@ std::vector<Segment> token_segments(const std::vector<Tokens>& prompts, int64_t 
 
 }  // namespace
 
-std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* hooks,
+std::vector<Tensor> TransformerModel::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* hooks,
                                           bool last_only) const {
     return forward_cached(tokens, kb, hooks, last_only, nullptr);
 }
 
-std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb,
+std::vector<Tensor> TransformerModel::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb,
                                           const std::vector<const Hooks*>& per_sequence, const Hooks* hooks,
                                           bool last_only) const {
     return forward_cached(tokens, kb, hooks, last_only, nullptr, &per_sequence);
 }
 
-std::vector<Tensor> Model::forward_after(const std::vector<Tokens>& suffixes, const std::vector<int64_t>& prefix_of,
-                                         KVBatch& batch, const Hooks* hooks, bool last_only,
-                                         const std::vector<std::vector<int64_t>>* pick,
-                                         const std::vector<const Hooks*>* per_suffix) const {
+std::vector<Tensor> TransformerModel::forward_after(const std::vector<Tokens>& suffixes,
+                                                    const std::vector<int64_t>& prefix_of, KVBatch& batch,
+                                                    const Hooks* hooks, bool last_only,
+                                                    const std::vector<std::vector<int64_t>>* pick,
+                                                    const std::vector<const Hooks*>* per_suffix) const {
     return forward_cached(suffixes, batch, hooks, last_only, pick, per_suffix, &prefix_of);
 }
 
-std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb, const Hooks* shared,
-                                          bool last_only, const std::vector<std::vector<int64_t>>* pick,
-                                          const std::vector<const Hooks*>* per_sequence,
-                                          const std::vector<int64_t>* prefix_of) const {
+std::vector<Tensor> TransformerModel::forward_cached(const std::vector<Tokens>& tokens, KVBatch& kb,
+                                                     const Hooks* shared, bool last_only,
+                                                     const std::vector<std::vector<int64_t>>* pick,
+                                                     const std::vector<const Hooks*>* per_sequence,
+                                                     const std::vector<int64_t>* prefix_of) const {
     const int64_t n_seq = kb.size();
     // Token lists: one per sequence, or (prefix_of: forward_after) one per suffix, each after a sequence's positions.
     const int64_t n_in = prefix_of ? std::ssize(*prefix_of) : n_seq;
@@ -148,7 +150,7 @@ std::vector<Tensor> Model::forward_cached(const std::vector<Tokens>& tokens, KVB
     return out;
 }
 
-BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const BatchOptions& opt) {
+BatchResult run_batch(const TransformerModel& m, const std::vector<Tokens>& prompts, const BatchOptions& opt) {
     const int64_t n = std::ssize(prompts);
     const bool want_positions = opt.logits == BatchRows::positions ||
                                 (opt.capture && opt.capture_rows == BatchRows::positions);
@@ -203,7 +205,7 @@ BatchResult run_batch(const Model& m, const std::vector<Tokens>& prompts, const 
     return out;
 }
 
-KVBatch prefill(const Model& m, const std::vector<Tokens>& prompts, int64_t max_rows) {
+KVBatch prefill(const TransformerModel& m, const std::vector<Tokens>& prompts, int64_t max_rows) {
     KVBatch kb(std::ssize(prompts));
     const auto starts = plan(m, prompts, max_rows, false, &kb);
     for (size_t b = 1; b < starts.size(); ++b) {

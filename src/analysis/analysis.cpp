@@ -24,11 +24,11 @@
 #include "tfi/batch.h"
 #include "backend/chunks.h"
 #include "core/gemm.h"
-#include "model/execution.h"
-#include "model/jobs.h"
-#include "model/ops.h"
-#include "model/placement.h"
-#include "model/planner.h"
+#include "model/transformer/execution.h"
+#include "model/transformer/jobs.h"
+#include "model/transformer/ops.h"
+#include "model/transformer/placement.h"
+#include "model/transformer/planner.h"
 #include "support/half.h"
 #include "support/parallel.h"
 #include "support/settings.h"
@@ -46,7 +46,7 @@ std::string head_label(int64_t layer, int64_t head) { return std::format("L{}H{}
 
 // (n_layers, widest layer's head count), `fill` where a head exists and NaN where a layer has
 // fewer heads (layer_overrides may change n_heads per layer).
-Tensor per_head_matrix(const Model& m, float fill) {
+Tensor per_head_matrix(const TransformerModel& m, float fill) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads();
     Tensor t({L, H}, kNaN);
     for (int64_t i = 0; i < L; ++i)
@@ -65,13 +65,13 @@ void check_pos(const Tokens& tokens, int64_t pos) {
         throw std::out_of_range(std::format("position {} is outside the sequence", pos));
 }
 
-void check_token(const Model& m, int64_t t, const char* what) {
+void check_token(const TransformerModel& m, int64_t t, const char* what) {
     if (t < 0 || t >= m.cfg().vocab_size)
         throw std::out_of_range(std::string(what) + " token is outside the vocabulary");
 }
 
 // Unembedding direction for the metric: W_U[target] - W_U[other] (or W_U[target]).
-std::vector<float> logit_direction(const Model& m, int64_t target, int64_t other) {
+std::vector<float> logit_direction(const TransformerModel& m, int64_t target, int64_t other) {
     const Weight& U = m.unembed();
     const Tensor ut = U.row(target);
     std::vector<float> u(ut.data);
@@ -150,7 +150,7 @@ float next_token_loss(const Tensor& logits, const Tokens& tokens) {
 
 namespace {
 // (label, hook point) of every stage the logit lens decodes.
-std::vector<std::pair<std::string, std::string>> lens_stages(const Model& m) {
+std::vector<std::pair<std::string, std::string>> lens_stages(const TransformerModel& m) {
     std::vector<std::pair<std::string, std::string>> stages = {{"embed", "blocks.0.hook_resid_pre"}};
     for (int64_t i = 0; i < m.cfg().n_layers; ++i) {
         const std::string L = std::format("L{}", i);
@@ -165,7 +165,7 @@ std::vector<std::pair<std::string, std::string>> lens_stages(const Model& m) {
 }
 }  // namespace
 
-std::vector<LensEntry> detail::decode_stages(const Model& m, const std::vector<std::string>& labels,
+std::vector<LensEntry> detail::decode_stages(const TransformerModel& m, const std::vector<std::string>& labels,
                                              const Tensor& stack, int64_t target, int64_t k) {
     Tensor probs = m.logits_from_final(m.final_norm(stack));
     std::vector<LensEntry> out;
@@ -185,14 +185,14 @@ std::vector<LensEntry> detail::decode_stages(const Model& m, const std::vector<s
     return out;
 }
 
-std::vector<std::string> lens_hook_points(const Model& m) {
+std::vector<std::string> lens_hook_points(const TransformerModel& m) {
     std::vector<std::string> out;
     for (const auto& [label, hook] : lens_stages(m)) out.push_back(hook);
     return out;
 }
 
-std::vector<LensEntry> logit_lens_from(const Model& m, const ActivationCache& cache, int64_t row, int64_t target,
-                                       int64_t k) {
+std::vector<LensEntry> logit_lens_from(const TransformerModel& m, const ActivationCache& cache, int64_t row,
+                                       int64_t target, int64_t k) {
     if (target >= 0) check_token(m, target, "target");
     const std::vector<std::pair<std::string, std::string>> stages = lens_stages(m);
     const int64_t d = m.cfg().d_model, S = std::ssize(stages);
@@ -209,7 +209,8 @@ std::vector<LensEntry> logit_lens_from(const Model& m, const ActivationCache& ca
     return detail::decode_stages(m, labels, stack, target, k);
 }
 
-std::vector<LensEntry> logit_lens(const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t k) {
+std::vector<LensEntry> logit_lens(const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target,
+                                  int64_t k) {
     check_pos(tokens, pos);
     if (target >= 0) check_token(m, target, "target");
     // Only the stages decoded: later layers' resid_pre would just duplicate the previous resid_post.
@@ -222,7 +223,7 @@ std::vector<LensEntry> logit_lens(const Model& m, const Tokens& tokens, int64_t 
 // --- direct logit attribution --------------------------------------------------------
 
 namespace {
-void check_dla_model(const Model& m) {
+void check_dla_model(const TransformerModel& m) {
     if (m.cfg().post_norm())
         throw std::runtime_error(
             "direct logit attribution needs an additive residual stream; post-norm models have none");
@@ -233,7 +234,7 @@ void check_dla_model(const Model& m) {
 }
 }  // namespace
 
-std::vector<std::string> dla_hook_points(const Model& m) {
+std::vector<std::string> dla_hook_points(const TransformerModel& m) {
     const int64_t L = m.cfg().n_layers;
     std::vector<std::string> out = {"hook_embed", "hook_final", lp(L - 1) + "hook_resid_post"};
     if (m.cfg().embedding_positional()) out.push_back("hook_pos_embed");
@@ -245,8 +246,8 @@ std::vector<std::string> dla_hook_points(const Model& m) {
     return out;
 }
 
-DLAResult direct_logit_attribution_from(const Model& m, const ActivationCache& cache, int64_t row, int64_t target,
-                                        int64_t other) {
+DLAResult direct_logit_attribution_from(const TransformerModel& m, const ActivationCache& cache, int64_t row,
+                                        int64_t target, int64_t other) {
     check_dla_model(m);
     check_token(m, target, "target");
     if (other >= 0) check_token(m, other, "other");
@@ -321,7 +322,8 @@ DLAResult direct_logit_attribution_from(const Model& m, const ActivationCache& c
     return res;
 }
 
-DLAResult direct_logit_attribution(const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other) {
+DLAResult direct_logit_attribution(const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target,
+                                   int64_t other) {
     check_dla_model(m);
     check_pos(tokens, pos);
     check_token(m, target, "target");
@@ -344,7 +346,7 @@ int64_t per_prompt(const std::vector<int64_t>& v, size_t i, size_t n, int64_t fi
 }
 
 // The activations at hook points `points`, at each prompt's position pos[i] (one row each), the prompts stacked.
-std::vector<ActivationCache> rows_at(const Model& m, const std::vector<Tokens>& prompts,
+std::vector<ActivationCache> rows_at(const TransformerModel& m, const std::vector<Tokens>& prompts,
                                      const std::vector<int64_t>& pos, const std::vector<std::string>& points,
                                      const char* what) {
     const size_t n = prompts.size();
@@ -362,7 +364,7 @@ std::vector<ActivationCache> rows_at(const Model& m, const std::vector<Tokens>& 
 }
 }  // namespace
 
-std::vector<std::vector<LensEntry>> logit_lens_batch(const Model& m, const std::vector<Tokens>& prompts,
+std::vector<std::vector<LensEntry>> logit_lens_batch(const TransformerModel& m, const std::vector<Tokens>& prompts,
                                                      const std::vector<int64_t>& pos, const std::vector<int64_t>& target,
                                                      int64_t k) {
     const size_t n = prompts.size();
@@ -375,7 +377,7 @@ std::vector<std::vector<LensEntry>> logit_lens_batch(const Model& m, const std::
     return out;
 }
 
-std::vector<DLAResult> direct_logit_attribution_batch(const Model& m, const std::vector<Tokens>& prompts,
+std::vector<DLAResult> direct_logit_attribution_batch(const TransformerModel& m, const std::vector<Tokens>& prompts,
                                                       const std::vector<int64_t>& pos, const std::vector<int64_t>& target,
                                                       const std::vector<int64_t>& other) {
     check_dla_model(m);
@@ -398,7 +400,7 @@ std::vector<DLAResult> direct_logit_attribution_batch(const Model& m, const std:
 
 // --- head pattern scores --------------------------------------------------------------
 
-HeadScores head_scores(const Model& m, int64_t seg, int64_t n_samples, uint64_t seed) {
+HeadScores head_scores(const TransformerModel& m, int64_t seg, int64_t n_samples, uint64_t seed) {
     const ModelConfig& cfg = m.cfg();
     if (cfg.learned_positions()) seg = std::min(seg, cfg.max_seq_len / 2);
     if (seg < 2) throw std::invalid_argument("segment length must be at least 2");
@@ -477,8 +479,8 @@ static void normalize_patch(PatchResult& r) {
     for (int64_t i = 0; i < r.effect.numel(); ++i) r.values.data[i] = r.effect.data[i] / r.gap();
 }
 
-static void check_patch_inputs(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
-                               int64_t other) {
+static void check_patch_inputs(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                               int64_t target, int64_t other) {
     if (clean.size() != corrupt.size())
         throw std::invalid_argument("clean and corrupted inputs must have the same length");
     check_pos(clean, pos);
@@ -494,11 +496,11 @@ static void check_patch_inputs(const Model& m, const Tokens& clean, const Tokens
 //   after the last layer's attention (nothing carries them to `pos`).
 // - A patch at layer i leaves layers 0..i-1 as in the corrupted run, so its pass starts at layer i
 //   from the cached corrupted residual stream.
-// - Passes run together as a job (model/jobs.h): the executor stacks their rows into batches (passes of
+// - Passes run together as a job (model/transformer/jobs.h): the executor stacks their rows into batches (passes of
 //   several layers share a batch, each joining at its own layer), so every linear layer is one large matrix
 //   multiply instead of one small one per pass.
 //   With a BLAS (Accelerate) larger multiplies run faster per row, and they go to the GPU where placement
-//   sends them (model/placement.h).
+//   sends them (model/transformer/placement.h).
 // - A residual-stream patch at position t recomputes only positions t..pos: earlier positions are
 //   as in the corrupted run at every layer, and attention reads their keys and values from it. A head
 //   patch likewise starts at the first position where the head's output differs between the runs.
@@ -516,15 +518,16 @@ struct PatchRuns {
 
 // The two patch inputs end at the predictor. Preserve every activation but unembed only
 // that position, with the same multiply shape for exact, attribution and mixed patching.
-float patch_metric(const Model& m, const Tokens& prefix, ActivationCache& cache, NameFilter filter, int64_t target,
-                   int64_t other) {
+float patch_metric(const TransformerModel& m, const Tokens& prefix, ActivationCache& cache, NameFilter filter,
+                   int64_t target, int64_t other) {
     return logit_metric(m.run_with_cache(prefix, cache, std::move(filter), nullptr, true), 0, target, other);
 }
 
 // The clean and corrupted runs, caching `clean_hooks` and `corrupt_hooks` (plus every layer's input
 // for the corrupted run).
-PatchRuns prepare_patch(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
-                        int64_t other, std::set<std::string> clean_hooks, std::set<std::string> corrupt_hooks) {
+PatchRuns prepare_patch(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                        int64_t target, int64_t other, std::set<std::string> clean_hooks,
+                        std::set<std::string> corrupt_hooks) {
     PatchRuns p;
     const Tokens c(clean.begin(), clean.begin() + pos + 1), x(corrupt.begin(), corrupt.begin() + pos + 1);
     for (int64_t i = 0; i < m.cfg().n_layers; ++i) corrupt_hooks.insert(lp(i) + "hook_resid_pre");
@@ -541,9 +544,9 @@ bool same_floats(std::span<const float> a, const float* b) { return std::memcmp(
 
 // Exact patching of every site, or with `selected` only those sites: the others are left NaN
 // (except positions after `pos`, whose effect is exactly 0 without running anything).
-PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site,
-                                 int64_t pos, int64_t target, int64_t other, const std::vector<Site>* selected,
-                                 const PatchRuns* runs = nullptr) {
+PatchResult exact_patch_residual(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt,
+                                 const std::string& site, int64_t pos, int64_t target, int64_t other,
+                                 const std::vector<Site>* selected, const PatchRuns* runs = nullptr) {
     static const std::vector<std::string> sites = {"resid_pre", "resid_mid", "resid_post", "attn_out", "mlp_out"};
     if (std::ranges::find(sites, site) == sites.end())
         throw std::invalid_argument(std::format("unknown patch site '{}'", site));
@@ -609,8 +612,9 @@ PatchResult exact_patch_residual(const Model& m, const Tokens& clean, const Toke
     return r;
 }
 
-PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
-                              int64_t other, const std::vector<Site>* selected, const PatchRuns* runs = nullptr) {
+PatchResult exact_patch_heads(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                              int64_t target, int64_t other, const std::vector<Site>* selected,
+                              const PatchRuns* runs = nullptr) {
     check_patch_inputs(m, clean, corrupt, pos, target, other);
     const int64_t L = m.cfg().n_layers, H = m.max_heads(), d = m.cfg().d_model, P = pos + 1;
     std::set<std::string> needed, corrupt_needed;
@@ -681,13 +685,13 @@ PatchResult exact_patch_heads(const Model& m, const Tokens& clean, const Tokens&
 
 }  // namespace
 
-PatchResult patch_residual(const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site,
-                           int64_t pos, int64_t target, int64_t other) {
+PatchResult patch_residual(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt,
+                           const std::string& site, int64_t pos, int64_t target, int64_t other) {
     return exact_patch_residual(m, clean, corrupt, site, pos, target, other, nullptr);
 }
 
-PatchResult patch_heads(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
-                        int64_t other) {
+PatchResult patch_heads(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                        int64_t target, int64_t other) {
     return exact_patch_heads(m, clean, corrupt, pos, target, other, nullptr);
 }
 
@@ -714,7 +718,7 @@ Tensor metric_dlogits(const Tensor& logits, int64_t pos, int64_t target, int64_t
 
 }  // namespace
 
-float metric_gradients(const Model& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other,
+float metric_gradients(const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target, int64_t other,
                        ActivationCache& grads, NameFilter filter, ActivationCache* acts) {
     check_pos(tokens, pos);
     check_token(m, target, "target");
@@ -743,7 +747,7 @@ struct AttributionRuns {
     ActivationCache grads;
 };
 
-AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+AttributionRuns prepare_attribution(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
                                     int64_t target, int64_t other, const std::set<std::string>& names, int64_t steps,
                                     std::set<std::string> clean_extra = {}, std::set<std::string> corrupt_extra = {}) {
     check_patch_inputs(m, clean, corrupt, pos, target, other);
@@ -840,7 +844,7 @@ AttributionRuns prepare_attribution(const Model& m, const Tokens& clean, const T
     return a;
 }
 
-std::set<std::string> residual_names(const Model& m, const std::string& site) {
+std::set<std::string> residual_names(const TransformerModel& m, const std::string& site) {
     static const std::vector<std::string> sites = {"resid_pre", "resid_mid", "resid_post", "attn_out", "mlp_out"};
     if (std::ranges::find(sites, site) == sites.end())
         throw std::invalid_argument(std::format("unknown patch site '{}'", site));
@@ -849,7 +853,7 @@ std::set<std::string> residual_names(const Model& m, const std::string& site) {
     return names;
 }
 
-std::set<std::string> head_names(const Model& m) {
+std::set<std::string> head_names(const TransformerModel& m) {
     std::set<std::string> names;
     for (int64_t i = 0; i < m.cfg().n_layers; ++i) names.insert(lp(i) + "attn.hook_z");
     return names;
@@ -857,15 +861,15 @@ std::set<std::string> head_names(const Model& m) {
 
 // What exact patching caches beyond the patched activations: every layer's input and attention's keys and values in
 // the corrupted run.
-std::set<std::string> exact_corrupt_extra(const Model& m) {
+std::set<std::string> exact_corrupt_extra(const TransformerModel& m) {
     std::set<std::string> names;
     for (int64_t i = 0; i < m.cfg().n_layers; ++i)
         names.insert({lp(i) + "hook_resid_pre", lp(i) + "attn.hook_k", lp(i) + "attn.hook_v"});
     return names;
 }
 
-PatchResult attribution_residual_result(const Model& m, const AttributionRuns& a, const std::string& site, int64_t pos,
-                                        int64_t T) {
+PatchResult attribution_residual_result(const TransformerModel& m, const AttributionRuns& a, const std::string& site,
+                                        int64_t pos, int64_t T) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model;
     PatchResult r = a.runs.result;
     r.effect = Tensor({L, T}, kNaN);
@@ -887,7 +891,7 @@ PatchResult attribution_residual_result(const Model& m, const AttributionRuns& a
     return r;
 }
 
-PatchResult attribution_heads_result(const Model& m, const AttributionRuns& a) {
+PatchResult attribution_heads_result(const TransformerModel& m, const AttributionRuns& a) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads();
     PatchResult r = a.runs.result;
     r.effect = Tensor({L, H}, kNaN);
@@ -913,7 +917,7 @@ PatchResult attribution_heads_result(const Model& m, const AttributionRuns& a) {
 
 }  // namespace
 
-PatchResult attribution_patch_residual(const Model& m, const Tokens& clean, const Tokens& corrupt,
+PatchResult attribution_patch_residual(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt,
                                        const std::string& site, int64_t pos, int64_t target, int64_t other,
                                        int64_t steps) {
     const std::set<std::string> names = residual_names(m, site);
@@ -921,7 +925,7 @@ PatchResult attribution_patch_residual(const Model& m, const Tokens& clean, cons
     return attribution_residual_result(m, a, site, pos, std::ssize(clean));
 }
 
-PatchResult attribution_patch_heads(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+PatchResult attribution_patch_heads(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
                                     int64_t target, int64_t other, int64_t steps) {
     const AttributionRuns a = prepare_attribution(m, clean, corrupt, pos, target, other, head_names(m), steps);
     return attribution_heads_result(m, a);
@@ -965,8 +969,9 @@ PatchResult merge_mixed(PatchResult atp, const PatchResult& exact, const std::ve
 
 // Mixed patching reuses the attribution's clean and corrupted runs for exact patching (they are the
 // same runs prepare_patch would do, so the exact values are the same bit for bit).
-PatchResult mixed_patch_residual(const Model& m, const Tokens& clean, const Tokens& corrupt, const std::string& site,
-                                 int64_t pos, int64_t target, int64_t other, int64_t verify, int64_t steps) {
+PatchResult mixed_patch_residual(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt,
+                                 const std::string& site, int64_t pos, int64_t target, int64_t other, int64_t verify,
+                                 int64_t steps) {
     const AttributionRuns a = prepare_attribution(m, clean, corrupt, pos, target, other, residual_names(m, site), steps,
                                                   {}, exact_corrupt_extra(m));
     PatchResult atp = attribution_residual_result(m, a, site, pos, std::ssize(clean));
@@ -975,8 +980,8 @@ PatchResult mixed_patch_residual(const Model& m, const Tokens& clean, const Toke
     return merge_mixed(std::move(atp), exact, sites);
 }
 
-PatchResult mixed_patch_heads(const Model& m, const Tokens& clean, const Tokens& corrupt, int64_t pos, int64_t target,
-                              int64_t other, int64_t verify, int64_t steps) {
+PatchResult mixed_patch_heads(const TransformerModel& m, const Tokens& clean, const Tokens& corrupt, int64_t pos,
+                              int64_t target, int64_t other, int64_t verify, int64_t steps) {
     const AttributionRuns a = prepare_attribution(m, clean, corrupt, pos, target, other, head_names(m), steps, {},
                                                   exact_corrupt_extra(m));
     PatchResult atp = attribution_heads_result(m, a);
@@ -991,7 +996,7 @@ PatchResult mixed_patch_heads(const Model& m, const Tokens& clean, const Tokens&
 // of at most the planner's ablation rows (detail::batch_rows), on the GPU when large enough, batches in parallel.
 // The batches depend only on the references, and the sums run in reference order, so the means are
 // the same for any thread count.
-HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64_t T) {
+HeadMeans head_means(const TransformerModel& m, const std::vector<Tokens>& reference, int64_t T) {
     if (reference.empty()) throw std::invalid_argument("mean ablation needs at least one reference sequence");
     const int64_t L = m.cfg().n_layers, R = std::ssize(reference);
     const bool per_position = std::ranges::all_of(reference, [T](const Tokens& r) { return std::ssize(r) == T; });
@@ -1031,7 +1036,7 @@ HeadMeans head_means(const Model& m, const std::vector<Tokens>& reference, int64
     return means;
 }
 
-Hooks ablate_head(const Model& m, int64_t layer, int64_t head, Ablation mode, const HeadMeans* means) {
+Hooks ablate_head(const TransformerModel& m, int64_t layer, int64_t head, Ablation mode, const HeadMeans* means) {
     if (layer < 0 || layer >= m.cfg().n_layers) throw std::out_of_range("layer index out of range");
     const int64_t Hl = m.layer_cfg(layer).n_heads, D = m.layer_cfg(layer).head_dim();
     if (head < 0 || head >= Hl) throw std::out_of_range("head index out of range");
@@ -1057,7 +1062,8 @@ Hooks ablate_head(const Model& m, int64_t layer, int64_t head, Ablation mode, co
 // i starts at layer i from the cached residual stream, passes starting at the same layer are
 // stacked into one batch, and the batches run in parallel. A head whose output already equals its
 // replacement at every position (zeros, or its mean) changes nothing: exactly 0, without a pass.
-Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const std::vector<Tokens>& reference) {
+Tensor head_ablation(const TransformerModel& m, const Tokens& tokens, Ablation mode,
+                     const std::vector<Tokens>& reference) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads(), T = std::ssize(tokens);
     const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
     if (T < 2) throw std::invalid_argument("loss needs at least two tokens");
@@ -1149,7 +1155,7 @@ Tensor head_ablation(const Model& m, const Tokens& tokens, Ablation mode, const 
 
 // --- weight-based circuits -------------------------------------------------------------------
 
-HeadWeights head_weights(const Model& m, int64_t layer, int64_t head) {
+HeadWeights head_weights(const TransformerModel& m, int64_t layer, int64_t head) {
     const ModelConfig& c = m.layer_cfg(layer);
     const int64_t H = c.n_heads, D = c.head_dim(), rep = H / c.kv_heads(), g = head / rep;
     if (head < 0 || head >= H) throw std::out_of_range("head index out of range");
@@ -1187,7 +1193,7 @@ int64_t circuits_run_bytes() { return detail::knob_int(detail::Knob::circuits_ru
 // fp16 inputs.
 
 // Multiply-adds of composition_gpu: the three compositions of every pair of layers.
-double composition_work(const Model& m) {
+double composition_work(const TransformerModel& m) {
     double work = 0;
     for (int64_t lb = 1; lb < m.cfg().n_layers; ++lb)
         for (int64_t la = 0; la < lb; ++la)
@@ -1196,7 +1202,7 @@ double composition_work(const Model& m) {
     return work;
 }
 // ... of ov_copying_gpu: per layer, W_U W_O, the tokens' logits and their values.
-double ov_copying_work(const Model& m, int64_t max_tokens) {
+double ov_copying_work(const TransformerModel& m, int64_t max_tokens) {
     const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size, n = std::min(V, max_tokens);
     double work = 0;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
@@ -1207,7 +1213,7 @@ double ov_copying_work(const Model& m, int64_t max_tokens) {
     return work;
 }
 // ... of ov_pair_copying_gpu: per pair of layers.
-double ov_pair_copying_work(const Model& m, int64_t max_tokens) {
+double ov_pair_copying_work(const TransformerModel& m, int64_t max_tokens) {
     const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size, n = std::min(V, max_tokens);
     double work = 0;
     for (int64_t lb = 0; lb < m.cfg().n_layers; ++lb) {
@@ -1246,7 +1252,7 @@ Tensor gram_factor(const Tensor& G) {
 // head, one multiply per pair of layers gives every head pair's block, and the GPU sums each block's
 // squares. With fp16 the factored weights go to the GPU as fp16 (its fast multiplies), the sums
 // staying float32.
-bool composition_gpu(detail::Gpu& gpu, const Model& m, const std::vector<std::pair<int64_t, int64_t>>& ids,
+bool composition_gpu(detail::Gpu& gpu, const TransformerModel& m, const std::vector<std::pair<int64_t, int64_t>>& ids,
                        const std::vector<HeadCache>& heads, Composition& c, bool fp16) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, N = std::ssize(ids);
     auto H = [&](int64_t l) { return m.layer_cfg(l).n_heads; };
@@ -1329,7 +1335,7 @@ bool composition_gpu(detail::Gpu& gpu, const Model& m, const std::vector<std::pa
 
 // The heads' Gram matrices are computed in parallel, then the pairs. Each pair's arithmetic is the
 // same as on one thread, so the scores don't depend on the thread count.
-Composition composition_scores(const Model& m) {
+Composition composition_scores(const TransformerModel& m) {
     std::vector<std::pair<int64_t, int64_t>> ids;  // (layer, head)
     Composition c;
     for (int64_t i = 0; i < m.cfg().n_layers; ++i)
@@ -1367,7 +1373,7 @@ Composition composition_scores(const Model& m) {
 
 // Each random pair draws from its own stream (seeded by seed and the pair's index), so the pairs run
 // in parallel and the result doesn't depend on the thread count.
-float composition_random_baseline(const Model& m, int64_t n_pairs, uint64_t seed) {
+float composition_random_baseline(const TransformerModel& m, int64_t n_pairs, uint64_t seed) {
     const int64_t d = m.cfg().d_model, D = m.cfg().head_dim();
     std::vector<double> score(n_pairs);
     parallel_for(n_pairs, [&](int64_t n) {
@@ -1399,12 +1405,12 @@ namespace {
 //   (X W_V(a)^T) (W_V(b) W_O(a))^T ... (U W_O(z))^T
 // which is the same product as X W_V(a)^T W_O(a)^T ... W_O(z)^T U^T, with far fewer operations.
 struct OvPaths {
-    const Model& m;
+    const TransformerModel& m;
     Tokens toks;  // the sampled tokens
     Tensor X;     // their embeddings (n, d)
     Tensor U;     // unembedding with the final norm's weight folded in (V, d)
 
-    OvPaths(const Model& model, int64_t max_tokens) : m(model) {
+    OvPaths(const TransformerModel& model, int64_t max_tokens) : m(model) {
         const ModelConfig& cfg = m.cfg();
         const int64_t V = cfg.vocab_size, d = cfg.d_model, n = std::min(V, max_tokens);
         toks.resize(n);
@@ -1451,7 +1457,7 @@ struct OvInputs {
     Tensor X;                   // the sampled tokens' embeddings (n, d)
     Tensor final_gamma;         // the final norm's scale, or empty
     std::vector<Tensor> gamma;  // each layer's ln1 scale (folded into W_V by head_weights), or empty
-    OvInputs(const Model& m, int64_t max_tokens) {
+    OvInputs(const TransformerModel& m, int64_t max_tokens) {
         const ModelConfig& cfg = m.cfg();
         const int64_t V = cfg.vocab_size, d = cfg.d_model, n = std::min(V, max_tokens);
         toks.resize(n);
@@ -1476,7 +1482,7 @@ struct OvInputs {
         return out;
     }
     // Layer l's W_O transposed, (H D, d), with the final norm's scale on each column.
-    Tensor wo_t(const Model& m, int64_t l) const {
+    Tensor wo_t(const TransformerModel& m, int64_t l) const {
         const Tensor O = m.weight(lp(l) + "attn.o_proj.weight").to_tensor();  // (d, H D)
         const int64_t d = O.shape[0], HD = O.shape[1];
         Tensor out({HD, d});
@@ -1493,7 +1499,7 @@ using Mat = detail::Gpu::Batch::Mat;
 // likewise, then each head's logits (n, V) and their largest entries. With fp16 every multiply takes
 // fp16 inputs: the products that feed another multiply are converted on the GPU, which reports a
 // value too large (Overflow).
-bool ov_copying_gpu(detail::Gpu& gpu, const Model& m, int64_t max_tokens, Tensor& out, bool fp16) {
+bool ov_copying_gpu(detail::Gpu& gpu, const TransformerModel& m, int64_t max_tokens, Tensor& out, bool fp16) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, V = m.cfg().vocab_size, H = m.max_heads();
     const int64_t n = std::min(V, max_tokens);
     int64_t max_hd = 0, max_kv = 0;
@@ -1562,7 +1568,7 @@ bool ov_copying_gpu(detail::Gpu& gpu, const Model& m, int64_t max_tokens, Tensor
 
 // ov_pair_copying_scores on the GPU: a group per (reader layer, writer layer), each recomputing what
 // it needs, so groups share no scratch. fp16 as in ov_copying_gpu.
-bool ov_pair_copying_gpu(detail::Gpu& gpu, const Model& m, int64_t max_tokens,
+bool ov_pair_copying_gpu(detail::Gpu& gpu, const TransformerModel& m, int64_t max_tokens,
                          const std::vector<std::pair<int64_t, int64_t>>& ids, Tensor& out, bool fp16) {
     const int64_t L = m.cfg().n_layers, d = m.cfg().d_model, V = m.cfg().vocab_size, N = std::ssize(ids);
     const int64_t n = std::min(V, max_tokens);
@@ -1658,7 +1664,8 @@ bool ov_pair_copying_gpu(detail::Gpu& gpu, const Model& m, int64_t max_tokens,
 
 }  // namespace
 
-float ov_path_copying(const Model& m, const std::vector<std::pair<int64_t, int64_t>>& path, int64_t max_tokens) {
+float ov_path_copying(const TransformerModel& m, const std::vector<std::pair<int64_t, int64_t>>& path,
+                      int64_t max_tokens) {
     if (path.empty()) throw std::invalid_argument("OV path needs at least one head");
     for (size_t i = 1; i < path.size(); ++i)
         if (path[i].first <= path[i - 1].first)
@@ -1671,7 +1678,7 @@ float ov_path_copying(const Model& m, const std::vector<std::pair<int64_t, int64
     return ov.hits(A, ov.finish(w.back()));
 }
 
-Tensor ov_copying_scores(const Model& m, int64_t max_tokens) {
+Tensor ov_copying_scores(const TransformerModel& m, int64_t max_tokens) {
     const int64_t L = m.cfg().n_layers, H = m.max_heads();
     try {
         Tensor out({L, H}, kNaN);
@@ -1695,7 +1702,7 @@ Tensor ov_copying_scores(const Model& m, int64_t max_tokens) {
     return out;
 }
 
-Tensor ov_pair_copying_scores(const Model& m, int64_t max_tokens) {
+Tensor ov_pair_copying_scores(const TransformerModel& m, int64_t max_tokens) {
     std::vector<std::pair<int64_t, int64_t>> ids;
     for (int64_t i = 0; i < m.cfg().n_layers; ++i)
         for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) ids.emplace_back(i, h);
@@ -1729,7 +1736,7 @@ Tensor ov_pair_copying_scores(const Model& m, int64_t max_tokens) {
     return out;
 }
 
-Tensor positional_qk(const Model& m, int64_t layer, int64_t head, int64_t T) {
+Tensor positional_qk(const TransformerModel& m, int64_t layer, int64_t head, int64_t T) {
     if (!m.cfg().learned_positions()) throw std::runtime_error("positional QK needs learned positional embeddings");
     if (T > m.cfg().max_seq_len) throw std::out_of_range("T exceeds max_seq_len");
     const HeadWeights w = head_weights(m, layer, head);

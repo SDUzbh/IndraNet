@@ -47,12 +47,18 @@ TOKENS = [5, 9, 13, 2, 7, 5, 9, 13, 2]
 CORRUPT = [5, 9, 40, 2, 7, 5, 9, 13, 2]
 
 
+def test_model_exports(tfi):
+    assert {"TransformerModel", "SparseModel"} <= set(tfi.__all__)
+    assert tfi.TransformerModel is not tfi.SparseModel
+    assert not hasattr(tfi, "Model")
+
+
 @pytest.mark.parametrize("kw", [dict(), dict(norm="layernorm", positional="learned", mlp="mlp", bias=True),
                                 dict(n_kv_heads=2, qk_norm=True, layer_overrides={1: {"n_heads": 2}})],
                          ids=["llama", "gpt2", "mixed"])
 def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
     model, path = exported(tmp_path, **kw)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     assert m.n_layers == 2 and m.vocab_size == V and m.d_model == 32
     assert m.layer_heads == [4, 2 if "layer_overrides" in kw else 4]
     assert sorted(m.hook_names()) == sorted(model.hook_names())
@@ -86,7 +92,7 @@ def test_forward_and_cache_match_pytorch(tfi, tmp_path, kw):
 
 def test_hooks(tfi, tmp_path):
     model, path = exported(tmp_path)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     _, cache = m.run_with_cache(TOKENS)
 
     def zero_head(z, name):  # in place
@@ -173,7 +179,7 @@ def test_hooks(tfi, tmp_path):
 
 def test_analyses(tfi, tmp_path):
     model, path = exported(tmp_path)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     logits = m.forward(TOKENS)
     T = len(TOKENS)
 
@@ -243,7 +249,7 @@ def test_analyses(tfi, tmp_path):
 def test_vocab_tokenizer_and_settings(tfi, tmp_path):
     vocab = [chr(ord("a") + i % 26) + (str(i // 26) if i >= 26 else "") for i in range(V)]
     _, path = exported(tmp_path, vocab=vocab)
-    m = tfi.Model.load(str(path), fp16=True)
+    m = tfi.TransformerModel.load(str(path), fp16=True)
     assert m.fp16 and not m.has_tokenizer and m.vocab == vocab
     assert m.tokenize("abc") == [0, 1, 2] and m.token_str(2) == "c"
     meta = tfi.read_metadata(str(path))
@@ -295,7 +301,7 @@ def test_settings(tfi):
 def test_releases_the_gil(tfi, tmp_path):
     """Two threads run the engine at once and get the same answers as one after the other."""
     _, path = exported(tmp_path, d_model=64, n_layers=4, max_seq_len=512)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     seq = list(np.random.default_rng(0).integers(0, V, 256))
     want = m.forward(seq)
     out = [None, None]
@@ -320,7 +326,7 @@ def test_generate_matches_pytorch(tfi, tmp_path, kw):
     """Greedy generation with the KV cache = PyTorch's argmax over a full forward pass at every step, and
     indranet's own generate (its KV cache)."""
     model, path = exported(tmp_path, **kw)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     got = tfi.generate(m, TOKENS, max_new_tokens=12)
     seq = list(TOKENS)
     with torch.no_grad():
@@ -333,7 +339,7 @@ def test_generate_matches_pytorch(tfi, tmp_path, kw):
 
 def test_kv_cache(tfi, tmp_path):
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     seq = TOKENS + [3, 8, 1]
     want, acts = m.run_with_cache(seq)
     cache = tfi.KVCache()
@@ -366,8 +372,8 @@ def test_kv_cache(tfi, tmp_path):
 def test_batch_hook_names(tfi, tmp_path):
     _, path = exported(tmp_path, n_layers=3)
     _, small = exported(tmp_path, name="small", n_layers=1)
-    m = tfi.Model.load(str(path))
-    other = tfi.Model.load(str(small))
+    m = tfi.TransformerModel.load(str(path))
+    other = tfi.TransformerModel.load(str(small))
     prompts = [[1, 2], [3], [4, 5]]
     name = "blocks.2.hook_resid_post"
     hooks = [{}, None, {name: lambda a, n: a * 0}]
@@ -383,7 +389,7 @@ def test_batch_hook_names(tfi, tmp_path):
 
 def test_run_batch(tfi, tmp_path):
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, [3, 8, 1], CORRUPT + [4, 4], [6]]
     names = ["blocks.0.attn.hook_k", "blocks.1.hook_resid_post"]
     want = [m.run_with_cache(p, names=names) for p in prompts]
@@ -438,7 +444,7 @@ def test_run_batch(tfi, tmp_path):
 def test_kv_cache_clamped(tfi, tmp_path):
     """An fp16 cache counts the keys and values it cut off at fp16's limit; generate warns about them."""
     _, path = exported(tmp_path)
-    m16, m32 = tfi.Model.load(str(path), fp16=True), tfi.Model.load(str(path))
+    m16, m32 = tfi.TransformerModel.load(str(path), fp16=True), tfi.TransformerModel.load(str(path))
 
     def huge(a, name):
         return a * 1e6
@@ -459,7 +465,7 @@ def test_kv_cache_clamped(tfi, tmp_path):
 def test_prompt_cache(tfi, tmp_path):
     """A PromptCache: the next turn reuses the earlier text and gives a fresh call's tokens; editing hooks refused."""
     _, path = exported(tmp_path)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     pc = tfi.PromptCache()
     out1 = tfi.generate(m, TOKENS, max_new_tokens=6, prompt_cache=pc)
     assert pc.reused == 0 and pc.tokens == list(TOKENS) + out1[:-1] and len(pc) == len(pc.tokens)
@@ -478,7 +484,7 @@ def test_prompt_cache(tfi, tmp_path):
 def test_generate_options(tfi, tmp_path):
     vocab = [chr(ord("a") + i % 26) + (str(i // 26) if i >= 26 else "") for i in range(V)]
     _, path = exported(tmp_path, vocab=vocab)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     assert m.eos_tokens == []
     greedy = tfi.generate(m, TOKENS, max_new_tokens=10)
     assert len(greedy) == 10
@@ -549,7 +555,7 @@ def test_generate_trace_and_captures(tfi, tmp_path):
     """generate(trace=True): per new token its probability (= the full pass's), top tokens, logit lens, DLA
     adding up to its logit, and each head's most attended positions; captures read without editing."""
     model, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     new, steps = tfi.generate(m, TOKENS, max_new_tokens=4, trace=True, trace_top_k=3, trace_attention=2)
     assert new == tfi.generate(m, TOKENS, max_new_tokens=4) and len(steps) == 4
     seq = list(TOKENS)
@@ -580,14 +586,14 @@ def test_generate_trace_and_captures(tfi, tmp_path):
     np.testing.assert_array_equal(got["blocks.0.hook_mlp_out"], acts["blocks.0.hook_mlp_out"])
     with pytest.raises(ValueError, match="post-norm"):
         _, post = exported(tmp_path, name="post", norm_position="post", norm="layernorm")
-        tfi.generate(tfi.Model.load(str(post)), TOKENS, max_new_tokens=2, trace=True)
+        tfi.generate(tfi.TransformerModel.load(str(post)), TOKENS, max_new_tokens=2, trace=True)
 
 
 def test_attention_masks(tfi, tmp_path):
     """Intervention.mask = a numpy hook zeroing the same pattern entries: one prompt, run_batch with a mask per prompt
     (a list of hook dicts), generate_batch."""
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, [3, 8, 1, 5, 2, 9], CORRUPT + [4, 4]]
     name = "blocks.1.attn.hook_pattern"
 
@@ -643,7 +649,7 @@ def test_attention_masks(tfi, tmp_path):
 def test_run_batch_patterns(tfi, tmp_path):
     """run_batch with hook_pattern in names: each prompt's chosen rows of its pattern = run_with_cache's, masks too."""
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, [3, 8, 1, 5, 2, 9], [6]]
     names = ["blocks.0.attn.hook_pattern", "blocks.1.attn.hook_pattern", "blocks.1.hook_resid_post"]
     hooks = [{"blocks.0.attn.hook_pattern": tfi.Intervention.mask([(2, len(TOKENS), 0, 2)])}, None, None]
@@ -664,7 +670,7 @@ def test_run_batch_patterns(tfi, tmp_path):
 def test_run_batch_suffixes(tfi, tmp_path):
     """prefill + run_batch(prefix=): each suffix's results = its whole prompt's, its own hooks too; the batch kept."""
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prefixes = [TOKENS, [3, 8, 1, 5, 2]]
     pc = m.prefill(prefixes)
     assert len(pc) == 2 and pc.lengths == [len(TOKENS), 5]
@@ -693,7 +699,7 @@ def test_intervention_positions(tfi, tmp_path):
     """Intervention(positions=): the sequence positions a pass runs; in generate_batch a prompt position steers the
     prompt's pass only (= a function editing passes of more than one row); in forward = rows."""
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     v = np.linspace(-1, 1, m.d_model).astype(np.float32)
     name = "blocks.0.hook_resid_post"
     e = tfi.Intervention("add", v, positions=[1, 4])
@@ -720,7 +726,7 @@ def test_generate_batch(tfi, tmp_path):
     """generate_batch: sequence i = generate() with seed + i; hooks per sequence or for all; captures see each
     sequence's own rows; traces per sequence."""
     model, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, [3, 8, 1], [7] * 6]
     assert tfi.generate_batch(m, prompts, max_new_tokens=5) == [tfi.generate(m, p, max_new_tokens=5) for p in prompts]
     sampled = tfi.generate_batch(m, prompts, max_new_tokens=5, temperature=1.0, seed=4)
@@ -751,11 +757,11 @@ def test_generate_speculative(tfi, tmp_path):
     """speculate=K: greedy output = plain greedy whoever proposes (prompt lookup, another model, the model
     itself), with hooks and the trace too; stats counts the steps; sampling keeps the model's distribution."""
     _, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     torch.manual_seed(1)
     other_path = tmp_path / "draft.safetensors"
     export_model(DecoderLM(tiny(d_model=16, n_layers=1)).eval(), other_path)
-    draft = tfi.Model.load(str(other_path))
+    draft = tfi.TransformerModel.load(str(other_path))
     plain = tfi.generate(m, TOKENS, max_new_tokens=12)
     for k in (1, 4):
         for d in (None, draft, m):
@@ -829,7 +835,7 @@ def test_jacobian_lens(tfi, tmp_path):
     from indranet.export import residual_jacobians
 
     model, path = exported(tmp_path, n_layers=3)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, CORRUPT, [1, 2, 3, 4], TOKENS[:8]]  # the third has no valid position
     ref = [residual_jacobians(model, torch.tensor(t), 3) for t in (prompts[0], prompts[1], prompts[3])]
     want = [torch.stack([r[layer] for r in ref]).mean(0).numpy() for layer in range(2)]
@@ -883,7 +889,7 @@ def test_jacobian_lens(tfi, tmp_path):
     with torch.no_grad():
         model.embed.weight[50] = float("nan")
     export_model(model, tmp_path / "nan.safetensors")
-    bad = tfi.Model.load(str(tmp_path / "nan.safetensors"))
+    bad = tfi.TransformerModel.load(str(tmp_path / "nan.safetensors"))
     with pytest.warns(RuntimeWarning, match="NaN or an infinity: 1$"):
         left = tfi.fit_jacobian_lens(bad, [TOKENS, [50] * 9, CORRUPT], skip_first=3)
     assert left.n_prompts == 2 and np.isfinite(left.jacobian(0)).all()
@@ -900,7 +906,7 @@ def test_sparse_training_export_and_feature_edit(tfi, tmp_path, kind, dtype):
     from indranet.sparse import SAE, Transcoder, activation_batches
 
     torch_model, path = exported(tmp_path, n_kv_heads=2)
-    m = tfi.Model.load(str(path))
+    m = tfi.TransformerModel.load(str(path))
     prompts = [TOKENS, CORRUPT[:5], CORRUPT]
     learner = (SAE(32, 48, 5, hook="blocks.0.hook_resid_mid") if kind == "sae"
                else Transcoder(32, 48, 5, layer=0))
@@ -952,7 +958,7 @@ def test_sparse_tie_breaking_and_attention_layout(tfi, tmp_path):
     from indranet.sparse import SAE, activation_batches
 
     reference, path = exported(tmp_path, n_kv_heads=2)
-    native = tfi.Model.load(str(path))
+    native = tfi.TransformerModel.load(str(path))
     for hook, d in [("attn.hook_k", 16), ("attn.hook_z", 32)]:
         s = SAE(d, 8, 3, hook="blocks.0." + hook)
         for rows in ("all", "last"):

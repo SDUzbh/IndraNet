@@ -96,7 +96,7 @@ class _SparseMap(nn.Module):
 
     def fit(self, model, prompts, *, batch_size: int = 1024, prompt_batch_size: int = 8,
             rows: str = "all", **options):
-        """Train for one pass over token sequences with a frozen DecoderLM or tfi.Model."""
+        """Train for one pass over token sequences with a frozen DecoderLM or tfi.TransformerModel."""
         from .buffer import activation_batches
         from .training import fit_batches
         batches = activation_batches(model, prompts, self, batch_size=batch_size,

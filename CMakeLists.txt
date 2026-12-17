@@ -40,11 +40,11 @@ option(TFI_CHECK_LAYERS "Also link each layer of the library on its own, to chec
 
 set(TFI_SOURCES)
 foreach(layer ${TFI_LAYERS})
-  file(GLOB tfi_layer_sources CONFIGURE_DEPENDS src/${layer}/*.cpp)
+  file(GLOB tfi_layer_sources CONFIGURE_DEPENDS src/${layer}/*.cpp src/${layer}/*/*.cpp)
   set(tfi_sources_${layer} ${tfi_layer_sources})
   list(APPEND TFI_SOURCES ${tfi_layer_sources})
 endforeach()
-file(GLOB tfi_stray CONFIGURE_DEPENDS src/*.cpp src/*/*.cpp)
+file(GLOB tfi_stray CONFIGURE_DEPENDS src/*.cpp src/*/*.cpp src/*/*/*.cpp)
 list(REMOVE_ITEM tfi_stray ${TFI_SOURCES})
 if(tfi_stray)
   message(FATAL_ERROR "Sources outside the library's layers (TFI_LAYERS): ${tfi_stray}")
@@ -56,7 +56,7 @@ if(TFI_PYTHON OR SKBUILD)
   set_target_properties(tfi PROPERTIES POSITION_INDEPENDENT_CODE ON)  # linked into a shared module
 endif()
 target_include_directories(tfi PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
-target_include_directories(tfi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)  # internal headers: "model/ops.h", ...
+target_include_directories(tfi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)  # internal headers: "model/transformer/ops.h", ...
 target_compile_options(tfi PRIVATE -Wall -Wextra)
 find_package(Threads REQUIRED)
 target_link_libraries(tfi PUBLIC Threads::Threads)

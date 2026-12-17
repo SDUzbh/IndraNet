@@ -1,4 +1,4 @@
-#include "model/planner.h"
+#include "model/transformer/planner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6,9 +6,9 @@
 
 #include "backend/backend.h"
 #include "core/gemm.h"
-#include "model/placement.h"
+#include "model/transformer/placement.h"
 #include "support/settings.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 namespace tfi::detail {
 
@@ -22,7 +22,7 @@ int64_t rows_setting(Knob k) { return gemm_prefers_batches() ? knob_int(k) : 1; 
 // Attribution patching's gradient runs (steps sequences of P rows), tuned on an M5 Pro: aim for 8 batches running in
 // parallel, at most patching.gradient_batch_rows rows each, and at least the rows of a batch that goes to the GPU
 // (min_gradient_batch_rows).
-int64_t gradient_batch_rows(const Model& m, int64_t steps, int64_t P) {
+int64_t gradient_batch_rows(const TransformerModel& m, int64_t steps, int64_t P) {
     if (g_head_batch_rows) return g_head_batch_rows.load();
     const int64_t min_rows = min_gradient_batch_rows(m);
     const int64_t most = knob_int(Knob::gradient_batch_rows);
@@ -104,7 +104,7 @@ std::vector<PlanBatch> make_shared_batches(std::vector<std::vector<int64_t>> ite
     return batches;
 }
 
-double gpu_work(const Model& m, const std::vector<PlanBatch>& batches) {
+double gpu_work(const TransformerModel& m, const std::vector<PlanBatch>& batches) {
     const int64_t rows = gpu_rows(m, m.weight_format() == WeightFormat::fp16);
     double rows_x_layers = 0;
     for (const PlanBatch& b : batches)
@@ -113,8 +113,9 @@ double gpu_work(const Model& m, const std::vector<PlanBatch>& batches) {
 }
 
 namespace {
-// Whether a job's batches take items of several layers (Model::run_rows lets them join at their own layer): patching,
-// whose layers often hold too few sites to fill a batch (short prompts, chosen sites). Ablation's layers fill theirs.
+// Whether a job's batches take items of several layers (TransformerModel::run_rows lets them join at their own layer):
+// patching, whose layers often hold too few sites to fill a batch (short prompts, chosen sites). Ablation's layers fill
+// theirs.
 bool shares_layers(JobKind kind) { return kind != JobKind::ablation && g_share_layers; }
 }  // namespace
 
@@ -127,14 +128,16 @@ std::vector<PlanBatch> make_job_batches(JobKind kind, std::vector<std::vector<in
                                : make_batches(std::move(items_per_layer), rows, batch_rows(kind));
 }
 
-Plan plan_job(const Model& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer, const ItemRows& rows) {
+Plan plan_job(const TransformerModel& m, JobKind kind, std::vector<std::vector<int64_t>> items_per_layer,
+              const ItemRows& rows) {
     Plan p;
     p.batches = make_job_batches(kind, std::move(items_per_layer), rows);
     p.gpu = gpu_for_work(m, gpu_work(m, p.batches));
     return p;
 }
 
-void plan_together(const Model& m, const std::vector<std::pair<JobKind, std::vector<std::vector<int64_t>>>>& jobs,
+void plan_together(const TransformerModel& m,
+                   const std::vector<std::pair<JobKind, std::vector<std::vector<int64_t>>>>& jobs,
                    const std::vector<ItemRows>& rows) {
     double work = 0;
     for (size_t j = 0; j < jobs.size(); ++j)
@@ -142,7 +145,7 @@ void plan_together(const Model& m, const std::vector<std::pair<JobKind, std::vec
     if (work >= gpu_min_work()) m.gpu();
 }
 
-GradientPlan plan_gradient_steps(const Model& m, int64_t steps, int64_t P) {
+GradientPlan plan_gradient_steps(const TransformerModel& m, int64_t steps, int64_t P) {
     GradientPlan g;
     std::vector<int64_t> all(static_cast<size_t>(steps));
     for (int64_t k = 0; k < steps; ++k) all[static_cast<size_t>(k)] = k;
@@ -157,9 +160,9 @@ GradientPlan plan_gradient_steps(const Model& m, int64_t steps, int64_t P) {
     return g;
 }
 
-Gpu* plan_work(const Model& m, double work) { return gpu_for_work(m, work); }
+Gpu* plan_work(const TransformerModel& m, double work) { return gpu_for_work(m, work); }
 
-std::vector<int64_t> plan_prompts(const Model& m, const std::vector<int64_t>& lengths, int64_t max_rows,
+std::vector<int64_t> plan_prompts(const TransformerModel& m, const std::vector<int64_t>& lengths, int64_t max_rows,
                                   bool all_logits) {
     if (max_rows <= 0) {
         max_rows = knob_int(Knob::batch_max_rows);

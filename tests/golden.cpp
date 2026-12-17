@@ -16,7 +16,7 @@
 #include "tfi/analysis.h"
 #include "tfi/jlens.h"
 #include "tfi/json.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 #include "tfi/safetensors.h"
 
 using namespace tfi;
@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
     const float tol = argc > 3 ? std::strtof(argv[3], nullptr) : 1e-4f;
     try {
         const bool fp16 = argc > 4 && std::string(argv[4]) == "fp16";
-        const Model model = Model::load(argv[1], fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+        const TransformerModel model = TransformerModel::load(argv[1], fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
         const SafeTensors ref = load_safetensors(argv[2]);
         const IntTensor& tok = ref.int_tensors.at("tokens");
         ActivationCache cache;

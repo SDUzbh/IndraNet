@@ -22,7 +22,7 @@
 #include "tfi/generate.h"
 #include "tfi/jlens.h"
 #include "tfi/json.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 #include "tfi/safetensors.h"
 #include "tfi/settings.h"
 #include "tfi/tokenizer.h"
@@ -231,7 +231,7 @@ Tokens parse_tokens(const std::string& s) {
     return t;
 }
 
-Tokens repeat_random(const Model& m, int64_t len, uint64_t seed) {
+Tokens repeat_random(const TransformerModel& m, int64_t len, uint64_t seed) {
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int64_t> dist(0, m.cfg().vocab_size - 1);
     Tokens t(2 * len);
@@ -239,7 +239,7 @@ Tokens repeat_random(const Model& m, int64_t len, uint64_t seed) {
     return t;
 }
 
-Tokens input_tokens(const Args& a, const Model& m, const std::string& key = "tokens") {
+Tokens input_tokens(const Args& a, const TransformerModel& m, const std::string& key = "tokens") {
     const std::string text_key = key == "tokens" ? "text" : key + "-text";
     if (a.has(text_key)) return m.tokenize(a.get(text_key), !a.has("no-special-tokens"));
     if (a.has(key)) return parse_tokens(a.get(key));
@@ -250,19 +250,19 @@ Tokens input_tokens(const Args& a, const Model& m, const std::string& key = "tok
 }
 
 // A token named on the command line: its text when the model has a vocabulary, otherwise an id.
-int64_t parse_token(const Model& m, const std::string& s) {
+int64_t parse_token(const TransformerModel& m, const std::string& s) {
     const auto& v = m.vocab();
     for (size_t i = 0; i < v.size(); ++i)
         if (v[i] == s) return static_cast<int64_t>(i);
     return std::stoll(s);
 }
 
-int64_t token_opt(const Args& a, const Model& m, const std::string& key, int64_t def) {
+int64_t token_opt(const Args& a, const TransformerModel& m, const std::string& key, int64_t def) {
     return a.has(key) ? parse_token(m, a.get(key)) : def;
 }
 
 // For display: 'text' when the model has a vocabulary, the id otherwise.
-std::string tok(const Model& m, int64_t id) {
+std::string tok(const TransformerModel& m, int64_t id) {
     return m.vocab().empty() ? std::to_string(id) : std::format("'{}'", m.token_str(id));
 }
 
@@ -300,13 +300,13 @@ void print_matrix(const Tensor& t, const std::vector<std::string>& rows, const s
     }
 }
 
-std::vector<std::string> layer_labels(const Model& m) {
+std::vector<std::string> layer_labels(const TransformerModel& m) {
     std::vector<std::string> l;
     for (int64_t i = 0; i < m.cfg().n_layers; ++i) l.push_back(std::format("L{}", i));
     return l;
 }
 
-std::vector<std::string> head_labels(const Model& m) {
+std::vector<std::string> head_labels(const TransformerModel& m) {
     std::vector<std::string> l;
     for (int64_t h = 0; h < m.max_heads(); ++h) l.push_back(std::format("H{}", h));
     return l;
@@ -396,7 +396,7 @@ int cmd_tokenize(const Args& a) {
     return 0;
 }
 
-int cmd_info(const Args&, const Model& m) {
+int cmd_info(const Args&, const TransformerModel& m) {
     const ModelConfig& c = m.cfg();
     std::printf("parameters    %lld\n", static_cast<long long>(m.num_parameters()));
     std::printf("weights       %s, %.2f GB in memory\n", m.weight_format() == WeightFormat::fp16 ? "fp16" : "float32",
@@ -438,7 +438,7 @@ int cmd_info(const Args&, const Model& m) {
     return 0;
 }
 
-int cmd_run(const Args& a, const Model& m) {
+int cmd_run(const Args& a, const TransformerModel& m) {
     const Tokens t = input_tokens(a, m);
     const Tensor logits = m.forward(t);
     const int64_t k = a.get_int("top", 3);
@@ -456,7 +456,7 @@ int cmd_run(const Args& a, const Model& m) {
     return 0;
 }
 
-int cmd_lens(const Args& a, const Model& m) {
+int cmd_lens(const Args& a, const TransformerModel& m) {
     const Tokens t = input_tokens(a, m);
     const int64_t pos = resolve_pos(a, t);
     const int64_t target = token_opt(a, m, "target", pos + 1 < (int64_t)t.size() ? t[pos + 1] : -1);
@@ -489,7 +489,7 @@ std::string duration(double s) {
 }
 
 // jlens-fit's prompts: the lines of --text-file, or with --chunk its text in pieces; or --random ones.
-std::vector<Tokens> jlens_prompts(const Args& a, const Model& m, int64_t max_len) {
+std::vector<Tokens> jlens_prompts(const Args& a, const TransformerModel& m, int64_t max_len) {
     if (a.has("text-file") == a.has("random")) throw std::invalid_argument("give --text-file F or --random N");
     const int64_t most = a.get_int("prompts", -1);
     const bool special = !a.has("no-special-tokens");
@@ -524,7 +524,7 @@ std::vector<Tokens> jlens_prompts(const Args& a, const Model& m, int64_t max_len
     return prompts;
 }
 
-int cmd_jlens_fit(const Args& a, const Model& m) {
+int cmd_jlens_fit(const Args& a, const TransformerModel& m) {
     const std::string out = a.require("out");
     JacobianLensOptions o;
     o.max_len = a.get_int("max-len", o.max_len);
@@ -572,7 +572,7 @@ int cmd_jlens_fit(const Args& a, const Model& m) {
     return 0;
 }
 
-int cmd_dla(const Args& a, const Model& m) {
+int cmd_dla(const Args& a, const TransformerModel& m) {
     const Tokens t = input_tokens(a, m);
     const int64_t pos = resolve_pos(a, t);
     const int64_t target = parse_token(m, a.require("target")), other = token_opt(a, m, "other", -1);
@@ -595,7 +595,7 @@ int cmd_dla(const Args& a, const Model& m) {
     return 0;
 }
 
-int cmd_heads(const Args& a, const Model& m) {
+int cmd_heads(const Args& a, const TransformerModel& m) {
     const int64_t seg = a.get_int("seg", 24);
     const HeadScores s = head_scores(m, seg, a.get_int("samples", 8), a.get_int("seed", 0));
     const auto rows = layer_labels(m), cols = head_labels(m);
@@ -618,7 +618,7 @@ int cmd_heads(const Args& a, const Model& m) {
     return 0;
 }
 
-int cmd_patch(const Args& a, const Model& m) {
+int cmd_patch(const Args& a, const TransformerModel& m) {
     const Tokens clean = input_tokens(a, m, "clean"), corrupt = input_tokens(a, m, "corrupt");
     const int64_t pos = resolve_pos(a, clean);
     const int64_t target = parse_token(m, a.require("target")), other = token_opt(a, m, "other", -1);
@@ -735,7 +735,7 @@ int cmd_patch(const Args& a, const Model& m) {
     return 0;
 }
 
-int cmd_attn(const Args& a, const Model& m) {
+int cmd_attn(const Args& a, const TransformerModel& m) {
     const Tokens t = input_tokens(a, m);
     const int64_t T = std::ssize(t), layer = a.get_int("layer", 0);
     if (layer < 0 || layer >= m.cfg().n_layers) throw std::invalid_argument("--layer is out of range");
@@ -766,7 +766,7 @@ int cmd_attn(const Args& a, const Model& m) {
 }
 
 // Reference sequences for mean ablation, from any mix of the --reference* options.
-std::vector<Tokens> reference_tokens(const Args& a, const Model& m, int64_t T) {
+std::vector<Tokens> reference_tokens(const Args& a, const TransformerModel& m, int64_t T) {
     std::vector<Tokens> refs;
     auto split = [](const std::string& s) {
         std::vector<std::string> parts;
@@ -802,7 +802,7 @@ std::vector<Tokens> reference_tokens(const Args& a, const Model& m, int64_t T) {
     return refs;
 }
 
-int cmd_ablate(const Args& a, const Model& m) {
+int cmd_ablate(const Args& a, const TransformerModel& m) {
     const Tokens t = input_tokens(a, m);
     const std::string mode = a.get("mode", "mean");
     if (mode != "mean" && mode != "zero") throw std::invalid_argument("--mode must be mean or zero");
@@ -829,7 +829,7 @@ int cmd_ablate(const Args& a, const Model& m) {
     return 0;
 }
 
-int cmd_circuits(const Args& a, const Model& m) {
+int cmd_circuits(const Args& a, const TransformerModel& m) {
     const int64_t top = a.get_int("top", 10);
     const Composition c = composition_scores(m);
     const float base = composition_random_baseline(m);
@@ -894,11 +894,11 @@ std::string pad(std::string s, size_t width) {
 }
 
 // Ids [0, n) of both vocabularies whose text differs (a draft model's tokenizer against the model's).
-int64_t vocabulary_differences(const Model& m, const Model& d) {
+int64_t vocabulary_differences(const TransformerModel& m, const TransformerModel& d) {
     const int64_t n = std::min(m.cfg().vocab_size, d.cfg().vocab_size);
     if (m.has_tokenizer() != d.has_tokenizer() || m.vocab().empty() != d.vocab().empty()) return n;
     if (!m.has_tokenizer() && m.vocab().empty()) return 0;  // plain ids
-    auto text = [](const Model& x, int64_t id) {
+    auto text = [](const TransformerModel& x, int64_t id) {
         try {
             return x.decode({id});
         } catch (const std::exception&) {
@@ -910,7 +910,7 @@ int64_t vocabulary_differences(const Model& m, const Model& d) {
     return diff;
 }
 
-int cmd_generate(const Args& a, const Model& m) {
+int cmd_generate(const Args& a, const TransformerModel& m) {
     const Tokens prompt = input_tokens(a, m);
     GenerateOptions o;
     o.max_new_tokens = a.get_int("max-new", 64);
@@ -920,7 +920,7 @@ int cmd_generate(const Args& a, const Model& m) {
     o.seed = static_cast<uint64_t>(a.get_int("seed", 0));
     if (a.has("stop")) o.stop_tokens = parse_tokens(a.get("stop"));
     o.stop_at_eos = !a.has("no-eos");
-    std::optional<Model> draft;
+    std::optional<TransformerModel> draft;
     SpeculativeStats stats;
     if (a.has("draft") && !a.has("speculate")) throw std::invalid_argument("--draft needs --speculate K");
     if (a.has("speculate")) {
@@ -929,7 +929,7 @@ int cmd_generate(const Args& a, const Model& m) {
         o.speculative.ngram = a.get_int("ngram", 3);
         o.speculative.stats = &stats;
         if (a.has("draft")) {
-            draft.emplace(Model::load(a.get("draft"), m.weight_format()));
+            draft.emplace(TransformerModel::load(a.get("draft"), m.weight_format()));
             o.speculative.draft = &*draft;
             if (const int64_t diff = vocabulary_differences(m, *draft))
                 std::fprintf(
@@ -1045,7 +1045,7 @@ int main(int argc, char** argv) {
         if (a.has("fp16") && a.has("fp32")) throw std::invalid_argument("give --fp16 or --fp32, not both");
         const bool fp16 = a.has("fp16");
         if (a.command == "tokenize") return cmd_tokenize(a);
-        const Model m = Model::load(a.model, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+        const TransformerModel m = TransformerModel::load(a.model, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
         if (fp16) {
             const std::vector<std::string> kept = m.fp32_weights();
             if (!kept.empty()) {
@@ -1058,7 +1058,7 @@ int main(int argc, char** argv) {
                 std::printf("note: --fp16: weights are stored in fp16, so values can differ from float32 weights by "
                             "about 1e-3 relative\n");
         }
-        static const std::map<std::string, int (*)(const Args&, const Model&)> commands = {
+        static const std::map<std::string, int (*)(const Args&, const TransformerModel&)> commands = {
             {"info", cmd_info},   {"run", cmd_run},           {"lens", cmd_lens},     {"dla", cmd_dla},
             {"jlens-fit", cmd_jlens_fit},
             {"heads", cmd_heads}, {"patch", cmd_patch},       {"ablate", cmd_ablate}, {"circuits", cmd_circuits},

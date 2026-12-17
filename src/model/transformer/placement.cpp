@@ -1,4 +1,4 @@
-#include "model/placement.h"
+#include "model/transformer/placement.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6,10 +6,10 @@
 
 #include "backend/backend.h"
 #include "backend/device.h"
-#include "model/ops.h"
+#include "model/transformer/ops.h"
 #include "support/settings.h"
 #include "tfi/device.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 namespace tfi::detail {
 
@@ -43,9 +43,9 @@ void set_gpu_min_work(double multiply_adds) {
     else reset_knob(Knob::gpu_min_work);
 }
 
-double block_weights(const Model& m) { return m.block_weight_count(); }
+double block_weights(const TransformerModel& m) { return m.block_weight_count(); }
 
-double block_weights_per_layer(const Model& m) {
+double block_weights_per_layer(const TransformerModel& m) {
     return block_weights(m) / static_cast<double>(std::max<int64_t>(1, m.cfg().n_layers));
 }
 
@@ -67,10 +67,10 @@ namespace {
 // The device setting allows the GPU, and a GPU backend was built (without one, every pass runs on the CPU).
 bool may_use_gpu() { return use_gpu() && Gpu::any_built(); }
 // Whether the model's batched and single passes multiply on the GPU with fp16 inputs (fp16 weights).
-bool fp16_passes(const Model& m) { return m.weight_format() == WeightFormat::fp16; }
+bool fp16_passes(const TransformerModel& m) { return m.weight_format() == WeightFormat::fp16; }
 }  // namespace
 
-int64_t gpu_rows(const Model& m, bool fp16) {
+int64_t gpu_rows(const TransformerModel& m, bool fp16) {
     const int64_t most = gpu_min_rows();  // 1 in GPU-only mode
     const double per_layer = block_weights_per_layer(m);
     if (most <= 1 || per_layer <= 0) return most;
@@ -78,12 +78,12 @@ int64_t gpu_rows(const Model& m, bool fp16) {
     return std::clamp<int64_t>(static_cast<int64_t>(std::min(rows, 1e18)), 1, most);
 }
 
-Gpu* gpu_for_work(const Model& m, double work) {
+Gpu* gpu_for_work(const TransformerModel& m, double work) {
     if (!may_use_gpu() || work <= 0 || (!m.has_gpu() && work < gpu_min_work())) return nullptr;
     return m.gpu();
 }
 
-Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T) {
+Gpu* single_pass_gpu(const TransformerModel& m, int64_t layer, int64_t T) {
     if (!may_use_gpu()) return nullptr;
     // placement.gpu_start: a large model's passes are judged as if the GPU had started, which their first such pass
     // then does.
@@ -94,7 +94,7 @@ Gpu* single_pass_gpu(const Model& m, int64_t layer, int64_t T) {
     return on ? m.gpu() : nullptr;
 }
 
-Gpu* cached_pass_gpu(const Model& m, int64_t rows, bool fresh) {
+Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh) {
     if (!g_gpu_resident.load() || !may_use_gpu() || !gpu_attention_fits(m, 0)) return nullptr;
     if (fresh) return single_pass_gpu(m, 0, rows);
     if (gpu_only() || rows >= gpu_rows(m, fp16_passes(m)) || block_weights(m) >= knob(Knob::decode_weights))
@@ -102,17 +102,17 @@ Gpu* cached_pass_gpu(const Model& m, int64_t rows, bool fresh) {
     return nullptr;
 }
 
-bool gpu_attention_fits(const Model& m, int64_t layer) {
+bool gpu_attention_fits(const TransformerModel& m, int64_t layer) {
     for (int64_t l = layer; l < m.cfg().n_layers; ++l)
         if (m.layer_cfg(l).head_dim() > Gpu::kMaxHeadDim) return false;
     return true;
 }
 
-bool linear_on_gpu(const Model& m, const RowBatch* batch, const Tensor& x) {
+bool linear_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& x) {
     return batch && batch->gpu && x.size(-1) && x.numel() / x.size(-1) >= gpu_rows(m, batch->fp16);
 }
 
-bool unembed_on_gpu(const Model& m, const RowBatch* batch, const Tensor& normed) {
+bool unembed_on_gpu(const TransformerModel& m, const RowBatch* batch, const Tensor& normed) {
     if (!batch || !batch->gpu || !normed.size(-1)) return false;
     if (batch->whole || gpu_only()) return true;
     const int64_t rows = normed.numel() / normed.size(-1);
@@ -120,7 +120,7 @@ bool unembed_on_gpu(const Model& m, const RowBatch* batch, const Tensor& normed)
 }
 
 // A single pass (batch.whole) comes here only if single_pass_on_gpu chose the GPU for it.
-bool blocks_on_gpu(const Model& m, const RowBatch& batch, int64_t R) {
+bool blocks_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t R) {
     return g_gpu_resident.load() && batch.gpu && (batch.whole || batch.fused || R >= gpu_rows(m, batch.fp16));
 }
 
@@ -128,31 +128,31 @@ bool blocks_on_gpu(const Model& m, const RowBatch& batch, int64_t R) {
 // overlap, so its attention runs on the GPU too, if the kernels take every layer's head size (GPU-only mode has no
 // CPU to fall back on: the GPU says why it can't). So does a pass reading a KV cache on the GPU (forward_cached
 // checks the head sizes).
-bool batch_attention_on_gpu(const Model& m, const RowBatch& batch, int64_t layer) {
+bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, int64_t layer) {
     return gpu_only() || batch.fused || ((g_gpu_attention.load() || batch.whole) && gpu_attention_fits(m, layer));
 }
 
-bool gradient_attention_on_gpu(const Model& m, Gpu& gpu) {
+bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {
     bool accelerated = g_attn_tiled.load();
     for (int64_t l = 0; accelerated && l < m.cfg().n_layers; ++l)
         accelerated = gpu_attention_backward_accelerated(gpu, m.layer_cfg(l).head_dim());
     return gpu_only() || ((g_gpu_attention.load() || accelerated) && gpu_attention_fits(m, 0));
 }
 
-bool gradients_go_to_gpu(const Model& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }
+bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }
 
-bool gradient_runs_use_gpu(const Model& m, int64_t rows) {
+bool gradient_runs_use_gpu(const TransformerModel& m, int64_t rows) {
     if (!may_use_gpu()) return false;
     if (m.has_gpu()) return rows >= gpu_rows(m, false);
     return 3.0 * static_cast<double>(rows * m.cfg().n_layers) * block_weights_per_layer(m) >= gpu_min_work();
 }
 
-Gpu* pull_back_gpu(const Model& m, int64_t rows) {
+Gpu* pull_back_gpu(const TransformerModel& m, int64_t rows) {
     if (rows < gpu_rows(m, false) || (!gpu_only() && !gpu_attention_fits(m, 0))) return nullptr;
     return gpu_for_work(m, static_cast<double>(rows) * block_weights(m));
 }
 
-int64_t min_gradient_batch_rows(const Model& m) { return std::max<int64_t>(1, gpu_rows(m, false) / 4); }
+int64_t min_gradient_batch_rows(const TransformerModel& m) { return std::max<int64_t>(1, gpu_rows(m, false) / 4); }
 
 
 }  // namespace tfi::detail

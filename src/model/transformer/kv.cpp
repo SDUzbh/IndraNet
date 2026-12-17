@@ -1,4 +1,4 @@
-#include "model/kv.h"
+#include "model/transformer/kv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6,9 +6,9 @@
 #include <format>
 #include <string_view>
 
-#include "model/execution.h"
-#include "model/model_impl.h"
-#include "model/placement.h"
+#include "model/transformer/execution.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/placement.h"
 #include "support/half.h"
 #include "support/settings.h"
 
@@ -100,7 +100,7 @@ void KVCache::invalidate(int64_t pos, int64_t layer) {
     valid_ = pos;
 }
 
-void KVCache::shapes(const Model& m) {
+void KVCache::shapes(const TransformerModel& m) {
     if (!k_.empty()) return;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
         const ModelConfig& c = m.layer_cfg(l);
@@ -251,7 +251,7 @@ void KVCache::prefix_refs(std::vector<detail::LayerKV>& layers) const {
     for (int64_t l = 0; l < std::ssize(k_) && len_; ++l) layers.push_back({ref(l, false), ref(l, true)});
 }
 
-void Model::check_cache(const KVCache& cache) const {
+void TransformerModel::check_cache(const KVCache& cache) const {
     const int64_t L = cfg_.n_layers;
     if (cache.len_) {  // the cache must be this model's: a tensor per layer, each with the layer's heads
         bool ok = std::ssize(cache.k_) == L;
@@ -288,7 +288,8 @@ void LayerKV::check_fp32(int64_t heads, int64_t width) const {
         throw std::invalid_argument("forward_rows: prefix keys / values must be float32 (Hkv, T, D) for every layer");
 }
 
-std::shared_ptr<GpuKV> Forward::allocate(const Model& m, std::vector<int64_t> starts, bool half, int64_t first) {
+std::shared_ptr<GpuKV> Forward::allocate(const TransformerModel& m, std::vector<int64_t> starts, bool half,
+                                         int64_t first) {
     auto device = std::make_shared<GpuKV>();
     device->gpu = m.gpu_.gpu;
     device->half = half;
@@ -302,7 +303,7 @@ std::shared_ptr<GpuKV> Forward::allocate(const Model& m, std::vector<int64_t> st
     return device;
 }
 
-std::shared_ptr<GpuKV> Forward::observed(const Model& m, std::span<const LayerKV> prefix, int64_t first) {
+std::shared_ptr<GpuKV> Forward::observed(const TransformerModel& m, std::span<const LayerKV> prefix, int64_t first) {
     const int64_t T = prefix[first].k.T;
     for (int64_t l = first; l < m.cfg().n_layers; ++l) {
         const auto& c = m.layer_cfg(l);

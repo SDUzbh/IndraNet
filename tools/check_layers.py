@@ -2,11 +2,11 @@
 """Check that every #include in the library respects its layers (docs/architecture.md).
 
 The layers and what each may use come from CMakeLists.txt (TFI_LAYERS, tfi_deps_<layer>). A file in src/<layer>/
-may include headers of its own layer and of the layers it depends on: internal ones ("model/ops.h", or a header
+may include headers of its own layer and of the layers it depends on: internal ones ("model/transformer/ops.h", or a header
 next to it) and public ones (include/tfi/*.h, each owned by the layer that implements it, PUBLIC_OWNER below).
 Public headers are held to the same rule. A GPU API's headers (Metal, CUDA, ...) may be included only by a
 backend's own folder, src/backend/<name>/, so that nothing else depends on one GPU API. The analyses (src/analysis/)
-run their passes through the job executor (model/jobs.h) and name no row batch or row pass (EXECUTION). Prints each
+run their passes through the job executor (model/transformer/jobs.h) and name no row batch or row pass (EXECUTION). Prints each
 line that breaks a rule; exits 1 if any does.
 Run from the repository root (ctest does): python3 tools/check_layers.py
 """
@@ -25,11 +25,11 @@ PUBLIC_OWNER = {
     "weight.h": "core",
     "config.h": "core",
     "safetensors.h": "core",
-    "model.h": "model",
+    "transformer.h": "model",
+    "sparse.h": "model",
     "batch.h": "model",
     "analysis.h": "analysis",
     "jlens.h": "analysis",
-    "sparse.h": "analysis",
     "generate.h": "generation",
     "runtime.h": "generation",
 }
@@ -43,7 +43,7 @@ GPU_API = re.compile(r"\s*#\s*(?:include|import)\s+<(Metal|MetalKit|MetalPerform
 # else asks at runtime (detail::Gpu::create, Gpu::any_built, detail::gemm_prefers_batches).
 PLATFORM_MACRO = re.compile(r"\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(TFI_USE_ACCELERATE|TFI_WITH_METAL)\b")
 
-# How a job's passes run: the analyses describe their passes to the job executor (model/jobs.h), which builds the
+# How a job's passes run: the analyses describe their passes to the job executor (model/transformer/jobs.h), which builds the
 # row batches, places them and runs them. So src/analysis/ names none of these (outside comments).
 EXECUTION = re.compile(r"\b(RowBatch|forward_rows|forward_rows_final|gradients_rows|run_rows|plan_job|plan_work)\b")
 
@@ -65,8 +65,8 @@ def layer_of(include: str, here: pathlib.Path, layers):
     first = include.split("/")[0]
     if first in layers:
         return first
-    if "/" not in include and here.parent.name in layers:  # a header next to the including file
-        return here.parent.name
+    if "/" not in include and here.parts[0] == "src" and here.parts[1] in layers:
+        return here.parts[1]  # a header next to the including file, also in a nested directory
     return "?"
 
 
@@ -92,7 +92,7 @@ def main() -> int:
         for n, line in enumerate(path.read_text().splitlines(), 1):
             ex = EXECUTION.search(line.split("//")[0]) if in_analysis else None
             if ex:
-                print(f"{rel}:{n}: names {ex.group(1)}: analyses run their passes through model/jobs.h")
+                print(f"{rel}:{n}: names {ex.group(1)}: analyses run their passes through model/transformer/jobs.h")
                 bad += 1
                 continue
             if GPU_API.match(line) and not in_backend:
@@ -107,7 +107,7 @@ def main() -> int:
             m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
             if not m:
                 continue
-            target = layer_of(m.group(1), path, layers)
+            target = layer_of(m.group(1), rel, layers)
             if target == "?":
                 print(f"{rel}:{n}: {m.group(1)} belongs to no layer")
                 bad += 1

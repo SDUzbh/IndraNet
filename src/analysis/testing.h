@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-#include "model/planner.h"  // set_patch_batch_rows: rows per batched pass of patching and ablation
+#include "model/transformer/planner.h"  // set_patch_batch_rows: rows per batched pass of patching and ablation
 
 namespace tfi::detail {
 

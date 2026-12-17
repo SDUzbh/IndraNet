@@ -21,7 +21,7 @@ void test_rope_scaling() {
     });
     const detail::RopeTable plain = detail::rope_table(tiny()), dyn = detail::rope_table(c);
     CHECK(dyn.inv_freq == plain.inv_freq && dyn.factor == 1.f && dyn.max_len == 10);  // plain RoPE up to its limit
-    const Model m = random_model(c, 7);
+    const TransformerModel m = random_model(c, 7);
     ActivationCache cache;
     CHECK(m.run_with_cache(seq(10, 1), cache).shape == (Shape{10, 50}));
     CHECK_THROWS(m.run_with_cache(seq(11, 1), cache));
@@ -142,7 +142,7 @@ void test_bias_parts() {
     CHECK_THROWS(Biases::from_json(json::parse("1")));
 
     const ModelConfig qkv = tiny([](ModelConfig& c) { c.bias = Biases::from_json(json::parse(R"(["qkv"])")); });
-    const Model m = random_model(qkv, 3);
+    const TransformerModel m = random_model(qkv, 3);
     CHECK(m.weights().contains("blocks.0.attn.k_proj.bias") && !m.weights().contains("blocks.0.attn.o_proj.bias") &&
           !m.weights().contains("blocks.0.mlp.up.bias"));
     // q, k and v biases change the output (they are used), and match the computation spelled out
@@ -152,20 +152,20 @@ void test_bias_parts() {
     for (auto& [name, w] : zeroed)
         if (name.find("_proj.bias") != std::string::npos) std::ranges::fill(w.data, 0.f);
     const Tokens t = seq(9, 4);
-    CHECK(max_abs_diff(Model(qkv, zeroed).forward(t), m.forward(t)) > 1e-3f);
+    CHECK(max_abs_diff(TransformerModel(qkv, zeroed).forward(t), m.forward(t)) > 1e-3f);
     // a bias the config doesn't name: refused, whichever part it belongs to
     for (const char* extra : {"blocks.0.attn.o_proj.bias", "blocks.1.mlp.down.bias"}) {
         auto more = w;
         more[extra] = Tensor({16}, std::vector<float>(16, 0.f));
-        CHECK_THROWS(Model(qkv, more));
+        CHECK_THROWS(TransformerModel(qkv, more));
     }
     auto fewer = w;
     fewer.erase("blocks.1.attn.v_proj.bias");
-    CHECK_THROWS(Model(qkv, fewer));
+    CHECK_THROWS(TransformerModel(qkv, fewer));
     // a layer's own setting decides for that layer
     const ModelConfig per_layer =
         tiny([](ModelConfig& c) { c.layer_overrides[1] = json::parse(R"({"bias": ["o"]})"); });
-    const Model pl = random_model(per_layer, 5);
+    const TransformerModel pl = random_model(per_layer, 5);
     CHECK(pl.weights().contains("blocks.1.attn.o_proj.bias") && !pl.weights().contains("blocks.0.attn.o_proj.bias"));
 }
 
@@ -269,7 +269,7 @@ void test_tokenizer_parts() {
 
 void test_weight_shapes_checked() {
     for (const auto& [name, cfg] : configs()) {
-        const Model m = random_model(cfg, 1);
+        const TransformerModel m = random_model(cfg, 1);
         std::map<std::string, Tensor> w;
         for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
         bool all = true;
@@ -281,7 +281,7 @@ void test_weight_shapes_checked() {
             t = Tensor(s, std::vector<float>(t.data.begin(), t.data.begin() + shape_numel(s)));
             bool threw = false;
             try {
-                Model bad(cfg, shorter);
+                TransformerModel bad(cfg, shorter);
             } catch (const std::runtime_error&) { threw = true; }
             if (!threw)
                 std::printf("     %s: accepted %s with shape %s\n", name.c_str(), e.first.c_str(),
@@ -291,7 +291,7 @@ void test_weight_shapes_checked() {
             missing.erase(e.first);
             threw = false;
             try {
-                Model bad(cfg, missing);
+                TransformerModel bad(cfg, missing);
             } catch (const std::runtime_error&) { threw = true; }
             if (!threw) std::printf("     %s: accepted a model without %s\n", name.c_str(), e.first.c_str());
             all &= threw;
@@ -313,12 +313,12 @@ void test_d_mlp_zero_is_default() {
         const ModelConfig layer =
             ModelConfig::from_json(base + R"(, "d_mlp": 24, "layer_overrides": {"1": {"d_mlp": 0}}})");
         CHECK(layer.d_mlp && *layer.d_mlp == 24 && !layer.layer_config(1).d_mlp);
-        const Model source = random_model(tiny([mlp](ModelConfig& c) { c.mlp = mlp; }), 3);  // default width
+        const TransformerModel source = random_model(tiny([mlp](ModelConfig& c) { c.mlp = mlp; }), 3);  // default width
         std::map<std::string, Tensor> w;
         for (const auto& [name, weight] : source.weights()) w[name] = weight.to_tensor();
         bool loads = true;
         try {
-            const Model m(zero, w);
+            const TransformerModel m(zero, w);
             CHECK(same_values(m.forward(seq(6, 4)), source.forward(seq(6, 4))));
         } catch (const std::exception& e) {
             loads = false;
@@ -441,7 +441,7 @@ void test_cpu_attention_blocked() {
         }),
     };
     for (const ModelConfig& c : cfgs) {
-        const Model m = random_model(c, 61);
+        const TransformerModel m = random_model(c, 61);
         const Tokens t = seq(300, 5);
         int64_t calls = 0;
         Hooks whole;  // reading hook_pattern: the whole-pattern path
@@ -454,7 +454,7 @@ void test_cpu_attention_blocked() {
 
 // A temperature whose reciprocal overflows a float: the largest logit alone, the lowest id among equal ones.
 void test_tiny_temperature() {
-    const Model m = random_model(tiny(), 42), other = random_model(tiny(), 43);
+    const TransformerModel m = random_model(tiny(), 42), other = random_model(tiny(), 43);
     const Tokens prompt = {5, 9, 13, 5, 9, 13, 5, 9};
     const std::vector<float> logits = {1.f, 3.f, 2.f, 3.f};
     GenerateOptions o;
@@ -471,7 +471,7 @@ void test_tiny_temperature() {
             o.speculative.draft_tokens = 0;
             CHECK(generate(m, prompt, o) == greedy);
             o.speculative.draft_tokens = 3;
-            for (const Model* d : {static_cast<const Model*>(nullptr), &other}) {
+            for (const TransformerModel* d : {static_cast<const TransformerModel*>(nullptr), &other}) {
                 o.speculative.draft = d;
                 CHECK(generate(m, prompt, o) == greedy);
             }
@@ -700,8 +700,8 @@ void test_numeric_messages() {
     CHECK(c.runs == 7 && c.fell_back == 3 && (c - HalfCounts{5, 1}).runs == 2);
 }
 
-// The planner's batches (model/planner.h): one layer's items each, or (make_shared_batches) the next layers' items
-// filling a batch while they fit, each item's layer kept, most expensive first; every item exactly once.
+// The planner's batches (model/transformer/planner.h): one layer's items each, or (make_shared_batches) the next
+// layers' items filling a batch while they fit, each item's layer kept, most expensive first; every item exactly once.
 void test_planner_batches() {
     const std::vector<std::vector<int64_t>> items = {{2, 0, 1}, {}, {0, 3}, {1}};  // 4 layers
     const detail::ItemRows rows = [](int64_t, int64_t item) { return item + 1; };

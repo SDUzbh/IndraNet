@@ -65,7 +65,7 @@ class Gpu {
     // linear(x, W, b) on the GPU: x (..., k), W (n, k). A float32 W is copied to the GPU the first
     // time it is used; a half-precision W (WeightFormat::fp16) is used where it is, without a copy.
     // Weights are identified by their address, so a Gpu must only see weights that outlive it and
-    // never change (Model::gpu() keeps one per model). Thread-safe.
+    // never change (TransformerModel::gpu() keeps one per model). Thread-safe.
     // With fp16, x and W go in half precision (accumulation and output stay fp32): the multiply runs
     // several times faster, with relative errors around 1e-3. An x or a float32 W with a value outside
     // fp16's range (|v| > 65504) is multiplied in fp32 instead. Without fp16, x stays fp32; a
@@ -98,7 +98,7 @@ class Gpu {
 };
 
 // Operations on GPU-resident fp32 buffers ("slots"), recorded and then run as one GPU submission:
-// how Model::forward_rows keeps a batched pass's residual stream on the GPU, with one round trip per
+// how TransformerModel::forward_rows keeps a batched pass's residual stream on the GPU, with one round trip per
 // layer (q, k, v come back for attention on the CPU, z goes in). Slots are numbered by the caller;
 // the CPU reads and writes them through data() between runs. One per thread; the Gpu must outlive
 // it. Weights are cached as in Gpu::linear.
@@ -117,7 +117,7 @@ class Gpu::Seq {
 
     // Record operations; sizes are checked against the slots when run() encodes them.
     void linear(int x, int y, int64_t rows, const Weight& W, const Weight* b);  // y = x W^T (+ b)
-    // Over rows of w.numel() values: (x - mean) / sqrt(var + eps) * w (+ b), as Model::norm.
+    // Over rows of w.numel() values: (x - mean) / sqrt(var + eps) * w (+ b), as TransformerModel::norm.
     // Without `layernorm` (rmsnorm), mean is 0 and b must be null.
     void norm(int x, int y, int64_t rows, const Tensor& w, const Tensor* b, bool layernorm, float eps);
     void activate(int x, int64_t n, GpuAct act);        // in place
@@ -162,7 +162,7 @@ class Gpu::Seq {
     // pass), which with scale 1 rotates back.
     void rope(int x, int y, int64_t rows, int64_t heads, int64_t D, int64_t rot, int inv_freq, int meta,
               bool inverse = false, float scale = 1.f);
-    // Causal attention of every row's query, as Model::attend: z (rows, H D) from q (rows, H D) and
+    // Causal attention of every row's query, as TransformerModel::attend: z (rows, H D) from q (rows, H D) and
     // k, v (rows, Hkv D). meta has 4 uint32 per row: its position, its segment's start position, its
     // segment's first row and its segment's number of rows. Keys and values before the segment's start come from pk, pv
     // (Hkv, Tp, D), the rest from the segment's own rows. Scores are scaled, then softcapped (cap > 0), then ALiBi'd
@@ -202,13 +202,13 @@ class Gpu::Seq {
     // (with no lse, blocks or fp16 products: float32, one row at a time).
     void attention_mask(int q, int k, int v, int z, int pk, int pv, int meta, int slopes, const AttnShape& shape,
                         int kbase, std::vector<uint32_t> items, std::vector<uint32_t> spans);
-    // attention()'s weights for chosen (row, head) pairs, as Model::attend's hook_pattern rows: items holds 4 per pair
-    // (row, head, columns, where in `out` the row goes); its weights over keys 0 .. columns - 1 (those the row doesn't
-    // see 0) go to out. Float32, from q and k as attention() reads them.
+    // attention()'s weights for chosen (row, head) pairs, as TransformerModel::attend's hook_pattern rows: items holds
+    // 4 per pair (row, head, columns, where in `out` the row goes); its weights over keys 0 .. columns - 1 (those the
+    // row doesn't see 0) go to out. Float32, from q and k as attention() reads them.
     void attention_rows(int q, int k, int pk, int meta, int slopes, const AttnShape& shape, int kbase, int out,
                         std::vector<uint32_t> items);
     // One whole sequence (shape.rows rows at positions 0..rows-1, Tp = 0): the attention pattern P
-    // (H, rows, rows) from q, k and attention()'s lse, as Model::attend's hook_pattern; and z = P v.
+    // (H, rows, rows) from q, k and attention()'s lse, as TransformerModel::attend's hook_pattern; and z = P v.
     void attention_pattern(int q, int k, int lse, int slopes, int P, const AttnShape& shape);
     void attention_apply(int P, int v, int z, const AttnShape& shape);
     // The backward pass of attention_apply from such a pattern P (a hook may have edited it), as grad.cpp's

@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "tfi/analysis.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 #include "tfi/weight.h"
 
 namespace tfi {
@@ -36,9 +36,9 @@ struct JacobianLens {
     // J_l h for each row of h (rows, d_model).
     Tensor transport(int64_t layer, const Tensor& h) const;
     // Row `token` of W_U J_l: the direction at `layer` that raises this token's logit (its J-lens vector), (d_model).
-    Tensor token_vector(const Model& model, int64_t layer, int64_t token) const;
+    Tensor token_vector(const TransformerModel& model, int64_t layer, int64_t token) const;
     // Throws std::invalid_argument unless the lens fits the model (width, layers).
-    void check(const Model& model) const;
+    void check(const TransformerModel& model) const;
     // The prompt-weighted mean of lenses fitted on different prompts (same layers).
     static JacobianLens merge(const std::vector<JacobianLens>& lenses);
 };
@@ -69,21 +69,22 @@ struct JacobianLensOptions {
 // Fit a lens on prompts. Prompts with no valid position (at most skip_first + 1 tokens), or whose Jacobian isn't
 // finite, are left out (JacobianLensReport); throws std::invalid_argument if all are. Costs about d_model
 // backward passes per prompt: use a GPU.
-JacobianLens fit_jacobian_lens(const Model& model, const std::vector<Tokens>& prompts,
+JacobianLens fit_jacobian_lens(const TransformerModel& model, const std::vector<Tokens>& prompts,
                                const JacobianLensOptions& options = {});
 
 // Only some tokens' J-lens vectors, without fitting the whole lens: (layers, tokens, d_model), rows of W_U J_l, at
 // one backward pass per token and prompt. Of `options`, checkpoint is not used.
-Tensor jacobian_token_vectors(const Model& model, const std::vector<Tokens>& prompts,
+Tensor jacobian_token_vectors(const TransformerModel& model, const std::vector<Tokens>& prompts,
                               const std::vector<int64_t>& token_ids, const JacobianLensOptions& options = {});
 
 // The lens at position `pos`: each fitted layer's residual stream carried by J_l and decoded, then the model's own
 // output (the last block's stage). Entries as logit_lens's; stages are named "L<block>".
-std::vector<LensEntry> jacobian_lens(const Model& model, const JacobianLens& lens, const Tokens& tokens, int64_t pos,
-                                     int64_t target = -1, int64_t k = 5);
+std::vector<LensEntry> jacobian_lens(const TransformerModel& model, const JacobianLens& lens, const Tokens& tokens,
+                                     int64_t pos, int64_t target = -1, int64_t k = 5);
 // The hook points jacobian_lens reads, and the same from activations already taken, row `row` of each.
-std::vector<std::string> jacobian_lens_hook_points(const Model& model, const JacobianLens& lens);
-std::vector<LensEntry> jacobian_lens_from(const Model& model, const JacobianLens& lens, const ActivationCache& cache,
-                                          int64_t row, int64_t target = -1, int64_t k = 5);
+std::vector<std::string> jacobian_lens_hook_points(const TransformerModel& model, const JacobianLens& lens);
+std::vector<LensEntry> jacobian_lens_from(const TransformerModel& model, const JacobianLens& lens,
+                                          const ActivationCache& cache, int64_t row, int64_t target = -1,
+                                          int64_t k = 5);
 
 }  // namespace tfi

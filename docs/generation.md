@@ -67,7 +67,7 @@ This example uses the [tiny checkpoint](api.md#example-checkpoint).
 ```python
 import tfi
 
-model = tfi.Model.load("tiny.safetensors")
+model = tfi.TransformerModel.load("tiny.safetensors")
 cache = tfi.PromptCache()
 history = [5, 17, 3, 5, 17]
 reply = tfi.generate(model, history, max_new_tokens=3, prompt_cache=cache)
@@ -157,7 +157,7 @@ This example uses the [tiny checkpoint](api.md#example-checkpoint).
 #include "tfi/runtime.h"
 
 int main() {
-    tfi::Model model = tfi::Model::load("tiny.safetensors");
+    tfi::TransformerModel model = tfi::TransformerModel::load("tiny.safetensors");
     tfi::GenerateOptions options;
     options.max_new_tokens = 5;
     options.speculative.draft_tokens = 2;

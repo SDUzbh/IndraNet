@@ -4,9 +4,9 @@
 
 The engine, tfi, is one library built from layers. Each layer may use only the layers below it.
 The command line (`tools/indra.cpp`) and the Python bindings (`python/tfi/_tfi.cpp`) are thin
-drivers over the public API in `include/tfi/`. `Model::load` reads a safetensors file with
+drivers over the public API in `include/tfi/`. `TransformerModel::load` reads a safetensors file with
 the model config in its metadata, written by `indranet.export` or the Hugging Face converter
-(`python/indranet_hf`). C++ callers can also construct a `Model` from a config and a map of tensors.
+(`python/indranet_hf`). C++ callers can also construct a `TransformerModel` from a config and a map of tensors.
 
 ## Layers
 
@@ -16,21 +16,28 @@ the model config in its metadata, written by `indranet.export` or the Hugging Fa
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
-| model | `src/model/` | Model math and named hooks (`model.cpp`), forward requests and row mapping (`execution.cpp`), KV storage (`kv.cpp`), backward math (`grad.cpp`), GPU lowering (`gpu_lowering.cpp`), prompt and analysis adapters (`batch.cpp`, `jobs.cpp`), planning and placement | backend, core, text, support |
-| analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits, sparse autoencoders and transcoders | model and below |
+| model | `src/model/` | Transformer inference and gradients (`transformer/`), sparse autoencoders and transcoders (`sparse/`) | backend, core, text, support |
+| analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
 `PUBLIC_OWNER` in [check_layers.py](../tools/check_layers.py) assigns each
 public header to a layer. For example, `device.h` belongs to support because
 it declares `set_num_threads`. The backend implements its `set_device` function.
-Internal headers live next to their sources and are included by path (`"model/ops.h"`). Those
+Internal headers live next to their sources and are included by path (`"model/transformer/ops.h"`). Those
 paths are never part of the public API.
 
-[Sparse models](sparse.md) train in `python/indranet/sparse/` on rows captured
-from either transformer implementation. The analysis layer loads their
-standalone weights and computes features and output deltas. Callers apply
-deltas through the model's existing intervention API. The transformer
-remains independent of the sparse model and its training code.
+### Model implementations
+
+- [TransformerModel](../include/tfi/transformer.h) consumes tokens or residual rows.
+  [transformer/](../src/model/transformer/) owns the blocks and hooks, row execution,
+  KV storage, batch planning, placement, gradients and GPU lowering.
+- [SparseModel](../include/tfi/sparse.h) consumes activation rows.
+  [sparse/](../src/model/sparse/) loads a trained SAE or transcoder, selects features
+  and computes reconstructions or feature deltas. Callers can apply a delta through
+  a transformer hook. [Training](sparse.md) stays in `python/indranet/sparse/`.
+
+Both implementations use the core tensor and safetensors APIs. Neither depends on
+the other. The directories share the model layer's build target and dependency rules.
 
 ## How the layers are checked
 
@@ -47,14 +54,14 @@ python3 tools/check_layers.py
 cmake -S . -B build-layers -DTFI_CHECK_LAYERS=ON -DTFI_BUILD_TOOLS=OFF && cmake --build build-layers
 ```
 
-Put new `.cpp` files directly in their layer's directory so CMake and make pick them up.
-CMake rejects stray `.cpp` files in `src/` or an unregistered immediate subdirectory.
+Make and CMake pick up `.cpp` files in a layer's directory and one directory below it.
+CMake rejects sources at those depths outside the registered layers.
 Nested backend sources such as `src/backend/metal/metal.mm` are listed explicitly in both builds.
 
-## Model execution
+## Transformer execution
 
-`Model` defines embeddings, blocks, normalization and unembedding. `detail::Forward`
-in [execution.h](../src/model/execution.h) describes one pass. A `Segment` borrows
+`TransformerModel` defines embeddings, blocks, normalization and unembedding. `detail::Forward`
+in [execution.h](../src/model/transformer/execution.h) describes one pass. A `Segment` borrows
 tokens or residual rows, or owns a residual tensor. It specifies its first position,
 length, first block, hooks, history source and requested rows. `Forward::layout` maps
 the segments to one `RowBatch`. The same layout drives embedding positions, edits,
@@ -72,7 +79,7 @@ attention, captures, logits and cache writes.
 | Internal planned pass with `Forward::use` and a `KVBatch` | Segments in entry-layer order | Read shared prefixes of independent lengths or repair distinct regions |
 
 `Forward::run` maps hooks, prepares storage and calls `Forward::blocks`. That function
-runs `Model::run_rows` and collects the requested output. Public logits expose every
+runs `TransformerModel::run_rows` and collects the requested output. Public logits expose every
 row to `hook_final` before selection. Internal patch jobs can ask for just the last
 logits and omit unused work after the last attention if no later hook needs those rows.
 Ablation can take normalized residuals and unembed them later. `forward_rows`
@@ -122,7 +129,7 @@ The model and the analyses reach a GPU through [backend.h](../src/backend/backen
   slots it uses. Metal uses `Gpu::Seq::reads` and `writes` to plan FP16 outputs.
 - `Gpu::Batch` runs independent multiplies and reductions in chunks.
 
-The model owns GPU cache layout in [kv.h](../src/model/kv.h). `GpuKV` holds K/V buffers
+The model owns GPU cache layout in [kv.h](../src/model/transformer/kv.h). `GpuKV` holds K/V buffers
 for each layer and one region-offset table for all layers. `KVBatch::reserve` gives
 prefill and generation a size hint. Each pass gets a private `Gpu::Seq` for the
 operation list, scratch buffers and capture slots. Metal retains bound buffers until
@@ -188,7 +195,7 @@ available device.
 
 ## The planner and the job executor
 
-In [planner.cpp](../src/model/planner.cpp), `plan_prompts` keeps consecutive
+In [planner.cpp](../src/model/transformer/planner.cpp), `plan_prompts` keeps consecutive
 prompts together under the configured row limit. With all logits requested,
 the default limit also accounts for logit memory. A positive `max_rows` overrides
 both limits. A longer prompt runs alone. For patching and ablation, `plan_job`
@@ -198,7 +205,7 @@ Patching may fill a batch with sites from successive layers. `RowBatch::join`
 records each segment's entry block. Earlier blocks operate on the active rows
 only. The analysis selects the sites and prunes impossible effects.
 
-`run_job` in `src/model/jobs.cpp` builds a forward request for each planned batch
+`run_job` in `src/model/transformer/jobs.cpp` builds a forward request for each planned batch
 and runs independent batches in parallel. `JobBatch` makes the planner's item order
 and the execution layout available to the caller. Ordinary prompt captures run
 after shared edits and before local edits. Pattern captures include both shared
@@ -227,8 +234,8 @@ of `src/analysis/`.
 
 ## CPU or GPU
 
-[placement.h](../src/model/placement.h) declares the placement rules and
-[placement.cpp](../src/model/placement.cpp) implements them. The model and
+[placement.h](../src/model/transformer/placement.h) declares the placement rules and
+[placement.cpp](../src/model/transformer/placement.cpp) implements them. The model and
 analyses share these rules so that, for example, attribution patching can use
 the same clean and corrupted baselines as exact patching.
 

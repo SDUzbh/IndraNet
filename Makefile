@@ -11,12 +11,12 @@
 # CXXFLAGS set on the command line adds to the required flags instead of replacing them:
 #   make CXXFLAGS="-O1 -g -fsanitize=address,undefined" test
 CXXFLAGS ?= -O2
-# -Isrc: the internal headers ("model/ops.h", ...), which the library and the tests include.
+# -Isrc: the internal headers ("model/transformer/ops.h", ...), which the library and the tests include.
 override CXXFLAGS += -std=c++20 -Wall -Wextra -Iinclude -Isrc -pthread
 LDLIBS :=
 
 BUILD := build
-LIB_SRCS := $(wildcard src/*.cpp src/*/*.cpp)
+LIB_SRCS := $(wildcard src/*.cpp src/*/*.cpp src/*/*/*.cpp)
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(BUILD)/obj/%.o)
 
 # macOS 26 or newer, built with its SDK (Xcode 26): Accelerate for the CPU's matrix multiplies, and the Metal 4
@@ -31,7 +31,7 @@ ifeq ($(shell uname -s),Darwin)
     LIB_OBJS += $(BUILD)/obj/backend/metal/metal.o
   endif
 endif
-HEADERS := $(wildcard include/tfi/*.h src/*.h src/*/*.h)
+HEADERS := $(wildcard include/tfi/*.h src/*.h src/*/*.h src/*/*/*.h)
 
 all: $(BUILD)/libtfi.a $(BUILD)/indra $(BUILD)/tfi_golden $(BUILD)/tfi_tests
 

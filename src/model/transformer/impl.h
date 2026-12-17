@@ -1,4 +1,4 @@
-// What the model's own source files share (model.cpp, grad.cpp, gpu_lowering.cpp): hook helpers, hook point and
+// What the model's own source files share (transformer.cpp, grad.cpp, gpu_lowering.cpp): hook helpers, hook point and
 // parameter names, and the GPU route of run_with_gradients. Internal.
 #pragma once
 
@@ -11,7 +11,7 @@
 #include <string_view>
 
 #include "support/vmath.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 namespace tfi::detail {
 
@@ -81,22 +81,23 @@ inline bool heads_first_hook(const std::string& name) {
     return name.ends_with("attn.hook_q") || name.ends_with("attn.hook_k") || name.ends_with("attn.hook_v");
 }
 
-// Model::run_with_gradients on the GPU (gpu_lowering.cpp), where a single pass of the tokens would go there
+// TransformerModel::run_with_gradients on the GPU (gpu_lowering.cpp), where a single pass of the tokens would go there
 // (placement.h: gradients_go_to_gpu); false, nothing done, otherwise. grad.cpp asks it first.
-bool gradients_on_gpu(const Model& m, const Tokens& tokens, const std::function<Tensor(const Tensor&)>& dlogits,
-                      ActivationCache& grads, const NameFilter& filter, ActivationCache* acts, const Hooks* hooks,
-                      Tensor& logits, bool last_only);
+bool gradients_on_gpu(const TransformerModel& m, const Tokens& tokens,
+                      const std::function<Tensor(const Tensor&)>& dlogits, ActivationCache& grads,
+                      const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, Tensor& logits,
+                      bool last_only);
 
-// Model::pull_back on the GPU (gpu_lowering.cpp), where placement.h sends it (pull_back_gpu); false, nothing done,
-// otherwise. `scale` is per position.
-bool pull_back_on_gpu(const Model& m, const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
+// TransformerModel::pull_back on the GPU (gpu_lowering.cpp), where placement.h sends it (pull_back_gpu); false, nothing
+// done, otherwise. `scale` is per position.
+bool pull_back_on_gpu(const TransformerModel& m, const Tokens& tokens, const Tensor& U, int64_t first, int64_t last,
                       const std::vector<int64_t>& layers, float scale, std::vector<Tensor>& into,
                       const PullBackOptions& opt);
 
 // Names of a block's hook points and parameters, by index (`using namespace detail::names` brings them in).
 namespace names {
 
-// A block's hook points, in the order of Model::hook_names_.
+// A block's hook points, in the order of TransformerModel::hook_names_.
 enum HookPoint {
     kHookResidPre,
     kHookAttnIn,
@@ -119,7 +120,7 @@ inline constexpr const char* kHookSuffix[kHookPoints] = {
     "hook_resid_pre",    "hook_attn_in",    "hook_attn_out", "hook_mlp_in",  "hook_mlp_out",
     "hook_resid_mid",    "hook_resid_post", "attn.hook_q",   "attn.hook_k",  "attn.hook_v",
     "attn.hook_pattern", "attn.hook_z",     "mlp.hook_pre",  "mlp.hook_up", "mlp.hook_post"};
-// A block's parameters, in the order of Model::param_names_.
+// A block's parameters, in the order of TransformerModel::param_names_.
 enum Param {
     kParamQ,
     kParamK,

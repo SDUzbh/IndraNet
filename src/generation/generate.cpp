@@ -1,7 +1,7 @@
 #include "tfi/generate.h"
 
 #include "generation/sampling.h"
-#include "model/ops.h"
+#include "model/transformer/ops.h"
 #include "tfi/runtime.h"
 #include "trace.h"
 
@@ -329,7 +329,7 @@ int64_t Sampler::draw(const std::vector<double>& w) {
 }
 
 // Through a DecodeRuntime (runtime.cpp), which also speculates.
-Tokens generate(const Model& model, const Tokens& prompt, const GenerateOptions& options, const Hooks* hooks,
+Tokens generate(const TransformerModel& model, const Tokens& prompt, const GenerateOptions& options, const Hooks* hooks,
                 std::vector<TraceStep>* trace) {
     DecodeRuntime runtime(model, prompt, options, hooks, trace);
     Tokens out;
@@ -341,7 +341,7 @@ Tokens generate(const Model& model, const Tokens& prompt, const GenerateOptions&
     return out;
 }
 
-std::vector<Tokens> generate_batch(const Model& model, const std::vector<Tokens>& prompts,
+std::vector<Tokens> generate_batch(const TransformerModel& model, const std::vector<Tokens>& prompts,
                                    const GenerateOptions& options, const std::vector<const Hooks*>& hooks,
                                    std::vector<std::vector<TraceStep>>* traces) {
     const size_t n = prompts.size();

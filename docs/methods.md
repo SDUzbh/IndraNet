@@ -166,7 +166,7 @@ The output reports how far off the measured sites' estimates were and the larges
 unmeasured. When the estimates were far off, unmeasured sites may be too. Exact patching (the
 default) has no such risk.
 
-`Model::run_with_gradients` and `metric_gradients` calculate activation
+`TransformerModel::run_with_gradients` and `metric_gradients` calculate activation
 gradients only. A public C++ gradient callback receives the full logit
 matrix. An attribution patch step seeds the gradient at the predictor and
 backpropagates through earlier tokens. The backward pass uses the activation

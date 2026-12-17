@@ -1,13 +1,13 @@
-#include "model/jobs.h"
+#include "model/transformer/jobs.h"
 
 #include <algorithm>
 #include <mutex>
 #include <stdexcept>
 
 #include "backend/backend.h"
-#include "model/kv.h"
-#include "model/model_impl.h"
-#include "model/placement.h"
+#include "model/transformer/kv.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/placement.h"
 #include "support/parallel.h"
 
 namespace tfi::detail {
@@ -16,7 +16,7 @@ int64_t JobBatch::first(int64_t s) const { return rb_->offset.at(static_cast<siz
 int64_t JobBatch::rows(int64_t s) const { return rb_->len.at(static_cast<size_t>(s)); }
 Tensor JobBatch::logits_from_final(const Tensor& normed) const { return m_->logits_from_final(normed, rb_); }
 
-void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done) {
+void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done) {
     const Plan plan = plan_job(m, job.kind, job.items, job.rows);
     std::vector<LayerKV> prefix;
     if (job.baseline)
@@ -70,7 +70,8 @@ void run_job(const Model& m, const Job& job, const std::function<void(JobBatch&,
     });
 }
 
-void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::function<Segment(int64_t step)>& pass,
+void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
+                          const std::function<Segment(int64_t step)>& pass,
                           const std::function<Tensor(int64_t step, const Tensor&)>& dlogits, const NameFilter& filter,
                           const std::function<void(int64_t step, ActivationCache&&)>& done) {
     // One after another: each holds every layer's activations and they share the GPU.
@@ -87,7 +88,7 @@ void run_gradient_batches(const Model& m, const GradientPlan& plan, const std::f
     }
 }
 
-bool run_weights_job(const Model& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run) {
+bool run_weights_job(const TransformerModel& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run) {
     Gpu* gpu = plan_work(m, work);
     if (!gpu) return false;
     const bool half = m.weight_format() == WeightFormat::fp16;

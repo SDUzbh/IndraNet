@@ -165,7 +165,7 @@ def test_prefix_batch_matches_uncached_patch(tmp_path):
         torch.manual_seed(3)
         cfg = ModelConfig(vocab_size=61, d_model=32, n_layers=4, n_heads=4, max_seq_len=32)
         export_model(DecoderLM(cfg).eval(), path)
-    model = tfi.Model.load(str(path))
+    model = tfi.TransformerModel.load(str(path))
     # Select four distinct clean winners independent of initial weights.
     sequences = {}
     for i in range(1, cfg.vocab_size):

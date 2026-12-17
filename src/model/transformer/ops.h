@@ -1,4 +1,4 @@
-// Internal building blocks shared by the forward pass (model.cpp), the backward pass (grad.cpp) and the GPU
+// Internal building blocks shared by the forward pass (transformer.cpp), the backward pass (grad.cpp) and the GPU
 // lowering (gpu_lowering.cpp).
 // Not part of the public API.
 #pragma once
@@ -17,13 +17,13 @@ namespace tfi {
 
 class Hooks;
 
-class Model;
+class TransformerModel;
 
 namespace detail {
 
 struct CaptureRows;
 class Gpu;     // backend/backend.h
-struct GpuKV;  // model/kv.h: a KVCache's copy on the GPU
+struct GpuKV;  // model/transformer/kv.h: a KVCache's copy on the GPU
 
 void activate_(Tensor& t, const std::string& act);
 // d act(x) / dx, elementwise, for the pre-activation x.
@@ -48,9 +48,9 @@ void check_rope_length(const ModelConfig& c, const RopeTable& t, int64_t n_posit
 void apply_rope_(Tensor& x, const ModelConfig& c, bool inverse = false,
                  const std::vector<int64_t>* positions = nullptr);
 std::vector<float> alibi_slopes(int64_t n);
-// Backward pass of Model::norm (prefix's weight, config c) over the last dimension: dL/dx given its
+// Backward pass of TransformerModel::norm (prefix's weight, config c) over the last dimension: dL/dx given its
 // input x and dL/dy (grad.cpp).
-Tensor norm_backward(const Model& m, const std::string& prefix, const ModelConfig& c, const Tensor& x,
+Tensor norm_backward(const TransformerModel& m, const std::string& prefix, const ModelConfig& c, const Tensor& x,
                      const Tensor& dy);
 
 // The part of attention's backward pass between o_proj and the q/k/v projections, for one sequence
@@ -62,8 +62,9 @@ struct AttentionGrads {
     Tensor pattern, q, k, v;        // at the hook points
     Tensor q_proj, k_proj, v_proj;  // at the projections' outputs
 };
-AttentionGrads attention_backward(const Model& m, int64_t layer, const Tensor& dz, const Tensor& q, const Tensor& k,
-                                  const Tensor& v, const Tensor& P, const Tensor* q0, const Tensor* k0);
+AttentionGrads attention_backward(const TransformerModel& m, int64_t layer, const Tensor& dz, const Tensor& q,
+                                  const Tensor& k, const Tensor& v, const Tensor& P, const Tensor* q0,
+                                  const Tensor* k0);
 
 // For tests: check every KV cache after each forward_cached step (KVCache::check: the up-to-date prefixes
 // of its CPU and GPU copies, and their values where both hold them), as TFI_CHECK_KV=1 does.
@@ -92,23 +93,23 @@ struct KVRef {
     bool empty() const { return !f && !h; }
 };
 
-// Model::gradients_rows beyond attribution patching's use: run_with_gradients on the GPU.
+// TransformerModel::gradients_rows beyond attribution patching's use: run_with_gradients on the GPU.
 struct GradientOptions {
     const Hooks* hooks = nullptr;           // the pass's hooks (one sequence only), as run_with_gradients takes them
     bool all_rows = false;                  // dmetric gets a segment's every row's logits (len, vocab), not its last
     std::vector<Tensor>* logits = nullptr;  // receives the logits dmetric got, per segment
 };
 
-// Model::pull_back's options.
+// TransformerModel::pull_back's options.
 struct PullBackOptions {
     float scale = 1.f;  // of what is added
     // With the backward passes on the GPU: multiply with fp16 inputs (the gradients and the weights rounded to
     // fp16; sums and outputs float32), faster, with errors around 1e-3 relative. A pass with a gradient beyond fp16's
-    // range is repeated in float32 (Model::half_counts).
+    // range is repeated in float32 (TransformerModel::half_counts).
     bool fp16 = false;
 };
-// Rows Model::pull_back runs backward together (copies of the sequence, one per direction). Not larger: the GPU's
-// time per row is the same from here on, and the forward pass's activations are kept for each.
+// Rows TransformerModel::pull_back runs backward together (copies of the sequence, one per direction). Not larger: the
+// GPU's time per row is the same from here on, and the forward pass's activations are kept for each.
 constexpr int64_t kPullBackRows = 1024;
 
 // Earlier positions, borrowed for one pass. Segment s reads [0, start[s]) of source(s), regardless of
@@ -143,8 +144,8 @@ struct RowBatch {
     bool cached = false;  // one continuation, grouped-query attention and a rectangular pattern
     bool fused = false;   // cached-style GPU submission, also for a transient batch without a KV store
     bool round_kv = false;  // new device K/V round after user hooks, before attention
-    // Segments that join a batched pass (Model::run_rows) at a later layer: join[s] is the layer segment s enters
-    // (non-decreasing, at least the pass's first layer), its rows in the pass's input being its residual stream
+    // Segments that join a batched pass (TransformerModel::run_rows) at a later layer: join[s] is the layer segment s
+    // enters (non-decreasing, at least the pass's first layer), its rows in the pass's input being its residual stream
     // there. The segments not yet joined take no part in a layer: its rows are those of the segments joined by it.
     // Empty: every segment from the first layer.
     std::vector<int64_t> join;

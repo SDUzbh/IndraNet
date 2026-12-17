@@ -320,7 +320,7 @@ def main():
     import tfi
 
     tfi.set_device(args.device)
-    probe, contrasts = squares(tfi.Model.load(str(args.model), fp16=args.fp16), rows)
+    probe, contrasts = squares(tfi.TransformerModel.load(str(args.model), fp16=args.fp16), rows)
     result = probe.find(contrasts, threshold=args.threshold, batch_rows=args.batch_rows, full=args.full)
     print(json.dumps(dict(model=args.model.name, task=args.task, split=args.split, prompts=len(rows),
                           threshold=args.threshold, **result), indent=2))

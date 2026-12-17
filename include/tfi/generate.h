@@ -1,4 +1,4 @@
-// Text generation: continuing a sequence one token at a time, with a KV cache (Model::forward_cached)
+// Text generation: continuing a sequence one token at a time, with a KV cache (TransformerModel::forward_cached)
 // so that each step runs only the new token, and hooks that apply at every step.
 #pragma once
 
@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "tfi/analysis.h"
-#include "tfi/model.h"
+#include "tfi/transformer.h"
 
 namespace tfi {
 
@@ -64,7 +64,7 @@ struct SpeculativeOptions {
     // the most recent earlier occurrence of the text's last `ngram` tokens (or fewer, down to 1). Prompt
     // lookup costs nothing and helps where the output repeats the text before it (editing, summarizing,
     // quoting, code); elsewhere steps without a match are plain steps.
-    const Model* draft = nullptr;
+    const TransformerModel* draft = nullptr;
     int64_t ngram = 3;
     SpeculativeStats* stats = nullptr;  // if set, receives the counts
 };
@@ -79,7 +79,7 @@ struct PromptCache {
     Tokens tokens;  // the text whose keys and values kv holds, a position each
     KVCache kv;
     int64_t reused = 0;            // positions the last call took from the cache
-    const Model* model = nullptr;  // whose keys and values they are
+    const TransformerModel* model = nullptr;  // whose keys and values they are
     void clear() {
         tokens.clear();
         kv.clear();
@@ -144,25 +144,25 @@ class Sampler {
 
 // New tokens continuing `prompt` (not including it), at most max_new_tokens. The prompt runs in one
 // pass, then each new token alone. `hooks` apply to every pass: the prompt's activations first, then
-// each new token's (see Model::forward_cached for their shapes), so an intervention lasts through the
+// each new token's (see TransformerModel::forward_cached for their shapes), so an intervention lasts through the
 // whole text.
 // With `trace`, it also receives a TraceStep per new token (options.trace says what each holds), before
 // on_token is called for that token. Activations are recorded after `hooks` ran: the trace shows what
 // the model computed, interventions included.
 // With options.speculative.draft_tokens, steps are speculative (see SpeculativeOptions), through a
 // DecodeRuntime (tfi/runtime.h): hooks and on_token see what they see without speculation.
-Tokens generate(const Model& model, const Tokens& prompt, const GenerateOptions& options = {},
+Tokens generate(const TransformerModel& model, const Tokens& prompt, const GenerateOptions& options = {},
                 const Hooks* hooks = nullptr, std::vector<TraceStep>* trace = nullptr);
 
 // Several sequences at once: sequence i continues prompts[i] as generate() would with seed options.seed
-// + i, each step's passes stacked into one (Model::forward_cached on a KVBatch), so the weights are
+// + i, each step's passes stacked into one (TransformerModel::forward_cached on a KVBatch), so the weights are
 // read once for all of them. A sequence that stops sits the later steps out. hooks (empty, or one per
 // sequence, each may be null) apply to their sequence only: each sees its own rows of every activation, its
 // interventions run as the pass's own (on the GPU there), and at hook_pattern only masks (Intervention::mask, in
 // the sequence's positions). traces: one per sequence, as generate()'s trace (attention_top must
 // be 0). options.on_token, options.speculative and options.prompt_cache are not used: give generate() one sequence for
 // them.
-std::vector<Tokens> generate_batch(const Model& model, const std::vector<Tokens>& prompts,
+std::vector<Tokens> generate_batch(const TransformerModel& model, const std::vector<Tokens>& prompts,
                                    const GenerateOptions& options = {}, const std::vector<const Hooks*>& hooks = {},
                                    std::vector<std::vector<TraceStep>>* traces = nullptr);
 

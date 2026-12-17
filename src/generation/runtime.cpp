@@ -1,6 +1,6 @@
 #include "tfi/runtime.h"
 
-#include "model/ops.h"
+#include "model/transformer/ops.h"
 #include "trace.h"
 
 #include <algorithm>
@@ -20,7 +20,7 @@ namespace {
 
 // The positions `m` can run (0: no limit): learned positional embeddings' max_seq_len, or a RoPE scaling's
 // original_max_position_embeddings, beyond which "dynamic" and "longrope" frequencies change.
-int64_t position_limit(const Model& m) {
+int64_t position_limit(const TransformerModel& m) {
     int64_t lim = m.cfg().learned_positions() ? m.cfg().max_seq_len : 0;
     for (int64_t l = 0; l < m.cfg().n_layers; ++l) {
         const ModelConfig& c = m.layer_cfg(l);
@@ -226,7 +226,7 @@ struct DecodeRuntime::Impl {
         char expected = 0;  // what the filters said before this pass: 0 not on it, 1 captures only, 2 edits
     };
 
-    const Model& model;
+    const TransformerModel& model;
     const Tokens prompt;
     const GenerateOptions o;
     const Hooks* user;
@@ -236,8 +236,8 @@ struct DecodeRuntime::Impl {
     std::set<int64_t> stop;
     std::optional<TraceRecorder> rec;
     // A token's hooks run on a copy of the caller's (cur), made when they are about to run, as each pass of
-    // Model::forward_cached runs a copy: what a hook keeps in itself (a mutable lambda's state) lasts one token, and
-    // the caller's Hooks is left as it was. Filters are asked then too, as a pass asks them.
+    // TransformerModel::forward_cached runs a copy: what a hook keeps in itself (a mutable lambda's state) lasts one
+    // token, and the caller's Hooks is left as it was. Filters are asked then too, as a pass asks them.
     Hooks plain, routed, cur;  // a pass without speculation: the caller's hooks and the trace; or through this runtime
     std::vector<std::string> names;  // with speculation and hooks: every hook point
     std::map<std::string, size_t> index_of;
@@ -257,7 +257,7 @@ struct DecodeRuntime::Impl {
 
     const int64_t K;
     const bool speculate;
-    const Model* draft;
+    const TransformerModel* draft;
     std::optional<Sampler> draft_sample;
     int64_t limit = 0, draft_limit = 0;
     KVCache cache, draft_cache;
@@ -278,7 +278,7 @@ struct DecodeRuntime::Impl {
     // neither a clock nor the device may decide it).
     int64_t want = 0, misses = 0, pause = 0, cooldown = 1;
 
-    Impl(const Model& m, const Tokens& t, const GenerateOptions& options, const Hooks* hooks,
+    Impl(const TransformerModel& m, const Tokens& t, const GenerateOptions& options, const Hooks* hooks,
          std::vector<TraceStep>* tr)
         : model(m), prompt(t), o(options), user(hooks), trace(tr), sample(o), greedy(sample.greedy()),
           pc(o.prompt_cache), K(o.speculative.draft_tokens), speculate(K > 0), draft(o.speculative.draft), ctx(t),
@@ -742,7 +742,7 @@ struct DecodeRuntime::Impl {
     }
 };
 
-DecodeRuntime::DecodeRuntime(const Model& model, const Tokens& prompt, const GenerateOptions& options,
+DecodeRuntime::DecodeRuntime(const TransformerModel& model, const Tokens& prompt, const GenerateOptions& options,
                              const Hooks* hooks, std::vector<TraceStep>* trace)
     : impl_(std::make_unique<Impl>(model, prompt, options, hooks, trace)) {}
 DecodeRuntime::~DecodeRuntime() = default;

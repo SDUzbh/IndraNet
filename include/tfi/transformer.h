@@ -23,15 +23,16 @@
 namespace tfi {
 
 namespace detail {
-struct Forward;        // internal (src/model/execution.h)
-struct RowBatch;       // internal (src/model/ops.h)
-struct GradientOptions;  // internal (src/model/ops.h)
-struct PullBackOptions;  // internal (src/model/ops.h)
+struct Forward;        // internal (src/model/transformer/execution.h)
+struct RowBatch;       // internal (src/model/transformer/ops.h)
+struct GradientOptions;  // internal (src/model/transformer/ops.h)
+struct PullBackOptions;  // internal (src/model/transformer/ops.h)
 struct LayerKV;
-struct KVRef;          // internal (src/model/ops.h): earlier keys or values for attention
-struct TokenizerSlot;  // a stored tokenizer.json and, once parsed, the Tokenizer (src/model/model.cpp)
+struct KVRef;          // internal (src/model/transformer/ops.h): earlier keys or values for attention
+struct TokenizerSlot;  // a stored tokenizer.json and, once parsed, the Tokenizer
+                       // (src/model/transformer/transformer.cpp)
 class Gpu;             // internal (src/backend/backend.h)
-struct GpuKV;          // internal (src/model/kv.h): a KVCache's copy on the GPU
+struct GpuKV;          // internal (src/model/transformer/kv.h): a KVCache's copy on the GPU
 
 // A model's GPU context, created on first use. Copies start empty: each model has its own context
 // (a copy shares the weights' memory, which each context uses in place).
@@ -77,8 +78,8 @@ struct Intervention {
     // Instead of rows: sequence positions (non-negative, in any order, none twice). A pass edits those it runs: a whole
     // pass from position 0, a KV cache's later pass at its positions, each sequence of a batched pass (a sequence's own
     // hooks) at its own; a pass that runs none leaves the activation as it is. Values per position (a span's for each
-    // position listed) only for a pass that runs every one. In Model::forward and forward_cached and the passes on
-    // them (run_with_cache, run_batch, generate, generate_batch), refused elsewhere. Not with rows.
+    // position listed) only for a pass that runs every one. In TransformerModel::forward and forward_cached and the
+    // passes on them (run_with_cache, run_batch, generate, generate_batch), refused elsewhere. Not with rows.
     std::vector<int64_t> positions;
     int64_t offset = 0;         // the span's start in each position's values
     int64_t length = 0;         // the span's length; 0: to the end of the position's values
@@ -174,8 +175,8 @@ class Hooks {
         int64_t segment;
     };
     std::vector<PatternRowsStep> pattern_rows(const std::string& name) const;
-    // Internal (Model::forward_cached on several sequences): adds hooks for a pass of stacked segments from each
-    // segment's own (per[sg], or null), its rows offset[sg] .. offset[sg] + len[sg] - 1 of `rows`, at positions
+    // Internal (TransformerModel::forward_cached on several sequences): adds hooks for a pass of stacked segments from
+    // each segment's own (per[sg], or null), its rows offset[sg] .. offset[sg] + len[sg] - 1 of `rows`, at positions
     // start[sg] .. of its sequence (none: 0 ..; Intervention::positions): its interventions
     // on its rows (masks kept to its positions), as the pass's own (so a GPU pass runs them), and its other hooks
     // on a copy of its rows (a hook function's edit written back), in its order.
@@ -201,10 +202,10 @@ class Hooks {
 // The longest vocabulary entry at each point of text (indranet's character vocabularies).
 std::vector<int64_t> tokenize_longest_match(const std::vector<std::string>& vocab, const std::string& text);
 
-class Model;
+class TransformerModel;
 
 // The keys and values every layer computed for the positions of a sequence run so far (after qk_norm
-// and RoPE, as hook_k and hook_v see them), so that Model::forward_cached runs only new tokens. A copy
+// and RoPE, as hook_k and hook_v see them), so that TransformerModel::forward_cached runs only new tokens. A copy
 // continues on its own: several continuations of one prompt can share its prefill.
 //
 // With a model whose weights are fp16 (WeightFormat::fp16, the indra CLI's --fp16), the keys and values are
@@ -242,7 +243,7 @@ class KVCache {
     int64_t clamped() const;
 
   private:
-    friend class Model;
+    friend class TransformerModel;
     friend struct detail::Forward;
     friend class KVBatch;
     // One layer's keys or values on the CPU, (H, cap, D): room to grow without copying each step. float32 (f),
@@ -277,11 +278,11 @@ class KVCache {
     void sync_cpu() const;              // [cpu_len_, size()) from the GPU
     void reserve_cpu(int64_t n) const;  // CPU capacity for n positions, keeping [0, cpu_len_)
     void invalidate(int64_t pos, int64_t layer);  // before overwriting a speculative row
-    void shapes(const Model& m);  // per-layer shapes, if none yet
+    void shapes(const TransformerModel& m);  // per-layer shapes, if none yet
     void check() const;  // with TFI_CHECK_KV set: the invariant, and both sides equal where both hold
 };
 
-// Several sequences' KV caches, continued together by Model::forward_cached's batched form: each call
+// Several sequences' KV caches, continued together by TransformerModel::forward_cached's batched form: each call
 // stacks the sequences given tokens into one pass, so the weights are read once for all of them. The
 // caches are read-only from outside (a sequence's history changes only through the batch, which keeps a
 // GPU copy of all of them, a region each). A copy has the keys and values, not the GPU copy.
@@ -304,7 +305,7 @@ class KVBatch {
     void reserve(std::vector<int64_t> positions) { room_ = std::move(positions); }
 
   private:
-    friend class Model;
+    friend class TransformerModel;
     friend struct detail::Forward;
     // Concurrent suffixes share the lazy upload or CPU sync, then run independently.
     std::unique_ptr<std::mutex> prepare_ = std::make_unique<std::mutex>();
@@ -313,13 +314,13 @@ class KVBatch {
     std::shared_ptr<detail::GpuKV> gpu_;  // every sequence's keys and values on the GPU, a region each
 };
 
-class Model {
+class TransformerModel {
   public:
     // `format` fp16 keeps the 2-D weights in half precision (see WeightFormat).
-    Model(ModelConfig cfg, std::map<std::string, Tensor> weights, WeightFormat format = WeightFormat::fp32);
+    TransformerModel(ModelConfig cfg, std::map<std::string, Tensor> weights, WeightFormat format = WeightFormat::fp32);
     // A safetensors file written by indranet.export. With fp16, each weight is converted as it is
     // read, so the float32 copy of the whole model never exists.
-    static Model load(const std::string& path, WeightFormat format = WeightFormat::fp32);
+    static TransformerModel load(const std::string& path, WeightFormat format = WeightFormat::fp32);
 
     const ModelConfig& cfg() const { return cfg_; }
     const ModelConfig& layer_cfg(int64_t layer) const { return layer_cfgs_.at(layer); }
@@ -499,17 +500,17 @@ class Model {
 
   private:
     friend struct detail::Forward;
-    Model(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format);
+    TransformerModel(ModelConfig cfg, std::map<std::string, Weight> weights, WeightFormat format);
     void check_shapes();
 
     ModelConfig cfg_;
     std::vector<ModelConfig> layer_cfgs_;
-    // Every block's hook point names ("blocks.3.hook_resid_pre", ...; model_impl.h's HookPoint order), built
+    // Every block's hook point names ("blocks.3.hook_resid_pre", ...; impl.h's HookPoint order), built
     // once: each pass names them all, and building them each time cost a decoding step of a small model
     // several percent.
     std::vector<std::string> hook_names_;
     const std::string& hook_name(int64_t layer, int point) const;
-    // The same for each block's parameters' names ("blocks.3.attn.q_proj.weight" and ".bias"; model_impl.h's
+    // The same for each block's parameters' names ("blocks.3.attn.q_proj.weight" and ".bias"; impl.h's
     // Param order), which the passes look up by name.
     std::vector<std::string> param_names_;
     const std::string& param_name(int64_t layer, int param, bool bias = false) const;
@@ -558,11 +559,11 @@ class Model {
 // outlive it.
 class HalfWatch {
   public:
-    explicit HalfWatch(const Model& model) : model_(model), start_(model.half_counts()) {}
+    explicit HalfWatch(const TransformerModel& model) : model_(model), start_(model.half_counts()) {}
     HalfCounts counts() const { return model_.half_counts() - start_; }
 
   private:
-    const Model& model_;
+    const TransformerModel& model_;
     HalfCounts start_;
 };
 

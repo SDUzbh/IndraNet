@@ -17,7 +17,7 @@ namespace detail {
 
 // The last row of each activation the trace needs, from every pass (capture hooks).
 struct TraceRecorder {
-    const Model& m;
+    const TransformerModel& m;
     const TraceOptions& opt;
     std::set<std::string> points;
     // name -> its last row: (1, ...); patterns: (H, 1, keys). With all_rows (speculative steps, a few rows
@@ -25,7 +25,7 @@ struct TraceRecorder {
     ActivationCache last;
     bool all_rows = false;
 
-    TraceRecorder(const Model& model, const TraceOptions& o) : m(model), opt(o) {
+    TraceRecorder(const TransformerModel& model, const TraceOptions& o) : m(model), opt(o) {
         if (o.top_k < 0 || o.attention_top < 0)
             throw std::invalid_argument("trace: top_k and attention_top must be 0 or more");
         if (o.lens)

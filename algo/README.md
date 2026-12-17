@@ -123,7 +123,7 @@ the prompt, including leading whitespace.
 import tfi
 from algo.commit import paired
 
-model = tfi.Model.load("model.safetensors", fp16=True)
+model = tfi.TransformerModel.load("model.safetensors", fp16=True)
 base = ("7654 + 1111 =", " 8765")
 probe, pairs = paired(model, {
     "op": [(base, ("7654 - 1111 =", " 6543"))],

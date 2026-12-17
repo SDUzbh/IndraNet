@@ -639,7 +639,7 @@ static float attn_score(float raw, constant AttnArgs& a, float slope, uint pos_i
 }
 
 // One whole sequence (rows at positions 0..T-1): the attention pattern P (H, T, T) from q, k and the
-// forward pass's lse, as Model::attend's hook_pattern (entries a row may not attend to are 0); and
+// forward pass's lse, as TransformerModel::attend's hook_pattern (entries a row may not attend to are 0); and
 // z (T, H D) = P v, one thread per value. The pattern runs in 32 x 32 tiles of one head: q and k staged
 // through threadgroup memory 32 dimensions at a time, the scores multiplied as 8 x 8 matrices by 4 simdgroups
 // (16 x 16 each), then scaled, masked and exponentiated a thread per entry; tiles no row may attend to are

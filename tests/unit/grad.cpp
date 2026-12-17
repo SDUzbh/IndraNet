@@ -3,7 +3,7 @@
 
 // The backward pass against central finite differences of the metric, at every hook point. The
 // direction mixes the computed gradient with noise, so a wrong gradient can't agree by accident.
-void test_gradients(const Model& m) {
+void test_gradients(const TransformerModel& m) {
     const Tokens t = seq(7, 3);
     const int64_t pos = 5;
     for (const int64_t other : {int64_t(3), int64_t(-1)}) {  // logit difference, then log-probability
@@ -42,7 +42,7 @@ void test_gradients(const Model& m) {
     }
 }
 
-void test_attribution_patching(const Model& m) {
+void test_attribution_patching(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     const Tokens clean = seq(8, 6);
     Tokens corrupt = clean;
@@ -87,7 +87,7 @@ void test_attribution_patching(const Model& m) {
 // With no final norm and no MLP, the logits are linear in the last layer's outputs, so attribution
 // patching there must equal exact patching.
 void test_attribution_exact_when_linear() {
-    const Model m = random_model(tiny([](ModelConfig& c) {
+    const TransformerModel m = random_model(tiny([](ModelConfig& c) {
                                      c.mlp = "none";
                                      c.norm = "none";
                                      c.n_layers = 3;
@@ -117,7 +117,7 @@ void test_attribution_exact_when_linear() {
     CHECK(differs);
 }
 
-void test_mixed_patching(const Model& m) {
+void test_mixed_patching(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     const Tokens clean = seq(8, 6);
     Tokens corrupt = clean;
@@ -151,10 +151,10 @@ void test_mixed_patching(const Model& m) {
         check_mixed(mixed_patch_heads(m, clean, corrupt, pos, 1, -1, verify), atp, exact, verify, -1);
     CHECK_THROWS(mixed_patch_heads(m, clean, corrupt, pos, 1, -1, -1));
 }
-// Model::pull_back on the CPU: several directions together = one at a time (kPullBackRows rows at once); with one
-// valid position and one direction, the gradient at that position of run_with_gradients' backward pass; results added
-// to what is there, and scaled.
-void test_pull_back(const Model& m) {
+// TransformerModel::pull_back on the CPU: several directions together = one at a time (kPullBackRows rows at once);
+// with one valid position and one direction, the gradient at that position of run_with_gradients' backward pass;
+// results added to what is there, and scaled.
+void test_pull_back(const TransformerModel& m) {
     const int64_t d = m.cfg().d_model, L = m.cfg().n_layers, T = 12, N = 100;  // more than one group: 85 copies of 12
     const Tokens t = seq(T, 4);
     std::mt19937_64 rng(3);
@@ -193,7 +193,7 @@ void test_pull_back(const Model& m) {
 }
 
 // The Jacobian lens: fitting, the file, checkpoints, merging, tokens' vectors, applying.
-void test_jacobian_lens(const Model& m) {
+void test_jacobian_lens(const TransformerModel& m) {
     const int64_t d = m.cfg().d_model, L = m.cfg().n_layers, V = m.cfg().vocab_size;
     if (L < 2) return;
     const std::string path = std::format("/tmp/tfi_unit_jlens_{}.safetensors", ::getpid()), ck = path + ".ck";
@@ -288,7 +288,7 @@ void test_jacobian_lens(const Model& m) {
         for (const auto& [name, weight] : m.weights()) w[name] = weight.to_tensor();
         const int64_t tk = 11;
         for (int64_t j = 0; j < d; ++j) w.at("embed.weight").data[tk * d + j] = std::numeric_limits<float>::quiet_NaN();
-        const Model bad(m.cfg(), w, m.weight_format());
+        const TransformerModel bad(m.cfg(), w, m.weight_format());
         std::vector<Tokens> clean = prompts;
         for (Tokens& t : clean)
             for (int64_t& x : t) x = x == tk ? tk + 1 : x;

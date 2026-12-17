@@ -1,4 +1,4 @@
-#include "model/execution.h"
+#include "model/transformer/execution.h"
 
 #include <algorithm>
 #include <format>
@@ -6,9 +6,9 @@
 #include <stdexcept>
 
 #include "core/buffers.h"
-#include "model/kv.h"
-#include "model/model_impl.h"
-#include "model/placement.h"
+#include "model/transformer/kv.h"
+#include "model/transformer/impl.h"
+#include "model/transformer/placement.h"
 
 namespace tfi {
 
@@ -337,8 +337,8 @@ Tensor Forward::run() {
     return out;
 }
 
-Tensor Forward::blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks, Output output,
-                       std::span<const Segment> segments) {
+Tensor Forward::blocks(const TransformerModel& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
+                       Output output, std::span<const Segment> segments) {
     if (layer < 0 || layer > m.cfg().n_layers || (layer == m.cfg().n_layers && !rows.whole))
         throw std::out_of_range("forward_rows: layer out of range");
     if (x.dim() != 2 || x.shape[1] != m.cfg().d_model || x.shape[0] != rows.rows())
@@ -410,16 +410,19 @@ Tensor Forward::blocks(const Model& m, int64_t layer, Tensor x, const RowBatch& 
 
 }  // namespace detail
 
-Tensor Model::forward_rows_final(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks) const {
+Tensor TransformerModel::forward_rows_final(int64_t layer, Tensor x, const detail::RowBatch& batch,
+                                            const Hooks* hooks) const {
     return detail::Forward::blocks(*this, layer, std::move(x), batch, hooks, detail::Output::final_rows);
 }
 
-Tensor Model::forward_rows(int64_t layer, Tensor x, const detail::RowBatch& batch, const Hooks* hooks) const {
+Tensor TransformerModel::forward_rows(int64_t layer, Tensor x, const detail::RowBatch& batch,
+                                      const Hooks* hooks) const {
     return detail::Forward::blocks(*this, layer, std::move(x), batch, hooks, detail::Output::last_logits);
 }
 
 namespace {
-Tensor single_pass(const Model& m, detail::Segment s, const Hooks* hooks, bool last_only, KVCache* cache = nullptr) {
+Tensor single_pass(const TransformerModel& m, detail::Segment s, const Hooks* hooks, bool last_only,
+                   KVCache* cache = nullptr) {
     if (last_only) s.pick = {s.len - 1};
     detail::Forward request{m, {&s, 1}, detail::Output::logits};
     request.kind = detail::Forward::Kind::sequence;
@@ -429,28 +432,30 @@ Tensor single_pass(const Model& m, detail::Segment s, const Hooks* hooks, bool l
 }
 }  // namespace
 
-Tensor Model::forward(const Tokens& tokens, const Hooks* hooks, bool last_only) const {
+Tensor TransformerModel::forward(const Tokens& tokens, const Hooks* hooks, bool last_only) const {
     return single_pass(*this, {.len = std::ssize(tokens), .tokens = &tokens}, hooks, last_only);
 }
 
-Tensor Model::forward_from(int64_t layer, Tensor x, const Hooks* hooks) const {
+Tensor TransformerModel::forward_from(int64_t layer, Tensor x, const Hooks* hooks) const {
     if (x.dim() != 2 || x.shape[1] != cfg_.d_model)
         throw std::invalid_argument("forward_from: residual must be (T, d_model), got " + shape_str(x.shape));
     return single_pass(*this, {.len = x.shape[0], .own = std::move(x), .layer = layer}, hooks, false);
 }
 
-Tensor Model::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks, bool last_only) const {
+Tensor TransformerModel::forward_cached(const Tokens& tokens, KVCache& cache, const Hooks* hooks,
+                                        bool last_only) const {
     return single_pass(*this, {.len = std::ssize(tokens), .tokens = &tokens}, hooks, last_only, &cache);
 }
 
-Tensor Model::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache, const Hooks* hooks) const {
+Tensor TransformerModel::rerun_cached(int64_t layer, int64_t pos, Tensor resid, KVCache& cache,
+                                      const Hooks* hooks) const {
     if (layer < 0 || layer >= cfg_.n_layers)
         throw std::invalid_argument(std::format("rerun_cached: layer {} is not in 0..{}", layer, cfg_.n_layers - 1));
     if (resid.shape != Shape{1, cfg_.d_model}) throw std::invalid_argument("rerun_cached: resid must be (1, d_model)");
     return single_pass(*this, {.start = pos, .len = 1, .own = std::move(resid), .layer = layer}, hooks, false, &cache);
 }
 
-Tensor Model::rerun_final(int64_t pos, const Tensor& final_out, const KVCache& cache) const {
+Tensor TransformerModel::rerun_final(int64_t pos, const Tensor& final_out, const KVCache& cache) const {
     if (pos < 0 || pos >= cache.valid_)
         throw std::invalid_argument(std::format("rerun_final: position {} is not in the cache", pos));
     if (final_out.shape != Shape{1, cfg_.d_model})
