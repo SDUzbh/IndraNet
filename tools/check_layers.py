@@ -45,7 +45,8 @@ PLATFORM_MACRO = re.compile(r"\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(TFI_USE_ACCE
 
 # How a job's passes run: the analyses describe their passes to the job executor (model/transformer/jobs.h), which builds the
 # row batches, places them and runs them. So src/analysis/ names none of these (outside comments).
-EXECUTION = re.compile(r"\b(RowBatch|Forward|gradients_rows|run_rows|plan_job|plan_work)\b")
+EXECUTION = re.compile(r"\b(RowBatch|Forward|gradients_rows|run_rows|plan_job|plan_work|plan_together|"
+                       r"plan_gradient_steps|plan_vocabulary|gradients_go_to_gpu|gpu_for_work)\b")
 
 
 def read_layers(cmake: str):
@@ -92,7 +93,7 @@ def main() -> int:
         for n, line in enumerate(path.read_text().splitlines(), 1):
             ex = EXECUTION.search(line.split("//")[0]) if in_analysis else None
             if ex:
-                print(f"{rel}:{n}: names {ex.group(1)}: analyses run their passes through model/transformer/jobs.h")
+                print(f"{rel}:{n}: names {ex.group(1)}: transformer execution and placement belong in model")
                 bad += 1
                 continue
             if GPU_API.match(line) and not in_backend:
@@ -106,6 +107,10 @@ def main() -> int:
                 continue
             m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
             if not m:
+                continue
+            if in_analysis and m.group(1) in {"model/transformer/planner.h", "model/transformer/placement.h"}:
+                print(f"{rel}:{n}: {m.group(1)}: analysis requests jobs or projections without planning them")
+                bad += 1
                 continue
             target = layer_of(m.group(1), rel, layers)
             if target == "?":

@@ -91,7 +91,7 @@ ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens
                                  const std::vector<std::string>& points, int64_t pos = -1);
 
 // Attribution steps consume only the final predictor. Generic callbacks still receive all logits.
-// The compact GPU path reports block gradients, as in run_gradient_batches.
+// The compact GPU path reports block gradients, as in run_gradient_job.
 Tensor gradient_pass(const TransformerModel& m, const Tokens& tokens,
                      const std::function<Tensor(const Tensor&)>& dlogits, ActivationCache& grads,
                      const NameFilter& filter, ActivationCache* acts, const Hooks* hooks, bool last_only);

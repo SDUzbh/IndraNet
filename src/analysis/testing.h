@@ -3,8 +3,6 @@
 
 #include <cstdint>
 
-#include "model/transformer/planner.h"  // set_patch_batch_rows: rows per batched pass of patching and ablation
-
 namespace tfi::detail {
 
 // For tests (with a GPU backend): the GPU's circuits computations keep each run's inputs under this many bytes,

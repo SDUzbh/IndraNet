@@ -299,7 +299,7 @@ inline void check_close(const Tensor& got, const Tensor& want) {
     }
 }
 
-// Patching runs batched passes (src/analysis/analysis.cpp): stacked rows, recomputing only the rows from the
+// Patching runs batched passes (src/analysis/patching.cpp): stacked rows, recomputing only the rows from the
 // patched position on, and GPU linear layers with a GPU backend. Every batch size, with the GPU off and on,
 // must agree with naive patching, and the thread count must never change a result.
 // Batched reference means and ablation agree with one plain forward pass per reference and per head.

@@ -79,31 +79,93 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
     });
 }
 
-void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
-                          const std::function<Segment(int64_t step)>& pass,
-                          const std::function<Tensor(int64_t step, const Tensor&)>& dlogits, const NameFilter& filter,
-                          const std::function<void(int64_t step, ActivationCache&&)>& done) {
-    // One after another: each holds every layer's activations and they share the GPU.
-    for (const PlanBatch& b : plan.gpu_batches) {
-        std::vector<Segment> passes;
-        for (int64_t k : b.items) passes.push_back(pass(k));
-        Forward request{m, passes, Output::none};
-        request.layout();
-        request.rows.gpu = plan.gpu;
-        std::vector<ActivationCache> g = m.gradients_rows(
-            request.input(nullptr), request.rows,
-            [&](int64_t s, const Tensor& logits) { return dlogits(b.items[s], logits); }, filter);
-        for (size_t s = 0; s < b.items.size(); ++s) done(b.items[s], std::move(g[s]));
-    }
+void prepare_ablation_jobs(const TransformerModel& m, int64_t T, const std::vector<Tokens>& reference) {
+    if (!use_gpu()) return;
+    const int64_t L = m.cfg().n_layers;
+    std::vector<std::vector<int64_t>> heads(L);
+    for (int64_t i = 0; i < L; ++i)
+        for (int64_t h = 0; h < m.layer_cfg(i).n_heads; ++h) heads[i].push_back(h);
+    std::vector<int64_t> refs(reference.size());
+    for (size_t n = 0; n < refs.size(); ++n) refs[n] = static_cast<int64_t>(n);
+    plan_together(m, {{JobKind::ablation, heads}, {JobKind::ablation, {refs}}},
+                  {[T](int64_t, int64_t) { return T; },
+                   [&](int64_t, int64_t n) { return std::ssize(reference[n]); }});
+}
+
+std::vector<ActivationCache> run_gradient_job(const TransformerModel& m, GradientBaseline& clean,
+                                              GradientBaseline& corrupt, int64_t steps,
+                                              const std::function<Hooks(int64_t)>& interpolate,
+                                              const std::function<Tensor(const Tensor&)>& dlogits,
+                                              const NameFilter& filter) {
+    const Tokens& x = corrupt.tokens;
+    const int64_t P = std::ssize(x);
+    const GradientPlan plan = plan_gradient_steps(m, steps, P);
+    const auto& cpu_steps = plan.cpu_steps;
+    const bool individual_zero = std::ranges::find(cpu_steps, 0) != cpu_steps.end();
+    // The two baselines must use the same forward precision. A GPU gradient pass multiplies
+    // in FP32 even with FP16 weights, so only a CPU step zero can supply the corrupted baseline.
+    const bool reuse = individual_zero && !gradients_go_to_gpu(m, P);
+    std::vector<ActivationCache> grads(steps);
+    auto baseline = [&](GradientBaseline& b) {
+        b.logits = m.run_with_cache(b.tokens, b.cache, std::move(b.filter), nullptr, true);
+    };
+    auto step = [&](int64_t k, ActivationCache* acts, const Hooks* hooks) {
+        return gradient_pass(m, x, dlogits, grads[k], filter, acts, hooks, true);
+    };
+    // GPU batches share the device and retain every layer's activations. Run them in turn
+    // beside the two baselines and any individual steps.
+    const int64_t gpu_job = plan.gpu_batches.empty() ? 0 : 1;
+    std::vector<int64_t> later;
+    for (int64_t k : cpu_steps)
+        if (k != 0) later.push_back(k);
+    parallel_for(2 + gpu_job + std::ssize(later), [&](int64_t j) {
+        if (j == 0) baseline(clean);
+        else if (j == 1) {
+            if (reuse) {
+                ActivationCache all;
+                corrupt.logits = step(0, &all, nullptr);
+                for (auto& [name, act] : all)
+                    if (!corrupt.filter || corrupt.filter(name)) corrupt.cache[name] = std::move(act);
+            } else {
+                baseline(corrupt);
+                if (individual_zero) step(0, nullptr, nullptr);
+            }
+        } else if (j < 2 + gpu_job) {
+            for (const PlanBatch& b : plan.gpu_batches) {
+                std::vector<Segment> passes;
+                passes.reserve(b.items.size());
+                for (int64_t k : b.items) {
+                    const Hooks hooks = interpolate(k);
+                    passes.push_back({.len = P, .own = m.embed(x, &hooks)});
+                }
+                Forward request{m, passes, Output::none};
+                request.layout();
+                request.rows.gpu = plan.gpu;
+                auto batch = m.gradients_rows(request.input(nullptr), request.rows,
+                                              [&](int64_t, const Tensor& logits) { return dlogits(logits); }, filter);
+                for (size_t s = 0; s < b.items.size(); ++s) grads[b.items[s]] = std::move(batch[s]);
+            }
+        } else {
+            const int64_t k = later[j - 2 - gpu_job];
+            const Hooks hooks = interpolate(k);
+            step(k, nullptr, &hooks);
+        }
+    });
+    return grads;
 }
 
 bool run_weights_job(const TransformerModel& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run) {
-    Gpu* gpu = plan_work(m, work);
-    if (!gpu) return false;
-    const bool half = m.weight_format() == WeightFormat::fp16;
-    const bool overflow = run(*gpu, half);
-    if (half) gpu->count_half(overflow);
-    return !overflow || !run(*gpu, false);
+    try {
+        Gpu* gpu = plan_work(m, work);
+        if (!gpu) return false;
+        const bool half = m.weight_format() == WeightFormat::fp16;
+        const bool overflow = run(*gpu, half);
+        if (half) gpu->count_half(overflow);
+        return !overflow || !run(*gpu, false);
+    } catch (const GpuFailure&) {
+        if (gpu_only()) throw;
+        return false;
+    }
 }
 
 }  // namespace tfi::detail

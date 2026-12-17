@@ -8,6 +8,7 @@
 
 #include "model/transformer/impl.h"
 #include "model/transformer/jobs.h"  // internal: the job executor
+#include "model/transformer/projection.h"
 
 void test_cache_and_hooks(const std::string& name, const TransformerModel& m) {
     const Tokens t = seq(10, 3);
@@ -170,6 +171,56 @@ void test_lens_readouts() {
             set_device(before);
         }
     }
+}
+
+// A group has five GEMM rows and a two-row direct tail. A three-row workspace
+// leaves a one-row GEMM chunk after the two groups are stacked.
+void test_vocabulary_rows() {
+    const auto before = device();
+    const auto cfg = tiny([](ModelConfig& c) { c.final_logit_softcap = 1.5f; });
+    set_setting("cpu.direct_max_rows", 2);
+    set_setting("batching.logits_bytes", 3 * cfg.vocab_size * 4);
+    for (const auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        const auto m = random_model(cfg, 61, format);
+        const Tensor input = m.embed(seq(14, 13));
+        for (const auto dev : {Device::Cpu, Device::Gpu}) {
+            if (dev == Device::Gpu && !m.gpu()) continue;
+            set_device(dev);
+            const detail::VocabularyRows layout{.groups = 2, .rows = 7, .block = 5};
+            const auto plan = detail::plan_vocabulary(m, layout);
+            CHECK(plan.tail == 2 && plan.direct_batch == 2 && plan.batch == 3);
+            CHECK((plan.gpu != nullptr) == (dev == Device::Gpu));
+            Tensor got({14, cfg.vocab_size});
+            std::vector<int> fills(14), outputs(14);
+            auto fill = [&](int64_t i, float* dst) {
+                ++fills.at(i);
+                std::ranges::copy(input.row_view(i), dst);
+            };
+            detail::run_vocabulary(m, layout, fill, [&](int64_t i, std::span<float> logits) {
+                ++outputs.at(i);
+                std::ranges::copy(logits, got.row_view(i).begin());
+            });
+            CHECK(fills == std::vector<int>(14, 1));
+            CHECK(outputs == fills);
+            for (int64_t first : {0, 7}) {
+                const auto normed = m.final_norm(rows(input, first, first + 7));
+                check_close(rows(got, first, first + 5), m.logits_from_final(rows(normed, 0, 5)));
+                check_close(rows(got, first + 5, first + 7), m.logits_from_final(rows(normed, 5, 7)));
+            }
+            // A consumer failure is never a device failure eligible for replay.
+            int calls = 0;
+            set_setting("batching.logits_bytes", 1);
+            CHECK_THROWS(detail::run_vocabulary(m, {1, 5}, fill, [&](int64_t, std::span<float>) {
+                ++calls;
+                throw std::runtime_error("consumer");
+            }));
+            CHECK(calls == 1);
+            set_setting("batching.logits_bytes", 3 * cfg.vocab_size * 4);
+            set_device(before);
+        }
+    }
+    reset_setting("batching.logits_bytes");
+    reset_setting("cpu.direct_max_rows");
 }
 
 void test_dla(const TransformerModel& m) {

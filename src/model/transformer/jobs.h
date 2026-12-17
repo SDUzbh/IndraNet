@@ -37,7 +37,7 @@ struct Job {
     std::set<std::string> captures{};
 };
 
-// A batch as it ran, for the job's caller: its passes, where their rows are, and their captures or gradients.
+// A batch as it ran, for the job's caller: its passes, where their rows are, and their captures.
 class JobBatch {
   public:
     int64_t size() const { return std::ssize(items_); }
@@ -46,7 +46,7 @@ class JobBatch {
     int64_t first(int64_t s) const;  // pass s's first row in the batch (Output::final_rows)
     // Rows after the final norm unembedded (and softcapped), placed as this batch's passes were.
     Tensor logits_from_final(const Tensor& normed) const;
-    // Pass s's captures (Job::captures: its rows, the first dimension) or gradients (run_gradient_batches).
+    // Pass s's captures (Job::captures: its rows, the first dimension).
     ActivationCache& captured(int64_t s) { return caches_[static_cast<size_t>(s)]; }
 
   private:
@@ -61,18 +61,29 @@ class JobBatch {
 // Job::output says (empty for none).
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
 
-// Attribution patching's GPU batches of steps (plan_gradient_steps' gpu_batches), one after another: each step a
-// whole sequence (pass(step), starting at position 0) with the metric's gradient on its logits (dlogits), the
-// gradients the filter names handed to done(step, gradients).
-void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
-                          const std::function<Segment(int64_t step)>& pass,
-                          const std::function<Tensor(int64_t step, const Tensor& logits)>& dlogits,
-                          const NameFilter& filter, const std::function<void(int64_t step, ActivationCache&&)>& done);
+// Mean ablation and its reference passes can share the cost of starting the GPU.
+void prepare_ablation_jobs(const TransformerModel& m, int64_t length, const std::vector<Tokens>& reference);
+
+// A baseline's captures and final predictor. Step zero reuses the corrupted pass where precision permits.
+struct GradientBaseline {
+    const Tokens& tokens;
+    NameFilter filter;
+    ActivationCache& cache;
+    Tensor logits{};
+};
+
+// Run both baselines and the gradient steps on the corrupted input with each step's embedding hooks.
+// Returns gradients in step order. Step zero is the unedited input.
+std::vector<ActivationCache> run_gradient_job(const TransformerModel& m, GradientBaseline& clean,
+                                              GradientBaseline& corrupt, int64_t steps,
+                                              const std::function<Hooks(int64_t)>& interpolate,
+                                              const std::function<Tensor(const Tensor&)>& dlogits,
+                                              const NameFilter& filter);
 
 // Work with no row batches on the GPU (multiplies of weights only, as composition scores), when `work`
 // multiply-adds repay starting it (plan_work): run(gpu, fp16) with fp16 inputs for a model with fp16 weights, and
 // again in float32 if it returns true (a value too large for fp16; counted as the GPU's own fallbacks,
-// Gpu::half_counts). False if the GPU did not run it (then the caller's CPU path does).
+// Gpu::half_counts). False for CPU execution, including a failed GPU run in mixed mode.
 class Gpu;
 bool run_weights_job(const TransformerModel& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run);
 
