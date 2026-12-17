@@ -5,9 +5,9 @@ The layers and what each may use come from CMakeLists.txt (TFI_LAYERS, tfi_deps_
 may include headers of its own layer and of the layers it depends on: internal ones ("model/transformer/ops.h", or a header
 next to it) and public ones (include/tfi/*.h, each owned by the layer that implements it, PUBLIC_OWNER below).
 Public headers are held to the same rule. A GPU API's headers (Metal, CUDA, ...) may be included only by a
-backend's own folder, src/backend/<name>/, so that nothing else depends on one GPU API. The analyses (src/analysis/)
-run their passes through the job executor (model/transformer/jobs.h) and name no row batch or row pass (EXECUTION). Prints each
-line that breaks a rule; exits 1 if any does.
+backend's own folder, src/backend/<name>/, so that nothing else depends on one GPU API. Analyses request passes,
+jobs and projections through the model layer. Row execution, planning and placement stay in the model.
+Prints each line that breaks a rule and exits 1 if any does.
 Run from the repository root (ctest does): python3 tools/check_layers.py
 """
 import pathlib
@@ -43,10 +43,10 @@ GPU_API = re.compile(r"\s*#\s*(?:include|import)\s+<(Metal|MetalKit|MetalPerform
 # else asks at runtime (detail::Gpu::create, Gpu::any_built, detail::gemm_prefers_batches).
 PLATFORM_MACRO = re.compile(r"\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(TFI_USE_ACCELERATE|TFI_WITH_METAL)\b")
 
-# How a job's passes run: the analyses describe their passes to the job executor (model/transformer/jobs.h), which builds the
-# row batches, places them and runs them. So src/analysis/ names none of these (outside comments).
+# Catch direct use even when another model header includes the planner transitively.
 EXECUTION = re.compile(r"\b(RowBatch|Forward|gradients_rows|run_rows|plan_job|plan_work|plan_together|"
-                       r"plan_gradient_steps|plan_vocabulary|gradients_go_to_gpu|gpu_for_work)\b")
+                       r"plan_prompts|plan_gradient_steps|plan_vocabulary|gradients_go_to_gpu|"
+                       r"gpu_for_work|projection_gpu|external_projection_gpu)\b")
 
 
 def read_layers(cmake: str):
