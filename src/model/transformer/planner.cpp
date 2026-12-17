@@ -167,7 +167,7 @@ std::vector<int64_t> plan_prompts(const TransformerModel& m, const std::vector<i
     if (max_rows <= 0) {
         max_rows = knob_int(Knob::batch_max_rows);
         if (all_logits)  // every row's logits: a bounded block of them per pass
-            max_rows = std::clamp<int64_t>(knob_int(Knob::batch_logits_bytes) / (4 * m.cfg().vocab_size), 1, max_rows);
+            max_rows = std::min(max_rows, logits_row_limit(m));
     }
     const int64_t n = std::ssize(lengths);
     std::vector<int64_t> starts;

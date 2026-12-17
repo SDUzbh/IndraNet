@@ -44,7 +44,6 @@ class JobBatch {
     int64_t layer(int64_t s) const { return layers_[static_cast<size_t>(s)]; }  // where pass s started
     int64_t item(int64_t s) const { return items_[static_cast<size_t>(s)]; }
     int64_t first(int64_t s) const;  // pass s's first row in the batch (Output::final_rows)
-    int64_t rows(int64_t s) const;   // ... and its rows
     // Rows after the final norm unembedded (and softcapped), placed as this batch's passes were.
     Tensor logits_from_final(const Tensor& normed) const;
     // Pass s's captures (Job::captures: its rows, the first dimension) or gradients (run_gradient_batches).
@@ -62,15 +61,17 @@ class JobBatch {
 // Job::output says (empty for none).
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done);
 
-// Single-sequence placement, capturing the requested non-pattern hooks without computing logits.
-// pos < 0 keeps all rows; otherwise each activation contains just that position.
-ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,
-                                 const std::vector<std::string>& points, int64_t pos = -1);
+// A group is one prompt's stages or one stage's positions. block preserves the original
+// CPU multiply shape (zero means the whole group), independent of the workspace limit.
+struct VocabularyRows {
+    int64_t groups, rows;
+    int64_t block = 0;
+    bool serial = false;  // keep individual lens and generation trace readouts on the CPU
+};
 
-// Decode groups of residual rows. Each group's original CPU multiplies were blocks of up to block
-// rows (last one possibly shorter). read(i) borrows a d_model row, done(i, logits) runs in parallel.
-void run_vocabulary(const TransformerModel& m, int64_t groups, int64_t rows, int64_t block,
-                    const std::function<const float*(int64_t)>& read,
+// Fill one d_model row at a time. Independent done callbacks can run in parallel.
+void run_vocabulary(const TransformerModel& m, VocabularyRows layout,
+                    const std::function<void(int64_t, float*)>& fill,
                     const std::function<void(int64_t, std::span<float>)>& done);
 
 // Attribution patching's GPU batches of steps (plan_gradient_steps' gpu_batches), one after another: each step a

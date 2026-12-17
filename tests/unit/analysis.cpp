@@ -67,6 +67,41 @@ void test_logit_lens(const TransformerModel& m) {
     CHECK(lens.back().top_tokens[0] == topk(last.data, 1)[0]);
 }
 
+// The full store observes edits and patterns, including with last-only logits. Selected
+// captures skip logits and keep the same predictor as the full sequence.
+void test_sequence_capture() {
+    const auto m = random_model(tiny(), 9);
+    const Tokens t = seq(11, 27);
+    const std::string pattern = "blocks.0.attn.hook_pattern";
+    auto filter = [&](const std::string& n) { return n == "hook_embed" || n == pattern || n == "hook_final"; };
+    Hooks edit;
+    Intervention zero = Intervention::scale(0.f);
+    zero.positions = {3};
+    edit.add_intervention("hook_embed", zero);
+    const auto before = device();
+    const bool have_gpu = m.gpu() != nullptr;
+    for (const auto dev : {Device::Cpu, Device::Gpu}) {
+        if (dev == Device::Gpu && !have_gpu) continue;
+        set_device(dev);
+        ActivationCache full, reference;
+        Hooks original = edit;
+        original.add_store(filter, reference);
+        const auto expected = m.forward(t, &original, true);
+        const auto logits = m.run_with_cache(t, full, filter, &edit, true);
+        check_close(logits, expected);
+        CHECK(full.size() == 3 && full.contains(pattern));
+        for (const auto& [name, a] : reference) check_close(full.at(name), a);
+        for (float v : full.at("hook_embed").row_view(3)) CHECK(v == 0);
+        const std::vector<std::string> points{"hook_embed", "blocks.0.hook_resid_post", "hook_final"};
+        const auto all = detail::capture_sequence(m, t, points);
+        const auto picked = detail::capture_sequence(m, t, points, 3);
+        CHECK(all.size() == points.size() && picked.size() == points.size());
+        for (const auto& n : points) check_close(picked.at(n), rows(all.at(n), 3, 4));
+        CHECK_THROWS(detail::capture_sequence(m, t, points, std::ssize(t)));
+    }
+    set_device(before);
+}
+
 // Reference the original 64-position products, independently of how the grid groups stages.
 void test_lens_readouts() {
     const auto cfg = tiny([](ModelConfig& c) {
@@ -89,11 +124,26 @@ void test_lens_readouts() {
                 m.run_with_cache(t, cache, [&](const auto& n) { return std::ranges::find(points, n) != points.end(); });
                 set_setting("batching.logits_bytes", 17 * cfg.vocab_size * 4);
                 const auto grid = lens_grid(m, t, 3);
+                // Force a full matrix product split into single-row chunks, even on the scalar path.
+                set_setting("cpu.direct_max_rows", 2);
+                set_setting("batching.logits_bytes", 1);
+                const auto lens = logit_lens_from(m, cache, 2, t[3], 3);
+                Tensor stack({std::ssize(points), cfg.d_model});
+                for (size_t s = 0; s < points.size(); ++s)
+                    std::ranges::copy(cache.at(points[s]).row_view(2), stack.row_view(s).begin());
+                Tensor expected = m.logits_from_final(m.final_norm(stack));
+                reset_setting("cpu.direct_max_rows");
                 reset_setting("batching.logits_bytes");
                 CHECK(grid.k == 3);
                 CHECK(grid.stages == std::vector<std::string>({"embed", "L0.attn", "L1.attn", "L1.mlp"}));
                 CHECK(grid.top_tokens.size() == points.size() * T * 3);
                 for (size_t s = 0; s < points.size(); ++s) {
+                    auto p = expected.row_view(s);
+                    softmax_(p);
+                    CHECK(lens.at(s).stage == grid.stages[s]);
+                    CHECK(lens.at(s).top_tokens == topk(p, 3));
+                    CHECK(lens.at(s).target_rank == rank_of(p, t[3]));
+                    CHECK_NEAR(lens.at(s).target_prob, p[t[3]], 1e-6);
                     const Tensor normed = m.final_norm(cache.at(points[s]));
                     for (int64_t p = 0; p < T; p += 64) {
                         Tensor logits = m.logits_from_final(rows(normed, p, std::min(T, p + 64)));
@@ -2731,7 +2781,7 @@ void test_interventions(const TransformerModel& m) {
         check_close(m.forward_cached(t, c1, &steer_e), m.forward_cached(t, c2, &steer_f));
     }
 
-    // The GPU: one pass, and stacked passes (forward_rows), the same to rounding.
+    // The GPU: one pass and stacked passes, the same to rounding.
     if (!m.gpu()) return;
     detail::set_gpu_min_rows(1);
     detail::set_gpu_min_work(1);
@@ -2774,7 +2824,7 @@ void test_interventions(const TransformerModel& m) {
         for (int64_t r = 0; r < T; ++r) second[static_cast<size_t>(r)] = T + r;
         stacked.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(0, D0, vals, second));
         single.add_intervention("blocks.0.attn.hook_z", Intervention::set_head(0, D0, vals));
-        const Tensor got = m.forward_rows(0, x, rb, &stacked);
+        const Tensor got = detail::Forward::blocks(m, 0, x, rb, &stacked, detail::Output::last_logits);
         set_device(Device::Cpu);
         const Tensor plain = m.forward(t), edited = m.forward(t, &single);
         set_device(dev);

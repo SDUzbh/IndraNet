@@ -1,6 +1,8 @@
 // Unit tests, group "gpu": the GPU paths (with a GPU backend) and the placement rules.
 #include "tests.h"
 
+#include "model/transformer/execution.h"
+
 // Gpu::create picks a backend: TFI_BACKEND=none gives none, an unknown name is an error, a backend's own name
 // gives that backend, and none is found in a build without one. What a backend says it offers is sane.
 void test_backend_registry() {
@@ -388,13 +390,13 @@ void test_gpu_attention_long() {
             std::copy(fin.ptr() + rb.start[s] * d, fin.ptr() + (rb.start[s] + rb.len[s]) * d,
                       want.ptr() + rb.offset[s] * d);
         }
-        const Tensor cpu = m.forward_rows_final(0, x, rb, nullptr);
+        const Tensor cpu = detail::Forward::blocks(m, 0, x, rb, nullptr, detail::Output::final_rows);
         check_close(cpu, want);
         detail::set_gpu_attention(true);
         for (int kernel = 0; kernel < 3; ++kernel) {  // neural accelerators (where available), tiled, per row
             detail::set_gpu_attention_tensor(kernel == 0);
             detail::set_gpu_attention_tiled(kernel < 2);
-            check_close(m.forward_rows_final(0, x, rb, nullptr), cpu);
+            check_close(detail::Forward::blocks(m, 0, x, rb, nullptr, detail::Output::final_rows), cpu);
         }
         detail::set_gpu_attention_tensor(true);
         detail::set_gpu_attention_tiled(true);
@@ -926,7 +928,7 @@ void test_gpu_resident(const TransformerModel& m) {
         auto pass = [&](bool resident, bool fp16, const Hooks* h) {
             detail::set_gpu_resident(resident);
             rb.fp16 = fp16;
-            const Tensor r = m.forward_rows_final(start, x, rb, h);
+            const Tensor r = detail::Forward::blocks(m, start, x, rb, h, detail::Output::final_rows);
             detail::set_gpu_resident(true);
             rb.fp16 = false;
             return r;
@@ -934,7 +936,7 @@ void test_gpu_resident(const TransformerModel& m) {
         const Tensor got = pass(true, false, nullptr);
         check_close(got, stack(fin));
         check_close(got, pass(false, false, nullptr));
-        // forward_rows keeps each segment's last row, and runs the last layer on those rows alone after attention:
+        // last_logits keeps each segment's last row and runs the last layer on those rows alone after attention:
         // the logits of those rows of the every-row pass, on the GPU, per layer and on the CPU. A hook after the
         // last layer's attention still sees every row.
         {
@@ -946,12 +948,12 @@ void test_gpu_resident(const TransformerModel& m) {
             for (int mode = 0; mode < 3; ++mode) {  // GPU-resident, per layer, CPU
                 detail::set_gpu_resident(mode == 0);
                 if (mode == 2) rb.gpu = nullptr;
-                check_close(m.forward_rows(start, x, rb), want);
+                check_close(detail::Forward::blocks(m, start, x, rb, nullptr, detail::Output::last_logits), want);
                 int64_t rows_seen = 0;
                 Hooks after;
                 after.add_capture([&](const std::string& n) { return n == lp(L - 1) + "hook_attn_out"; },
                                   [&](const std::string&, Tensor& a) { rows_seen = a.shape[0]; });
-                check_close(m.forward_rows(start, x, rb, &after), want);
+                check_close(detail::Forward::blocks(m, start, x, rb, &after, detail::Output::last_logits), want);
                 CHECK(rows_seen == rb.rows());
                 detail::set_gpu_resident(true);
                 rb.gpu = m.gpu();
@@ -1624,7 +1626,8 @@ void test_gpu_fp16_matches_rounded(const TransformerModel& m16) {
             for (const bool fp16 : {false, true}) {
                 detail::set_gpu_resident(resident);
                 b16.fp16 = br.fp16 = fp16;
-                CHECK(m16.forward_rows(start, x, b16).data == r.forward_rows(start, x, br).data);
+                CHECK(detail::Forward::blocks(m16, start, x, b16, nullptr, detail::Output::last_logits).data ==
+                      detail::Forward::blocks(r, start, x, br, nullptr, detail::Output::last_logits).data);
             }
     }
     detail::set_gpu_resident(true);

@@ -733,6 +733,22 @@ void test_planner_batches() {
     const std::vector<detail::PlanBatch> capped = detail::make_shared_batches(items, rows, 7, 4);
     CHECK(capped.size() == 3 && std::ranges::none_of(capped, [](const detail::PlanBatch& b) { return b.rows > 7; }));
     for (const detail::PlanBatch& b : capped) CHECK(!b.shared() || b.rows <= 4);
+
+    // Only implicit all-logit batches honor the vocabulary budget. Even a sub-row
+    // budget must make progress, and individual prompts stay intact.
+    const auto m = random_model(tiny(), 17);
+    set_setting("batching.logits_bytes", 1);
+    CHECK(detail::logits_row_limit(m) == 1);
+    CHECK(detail::plan_prompts(m, {2, 1, 1}, 0, true) == std::vector<int64_t>({0, 1, 2, 3}));
+    CHECK(detail::plan_prompts(m, {2, 1, 1}, 0, false) == std::vector<int64_t>({0, 3}));
+    CHECK(detail::plan_prompts(m, {2, 1, 1}, 3, true) == std::vector<int64_t>({0, 2, 3}));
+    reset_setting("batching.logits_bytes");
+    detail::set_gpu_chunk_flops(1);
+    CHECK(detail::gpu_unembed_rows(m, 7) == 1);
+    detail::set_gpu_chunk_flops(2 * m.unembed().numel() * 3);
+    CHECK(detail::gpu_unembed_rows(m, 7) == 3);
+    CHECK(detail::gpu_unembed_rows(m, 2) == 2);
+    detail::set_gpu_chunk_flops(0);
 }
 
 // The capture store's kept memory (core/buffers.h): recycle keeps a tensor's buffer, take_buffer hands it back for

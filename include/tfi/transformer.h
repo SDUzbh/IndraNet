@@ -392,18 +392,17 @@ class TransformerModel {
     // Run only blocks layer..n_layers-1 (then the final norm and unembedding), starting from
     // `resid`, the (T, d_model) input to block `layer`: what hook_resid_pre of that block sees.
     // With a cached blocks.<layer>.hook_resid_pre this reproduces forward() exactly while skipping
-    // the earlier layers, which is how ablation avoids recomputing them (patching uses forward_rows).
+    // the earlier layers.
     Tensor forward_from(int64_t layer, Tensor resid, const Hooks* hooks = nullptr) const;
-    // Internal, for patching: run blocks layer..n_layers-1 on several sequences' rows stacked into
-    // one (rows, d_model) residual (see detail::RowBatch). Hooks see the stacked activations
-    // (hook_pattern is not called). Returns the logits of each segment's last row: (segments, vocab).
+    // Compatibility for internal callers with stacked residuals. The two adapters return
+    // last-row logits per segment and all normalized rows, respectively.
+    [[deprecated("Use detail::Forward::blocks with Output::last_logits")]]
     Tensor forward_rows(int64_t layer, Tensor resid, const detail::RowBatch& batch, const Hooks* hooks = nullptr) const;
-    // Internal, for ablation: like forward_rows, but returns every row after the final norm,
-    // (rows, d_model), for the caller to unembed (logits_from_final) in pieces.
+    [[deprecated("Use detail::Forward::blocks with Output::final_rows")]]
     Tensor forward_rows_final(int64_t layer, Tensor resid, const detail::RowBatch& batch,
                               const Hooks* hooks = nullptr) const;
     // Internal, for attribution patching (needs batch.gpu): forward and backward passes of
-    // several whole sequences stacked as in forward_rows (every segment starts at position 0), from
+    // several whole sequences stacked together (every segment starts at position 0), from
     // `x0`, the (rows, d_model) input to block 0, on the GPU: attention too in GPU-only mode, or where it and
     // its backward pass run on the neural accelerators (Apple10 GPUs, e.g. M5); otherwise attention on the CPU.
     // `dmetric(s, logits)` gives dF/d(logits) for segment s's scalar F, from the logits (1, vocab) of
@@ -492,7 +491,7 @@ class TransformerModel {
     Tensor norm(const std::string& prefix, const ModelConfig& c, const Tensor& x) const;  // over the last dim
     Tensor final_norm(const Tensor& resid) const;          // ln_final (identity for post-norm models)
     Tensor logits_from_final(const Tensor& normed) const;  // unembed + final softcap
-    // The same, with the unembedding on the GPU when `batch` allows it (as in forward_rows).
+    // The same, with the unembedding on the GPU when `batch` allows it.
     Tensor logits_from_final(const Tensor& normed, const detail::RowBatch* batch) const;
     // The input to block 0, (T, d_model): token (+ positional) embeddings, as hook_resid_pre of
     // block 0 sees it, for tokens at positions start, start + 1, ... Calls hook_embed and hook_pos_embed.

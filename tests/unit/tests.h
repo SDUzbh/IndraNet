@@ -15,6 +15,7 @@ void test_cache_and_hooks(const std::string& name, const TransformerModel& m);
 void test_logit_lens(const TransformerModel& m);
 void test_dla(const TransformerModel& m);
 void test_lens_readouts();
+void test_sequence_capture();
 void test_two_hop_scores();
 void test_patch_readout();
 void test_batched_directions();

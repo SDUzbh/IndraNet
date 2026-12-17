@@ -90,8 +90,9 @@ For a logit difference, `Job::logit_tokens` selects the two unembedding rows
 once per job. The executor requests `last_final` and applies the selected
 weights and final logit softcap to each batch. Log-probability metrics still
 use the full vocabulary for normalization.
-Ablation can take normalized residuals and unembed them later. `forward_rows`
-and `forward_rows_final` are adapters for already stacked residuals.
+Ablation can take normalized residuals and unembed them later. Internal callers
+with a prepared layout pass `last_logits` or `final_rows` to `Forward::blocks`.
+The old C++ adapters `forward_rows` and `forward_rows_final` are deprecated.
 
 For a read-only `run_batch` with captures, no logits and no external hooks,
 `RowBatch::stop` is the exclusive block limit. An embedding alone runs zero
@@ -242,15 +243,24 @@ segment and run the unembedding and its backward product in chunks bounded by
 for derivatives. Callbacks still see one row at a time in segment order.
 Small products and single segments keep the per-segment CPU calculation.
 
-`capture_sequence` uses the usual single-sequence placement and an empty
-logit selection. DLA and the logit and Jacobian lenses retain only the
-requested position. The lens grid keeps every position. `run_vocabulary`
-stacks residuals across stages or prompts and reduces the projected rows in
-parallel. It bounds each chunk by 256 rows, `batching.max_rows` and the
-logit byte budget, with a minimum of one row. GPU chunks also respect
-`gpu.chunk_flops` and use FP32 inputs. Small direct CPU products stay
-separate from matrix products, including short tails of a stage, because a
-change in rounding can change token ranks.
+`run_with_cache` and `capture_sequence` share the usual single-sequence
+request. Full captures use the activation store after any edits, including
+attention patterns when requested. The lens grid keeps every position.
+Single-position DLA and the logit and Jacobian lenses select one capture row.
+These analyses request zero output logits from the forward pass.
+
+`run_vocabulary` and `run_layer_projections` use `projection_chunks` to prepare
+rows, reuse GPU buffers and submit FP32 products. If a submission fails in
+CPU + GPU mode, the prepared chunk runs on the CPU before any results are
+delivered. Later chunks stay on the CPU. GPU-only mode propagates the error.
+
+All lens readouts use `run_vocabulary`. Single-prompt and generation trace
+readouts stay serial on the CPU. Batch and grid readouts can stack groups
+and process independent rows in parallel. The chunk size respects 256 rows,
+`batching.max_rows` and the shared logit byte limit, with a minimum of one
+row. GPU vocabulary products also respect `gpu.chunk_flops`. `VocabularyRows`
+keeps each group's original multiply size separate from these limits so a
+short chunk cannot switch between direct dots and GEMM and change token ranks.
 
 Two-hop head scoring packs the writer and reader attention probabilities
 for each intermediate position into tiles. The CPU multiplies these tiles

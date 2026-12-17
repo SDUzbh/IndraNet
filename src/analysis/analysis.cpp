@@ -178,11 +178,10 @@ LensEntry decode_stage(const std::string& label, std::span<float> p, int64_t tar
 }  // namespace
 
 std::vector<LensEntry> detail::decode_stages(const TransformerModel& m, const std::vector<std::string>& labels,
-                                             const Tensor& stack, int64_t target, int64_t k) {
-    Tensor probs = m.logits_from_final(m.final_norm(stack));
+                                             const std::function<void(int64_t, float*)>& fill, int64_t target, int64_t k) {
     std::vector<LensEntry> out(labels.size());
-    for (int64_t s = 0; s < std::ssize(labels); ++s)
-        out[s] = decode_stage(labels[s], probs.row_view(s), target, k);
+    run_vocabulary(m, {.groups = 1, .rows = std::ssize(labels), .serial = true}, fill,
+                   [&](int64_t s, std::span<float> p) { out[s] = decode_stage(labels[s], p, target, k); });
     return out;
 }
 
@@ -196,18 +195,16 @@ std::vector<LensEntry> logit_lens_from(const TransformerModel& m, const Activati
                                        int64_t target, int64_t k) {
     if (target >= 0) check_token(m, target, "target");
     const std::vector<std::pair<std::string, std::string>> stages = lens_stages(m);
-    const int64_t d = m.cfg().d_model, S = std::ssize(stages);
-    // Every stage's row, decoded together: one pass over the unembedding instead of one per stage.
-    Tensor stack({S, d});
-    for (int64_t s = 0; s < S; ++s) {
+    const int64_t d = m.cfg().d_model;
+    auto fill = [&](int64_t s, float* dst) {
         const Tensor& a = cache.at(stages[s].second);
         if (a.dim() != 2 || a.shape[1] != d || row < 0 || row >= a.shape[0])
             throw std::out_of_range(std::format("logit lens: row {} is outside {}", row, stages[s].second));
-        std::copy(a.ptr() + row * d, a.ptr() + (row + 1) * d, stack.ptr() + s * d);
-    }
+        std::copy_n(a.ptr() + row * d, d, dst);
+    };
     std::vector<std::string> labels;
     for (const auto& [label, hook] : stages) labels.push_back(label);
-    return detail::decode_stages(m, labels, stack, target, k);
+    return detail::decode_stages(m, labels, fill, target, k);
 }
 
 std::vector<LensEntry> logit_lens(const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target,
@@ -235,9 +232,11 @@ LensGrid lens_grid(const TransformerModel& m, const Tokens& tokens, int64_t k) {
     out.top_probs.resize(count);
     out.next_prob.assign(S * T, kNaN);
     out.next_rank.assign(S * T, -1);
-    auto read = [&](int64_t i) { return cache.at(stages[i / T].second).row_view(i % T).data(); };
+    auto fill = [&](int64_t i, float* dst) {
+        std::ranges::copy(cache.at(stages[i / T].second).row_view(i % T), dst);
+    };
     // Each stage originally decoded at most 64 positions per multiply.
-    detail::run_vocabulary(m, S, T, 64, read, [&](int64_t i, std::span<float> p) {
+    detail::run_vocabulary(m, {S, T, 64}, fill, [&](int64_t i, std::span<float> p) {
         softmax_(p);
         const auto best = topk(p, k);
         for (int64_t j = 0; j < k; ++j) {
@@ -441,8 +440,10 @@ std::vector<std::vector<LensEntry>> logit_lens_batch(const TransformerModel& m, 
     const auto stages = lens_stages(m);
     const int64_t S = std::ssize(stages);
     std::vector<std::vector<LensEntry>> out(n, std::vector<LensEntry>(S));
-    auto read = [&](int64_t i) { return acts[i / S].at(stages[i % S].second).ptr(); };
-    detail::run_vocabulary(m, n, S, S, read, [&](int64_t i, std::span<float> p) {
+    auto fill = [&](int64_t i, float* dst) {
+        std::copy_n(acts[i / S].at(stages[i % S].second).ptr(), m.cfg().d_model, dst);
+    };
+    detail::run_vocabulary(m, {std::ssize(acts), S}, fill, [&](int64_t i, std::span<float> p) {
         const int64_t t = per_prompt(target, i / S, n, -1, "logit_lens_batch");
         out[i / S][i % S] = decode_stage(stages[i % S].first, p, t, k);
     });

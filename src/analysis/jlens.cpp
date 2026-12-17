@@ -416,20 +416,22 @@ std::vector<LensEntry> jacobian_lens_from(const TransformerModel& m, const Jacob
     if (target >= m.cfg().vocab_size) throw std::out_of_range("target token is outside the vocabulary");
     const std::vector<std::string> points = jacobian_lens_hook_points(m, lens);
     const int64_t d = m.cfg().d_model, S = std::ssize(points), last = m.cfg().n_layers - 1;
-    Tensor stack({S, d});
+    auto layer_at = [&](int64_t s) { return s + 1 < S ? lens.layers[s] : last; };
     std::vector<std::string> labels;
-    for (int64_t s = 0; s < S; ++s) {
+    for (int64_t s = 0; s < S; ++s) labels.push_back(std::format("L{}", layer_at(s)));
+    auto fill = [&](int64_t s, float* dst) {
         const std::string& point = points[static_cast<size_t>(s)];
         const Tensor& a = cache.at(point);
         if (a.dim() != 2 || a.shape[1] != d || row < 0 || row >= a.shape[0])
             throw std::out_of_range(std::format("Jacobian lens: row {} is outside {}", row, point));
-        Tensor h({1, d}, std::vector<float>(a.ptr() + row * d, a.ptr() + (row + 1) * d));
-        const int64_t layer = s + 1 < S ? lens.layers[static_cast<size_t>(s)] : last;
-        if (layer != last) h = lens.transport(layer, h);
-        std::ranges::copy(h.data, stack.ptr() + s * d);
-        labels.push_back(std::format("L{}", layer));
-    }
-    return detail::decode_stages(m, labels, stack, target, k);
+        const int64_t layer = layer_at(s);
+        if (layer == last) std::copy_n(a.ptr() + row * d, d, dst);
+        else {
+            Tensor h({1, d}, std::vector<float>(a.ptr() + row * d, a.ptr() + (row + 1) * d));
+            std::ranges::copy(lens.transport(layer, h).data, dst);
+        }
+    };
+    return detail::decode_stages(m, labels, fill, target, k);
 }
 
 std::vector<LensEntry> jacobian_lens(const TransformerModel& m, const JacobianLens& lens, const Tokens& tokens,

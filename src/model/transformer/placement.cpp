@@ -145,13 +145,19 @@ bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {
     return gpu_only() || ((g_gpu_attention.load() || accelerated) && gpu_attention_fits(m, 0));
 }
 
+int64_t logits_row_limit(const TransformerModel& m) {
+    return std::max<int64_t>(1, knob_int(Knob::batch_logits_bytes) / (4 * m.cfg().vocab_size));
+}
+
+int64_t gpu_unembed_rows(const TransformerModel& m, int64_t rows) {
+    const double by_work = gpu_chunk_flops() / (2.0 * m.unembed().numel());
+    return by_work < rows ? std::max<int64_t>(1, static_cast<int64_t>(by_work)) : rows;
+}
+
 int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments) {
     if (segments < 2) return 1;
     const double weights = static_cast<double>(m.unembed().numel());
-    const int64_t bytes = knob_int(Knob::batch_logits_bytes);
-    int64_t rows = std::min(segments, bytes / (4 * m.cfg().vocab_size));
-    const double by_work = gpu_chunk_flops() / (2 * weights);
-    if (by_work < rows) rows = static_cast<int64_t>(by_work);
+    const int64_t rows = gpu_unembed_rows(m, std::min(segments, logits_row_limit(m)));
     // Two extra GPU submissions: on M5 Pro, worthwhile at 64 rows of 2048 x 128 or two rows of
     // 32768 x 256, but slower at 16 rows of 2048 x 128. Keep the single-row path regardless of size.
     return rows > 1 && rows * weights >= (1 << 24) ? rows : 1;

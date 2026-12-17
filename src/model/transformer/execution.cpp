@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 
 #include "core/buffers.h"
@@ -251,11 +252,13 @@ Tensor Forward::run() {
         rows.whole = true;
         if (first.layer < m.cfg().n_layers) rows.gpu = single_pass_gpu(m, first.layer, first.len);
     }
-    if (kind == Kind::sequence && !capture) {
-        // Plain forward uses the caller's hook functions in place. Cached steps run copies.
+    if (kind == Kind::sequence && !first.capture_rows) {
+        // Plain forward uses the caller's hooks in place. Full captures use the store
+        // after any edits, retaining attention patterns and reusable cache buffers.
         if (first.tokens && shared && shared->has_positions()) hooks = shared->at_positions(first.start, first.len);
-        else if (!storage) active = shared;
+        else if (!storage && !first.captured) active = shared;
         else if (shared) hooks.extend(*shared);
+        if (first.captured) hooks.add_store(capture, *first.captured);
     } else {
         if (shared) hooks.extend(*shared);
         auto collect = [&] {
@@ -422,11 +425,12 @@ Tensor TransformerModel::forward_rows(int64_t layer, Tensor x, const detail::Row
 
 namespace {
 Tensor single_pass(const TransformerModel& m, detail::Segment s, const Hooks* hooks, bool last_only,
-                   KVCache* cache = nullptr) {
+                   KVCache* cache = nullptr, NameFilter capture = {}) {
     if (last_only) s.pick = {s.len - 1};
     detail::Forward request{m, {&s, 1}, detail::Output::logits};
     request.kind = detail::Forward::Kind::sequence;
     request.shared = hooks;
+    request.capture = std::move(capture);
     if (cache) request.use(*cache, s.tokens ? detail::StateUpdate::append : detail::StateUpdate::overwrite);
     return request.run();
 }
@@ -434,6 +438,23 @@ Tensor single_pass(const TransformerModel& m, detail::Segment s, const Hooks* ho
 
 Tensor TransformerModel::forward(const Tokens& tokens, const Hooks* hooks, bool last_only) const {
     return single_pass(*this, {.len = std::ssize(tokens), .tokens = &tokens}, hooks, last_only);
+}
+
+Tensor TransformerModel::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter,
+                                       const Hooks* hooks, bool last_only) const {
+    return single_pass(*this, {.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache},
+                       hooks, last_only, nullptr, std::move(filter));
+}
+
+ActivationCache detail::capture_sequence(const TransformerModel& m, const Tokens& tokens,
+                                         const std::vector<std::string>& points, int64_t pos) {
+    ActivationCache cache;
+    Segment s{.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache};
+    s.pick.emplace();  // No logits. Keep hook_final and the usual single-sequence placement.
+    if (pos >= 0) s.capture_rows = {pos};
+    const std::set<std::string> names(points.begin(), points.end());
+    single_pass(m, std::move(s), nullptr, false, nullptr, [&](const std::string& n) { return names.contains(n); });
+    return cache;
 }
 
 Tensor TransformerModel::forward_from(int64_t layer, Tensor x, const Hooks* hooks) const {

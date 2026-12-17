@@ -75,7 +75,7 @@ Gpu* cached_pass_gpu(const TransformerModel& m, int64_t rows, bool fresh);
 // Whether the GPU's attention kernels take every layer from `layer` on (Gpu::kMaxHeadDim).
 bool gpu_attention_fits(const TransformerModel& m, int64_t layer);
 
-// Batched passes (TransformerModel::forward_rows) with a GPU in `batch`: whether a linear layer over x's rows
+// Batched passes with a GPU in `batch`: whether a linear layer over x's rows
 // multiplies on the GPU; whether the unembedding does (a single pass's too: its rows were already judged worth it);
 // whether the blocks run there with the residual stream kept on the GPU (TransformerModel::run_rows), R rows; and
 // whether their attention does too from `layer` on. (The unembedding of a batched pass with float32 multiplies stays on
@@ -90,6 +90,9 @@ bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, in
 // CPU's backward pass (M5 Pro, 0.9B model, attribution patching with 4 steps: 3.0 s against 5.0 at 1024 tokens,
 // 8.3 against 23.4 at 2048) and no pattern is kept per segment.
 bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu);
+// Bound FP32 logit storage and GPU work separately. A single vocabulary row always runs.
+int64_t logits_row_limit(const TransformerModel& m);
+int64_t gpu_unembed_rows(const TransformerModel& m, int64_t rows);
 // Last-position gradient passes: segments per GPU unembedding and its backward product, or 1 for the
 // original per-segment CPU path. The two products share the same vocabulary-sized workspace.
 int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments);

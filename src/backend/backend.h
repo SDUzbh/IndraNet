@@ -98,7 +98,7 @@ class Gpu {
 };
 
 // Operations on GPU-resident fp32 buffers ("slots"), recorded and then run as one GPU submission:
-// how TransformerModel::forward_rows keeps a batched pass's residual stream on the GPU, with one round trip per
+// how the model keeps a batched pass's residual stream on the GPU, with one round trip per
 // layer (q, k, v come back for attention on the CPU, z goes in). Slots are numbered by the caller;
 // the CPU reads and writes them through data() between runs. One per thread; the Gpu must outlive
 // it. Weights are cached as in Gpu::linear.

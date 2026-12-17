@@ -26,8 +26,10 @@
   exact patching for a site with a linear effect. Mixed patching verifies the top-K
   estimates and reproduces exact patching when every site is verified. Baseline
   metrics must match a last-row pass ending at the predictor, even with a suffix.
-  Lens tests compare token IDs, probabilities and ranks across chunk boundaries
-  and short final blocks. Two-hop scores are checked against explicit sums over
+  Lens tests compare token IDs, probabilities and ranks across chunk boundaries,
+  including single-row chunks of a larger matrix product. Capture tests compare
+  edited full stores with explicit hooks and selected rows with full activations.
+  Two-hop scores are checked against explicit sums over
   intermediate tokens, including tied pairs. Paired patch readouts are checked
   against full logits with softcaps, identical token IDs and both weight formats.
 - **GPU tests** compare resident passes with CPU and per-layer execution across

@@ -1664,12 +1664,4 @@ HalfCounts TransformerModel::half_counts() const {
     return {};
 }
 
-Tensor TransformerModel::run_with_cache(const Tokens& tokens, ActivationCache& cache, NameFilter filter,
-                             const Hooks* hooks, bool last_only) const {
-    Hooks all;
-    if (hooks) all.extend(*hooks);
-    all.add_store(std::move(filter), cache);
-    return forward(tokens, &all, last_only);
-}
-
 }  // namespace tfi

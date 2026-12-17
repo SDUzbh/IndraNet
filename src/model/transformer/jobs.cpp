@@ -16,7 +16,6 @@
 namespace tfi::detail {
 
 int64_t JobBatch::first(int64_t s) const { return rb_->offset.at(static_cast<size_t>(s)); }
-int64_t JobBatch::rows(int64_t s) const { return rb_->len.at(static_cast<size_t>(s)); }
 Tensor JobBatch::logits_from_final(const Tensor& normed) const { return m_->logits_from_final(normed, rb_); }
 
 void run_job(const TransformerModel& m, const Job& job, const std::function<void(JobBatch&, const Tensor& out)>& done) {
@@ -90,21 +89,6 @@ void run_job(const TransformerModel& m, const Job& job, const std::function<void
     });
 }
 
-ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,
-                                 const std::vector<std::string>& points, int64_t pos) {
-    ActivationCache cache;
-    Segment s{.len = std::ssize(tokens), .tokens = &tokens, .captured = &cache};
-    // Empty selection retains hook_final and the sequence's normal precision/attention policy.
-    s.pick.emplace();
-    if (pos >= 0) s.capture_rows = {pos};
-    Forward request{m, {&s, 1}, Output::logits};
-    request.kind = Forward::Kind::sequence;
-    const std::set<std::string> names(points.begin(), points.end());
-    request.capture = [&](const std::string& n) { return names.contains(n); };
-    request.run();
-    return cache;
-}
-
 void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
                           const std::function<Segment(int64_t step)>& pass,
                           const std::function<Tensor(int64_t step, const Tensor&)>& dlogits, const NameFilter& filter,
@@ -132,56 +116,78 @@ bool run_weights_job(const TransformerModel& m, double work, const std::function
     return !overflow || !run(*gpu, false);
 }
 
-void run_vocabulary(const TransformerModel& m, int64_t groups, int64_t rows, int64_t block,
-                    const std::function<const float*(int64_t)>& read,
+namespace {
+
+Gpu* projection_gpu(const TransformerModel& m, int64_t rows, int64_t batch, double weights) {
+    return batch >= gpu_rows(m, false) ? plan_work(m, rows * weights) : nullptr;
+}
+
+// A submission owns the input in slot 0 until all projections finish. On a GPU failure
+// replay the prepared chunk on the CPU before delivering any outputs. Never retry callbacks.
+void projection_chunks(int64_t rows, int64_t width, int64_t batch, Gpu* gpu,
+                       const auto& prepare, const auto& record, const auto& finish) {
+    std::optional<Gpu::Seq> seq;
+    for (int64_t first = 0; first < rows; first += batch) {
+        const int64_t n = std::min(rows - first, batch);
+        Tensor x({n, width});
+        prepare(first, x);
+        if (gpu) {
+            try {
+                if (!seq) seq.emplace(*gpu);
+                std::ranges::copy(x.data, seq->reserve(0, x.numel()));
+                record(*seq, n);
+                seq->run(false);  // FP32 inputs even with FP16 weights
+            } catch (const std::runtime_error&) {
+                if (gpu_only()) throw;
+                seq.reset();
+                gpu = nullptr;
+            }
+        }
+        finish(first, x, seq ? &*seq : nullptr);
+    }
+}
+
+}  // namespace
+
+void run_vocabulary(const TransformerModel& m, VocabularyRows layout,
+                    const std::function<void(int64_t, float*)>& fill,
                     const std::function<void(int64_t, std::span<float>)>& done) {
-    if (!groups || !rows) return;
+    const int64_t rows = layout.rows, block = layout.block ? layout.block : rows;
+    if (!layout.groups || !rows) return;
     const int64_t d = m.cfg().d_model, V = m.cfg().vocab_size;
-    const int64_t limit = std::min<int64_t>({256, knob_int(Knob::batch_max_rows),
-                                            std::max<int64_t>(1, knob_int(Knob::batch_logits_bytes) / (4 * V))});
-    // CPU direct dots and matrix multiplies round differently, enough to move ranks. Separate
-    // originally direct groups (including a short tail per stage) before stacking like rows.
+    const int64_t limit = std::min<int64_t>({256, knob_int(Knob::batch_max_rows), logits_row_limit(m)});
+    // Direct dots and GEMM round differently. Separate short tails before stacking like rows.
     const int64_t direct = knob_int(Knob::direct_max_rows);
     const int64_t tail = block <= direct ? rows : (rows % block <= direct ? rows % block : 0);
     auto project = [&](int64_t offset, int64_t length, bool small) {
-        const int64_t total = groups * length;
+        const int64_t total = layout.groups * length;
         if (!total) return;
         auto index = [&](int64_t i) { return i / length * rows + offset + i % length; };
         int64_t batch = std::min(total, small ? std::min(limit, direct) : limit);
-        const double weights = m.unembed().numel();
-        Gpu* gpu = !small && batch >= gpu_rows(m, false) ? plan_work(m, total * weights) : nullptr;
-        if (gpu) {
-            const double by_work = gpu_chunk_flops() / (2 * weights);
-            if (by_work < batch) batch = std::max<int64_t>(1, static_cast<int64_t>(by_work));
-        }
-        std::optional<Gpu::Seq> seq;
-        for (int64_t first = 0; first < total; first += batch) {
-            const int64_t n = std::min(total - first, batch);
-            Tensor x({n, d});
-            for (int64_t i = 0; i < n; ++i) std::copy_n(read(index(first + i)), d, x.ptr() + i * d);
-            const Tensor normed = m.final_norm(x);
-            if (gpu) {
-                try {
-                    if (!seq) seq.emplace(*gpu);
-                    std::ranges::copy(normed.data, seq->reserve(0, n * d));
-                    seq->reserve(1, n * V);
-                    seq->linear(0, 1, n, m.unembed(), nullptr);
-                    seq->run(false);  // FP32 inputs even with FP16 weights
-                } catch (const std::runtime_error&) {
-                    if (gpu_only()) throw;
-                    seq.reset();
-                    gpu = nullptr;
-                }
-            }
+        Gpu* gpu = small || layout.serial ? nullptr : projection_gpu(m, total, batch, m.unembed().numel());
+        if (gpu) batch = gpu_unembed_rows(m, batch);
+        auto prepare = [&](int64_t first, Tensor& x) {
+            for (int64_t i = 0; i < x.shape[0]; ++i) fill(index(first + i), x.ptr() + i * d);
+            x = m.final_norm(x);
+        };
+        auto record = [&](Gpu::Seq& seq, int64_t n) {
+            seq.reserve(1, n * V);
+            seq.linear(0, 1, n, m.unembed(), nullptr);
+        };
+        auto finish = [&](int64_t first, const Tensor& x, Gpu::Seq* seq) {
             Tensor cpu;
-            if (!seq) cpu = small ? linear(normed, m.unembed()) : linear_gemm(normed, m.unembed());
+            if (!seq) cpu = small ? linear(x, m.unembed()) : linear_gemm(x, m.unembed());
             float* logits = seq ? seq->data(1) : cpu.ptr();
-            parallel_for(n, [&](int64_t i) {
+            auto consume = [&](int64_t i) {
                 float* p = logits + i * V;
                 final_softcap_(m.cfg(), p, V);
                 done(index(first + i), {p, static_cast<size_t>(V)});
-            });
-        }
+            };
+            if (layout.serial) {
+                for (int64_t i = 0; i < x.shape[0]; ++i) consume(i);
+            } else parallel_for(x.shape[0], consume);
+        };
+        projection_chunks(total, d, batch, gpu, prepare, record, finish);
     };
     project(0, rows - tail, false);
     project(rows - tail, tail, true);
@@ -203,34 +209,22 @@ void run_layer_projections(const TransformerModel& m, int64_t rows, std::span<co
         columns += w->shape[1];
     }
     const int64_t batch = projection_rows(rows, d + columns);
-    Gpu* gpu = batch >= gpu_rows(m, false) ? plan_work(m, double(rows) * d * columns) : nullptr;
-    std::optional<Gpu::Seq> seq;
-    for (int64_t first = 0; first < rows; first += batch) {
-        const int64_t count = std::min(rows - first, batch);
-        Tensor x({count, d});
-        prepare(first, x);
-        if (gpu) {
-            try {
-                if (!seq) seq.emplace(*gpu);
-                std::ranges::copy(x.data, seq->reserve(0, x.numel()));
-                for (int64_t l = 0; l < layers; ++l) {
-                    if (!weights[l]) continue;
-                    seq->reserve(l + 1, count * weights[l]->shape[1]);
-                    seq->linear_t(0, l + 1, count, *weights[l]);
-                }
-                seq->run(false);
-            } catch (const std::runtime_error&) {
-                if (gpu_only()) throw;
-                seq.reset();
-                gpu = nullptr;  // replay this chunk on the CPU before handing back any results
-            }
+    Gpu* gpu = projection_gpu(m, rows, batch, double(d) * columns);
+    auto record = [&](Gpu::Seq& seq, int64_t n) {
+        for (int64_t l = 0; l < layers; ++l) {
+            if (!weights[l]) continue;
+            seq.reserve(l + 1, n * weights[l]->shape[1]);
+            seq.linear_t(0, l + 1, n, *weights[l]);
         }
+    };
+    auto finish = [&](int64_t, const Tensor& x, Gpu::Seq* seq) {
         for (int64_t l = 0; l < layers; ++l) {
             if (!weights[l]) done(l, x, {});
-            else if (seq) done(l, x, {seq->data(l + 1), static_cast<size_t>(count * weights[l]->shape[1])});
+            else if (seq) done(l, x, {seq->data(l + 1), static_cast<size_t>(x.shape[0] * weights[l]->shape[1])});
             else done(l, x, matmul(x, *weights[l]).data);
         }
-    }
+    };
+    projection_chunks(rows, d, batch, gpu, prepare, record, finish);
 }
 
 Tensor project_external(const TransformerModel& m, const Tensor& x, const Weight& w) {

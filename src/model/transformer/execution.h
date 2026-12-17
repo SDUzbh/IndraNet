@@ -81,10 +81,14 @@ struct Forward {
     Tensor input(const Hooks* hooks) const;
     Tensor run();
 
-    // Compatibility entry for a caller that already has stacked residuals and a layout.
+    // Run the block range on already stacked residuals and a prepared layout.
     static Tensor blocks(const TransformerModel& m, int64_t layer, Tensor x, const RowBatch& rows, const Hooks* hooks,
                          Output output, std::span<const Segment> segments = {});
 };
+
+// Single-sequence placement with no logits. A negative position retains all rows.
+ActivationCache capture_sequence(const TransformerModel& m, const Tokens& tokens,
+                                 const std::vector<std::string>& points, int64_t pos = -1);
 
 // Attribution steps consume only the final predictor. Generic callbacks still receive all logits.
 // The compact GPU path reports block gradients, as in run_gradient_batches.
