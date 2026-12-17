@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -73,5 +74,13 @@ void run_gradient_batches(const TransformerModel& m, const GradientPlan& plan,
 // Gpu::half_counts). False if the GPU did not run it (then the caller's CPU path does).
 class Gpu;
 bool run_weights_job(const TransformerModel& m, double work, const std::function<bool(Gpu& gpu, bool fp16)>& run);
+
+// Fill each (rows, d_model) batch with prepare(first, x), then call done(layer, x, x W_layer)
+// in order. A null model weight gives an empty span. Results are borrowed until done returns.
+void run_layer_projections(const TransformerModel& m, int64_t rows, std::span<const Weight* const> weights,
+                           const std::function<void(int64_t, Tensor&)>& prepare,
+                           const std::function<void(int64_t, const Tensor&, std::span<const float>)>& done);
+// x W with a caller-owned matrix that need only live until this call returns.
+Tensor project_external(const TransformerModel& m, const Tensor& x, const Weight& w);
 
 }  // namespace tfi::detail

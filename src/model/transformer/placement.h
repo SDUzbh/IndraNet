@@ -42,6 +42,8 @@ double block_weights_per_layer(const TransformerModel& m);
 // then small against the CPU's work). Measured on an M5 Pro: with 256 rows for every model, Llama 3.2 1B and Qwen3 4B
 // left the GPU idle on 128-token prompts and short patching runs that it does 4 to 15 times faster.
 int64_t gpu_rows(const TransformerModel& m, bool fp16);
+// Whether the product is large enough to pay for staging an external weight on a running GPU.
+bool staged_product_on_gpu(int64_t rows, int64_t weights, bool half);
 
 // The model's GPU for `work` multiply-adds, or null (then the CPU does it): only above gpu_min_work, unless the GPU
 // has started already (its start-up is paid), and never with Device::Cpu.
@@ -88,6 +90,9 @@ bool batch_attention_on_gpu(const TransformerModel& m, const RowBatch& batch, in
 // CPU's backward pass (M5 Pro, 0.9B model, attribution patching with 4 steps: 3.0 s against 5.0 at 1024 tokens,
 // 8.3 against 23.4 at 2048) and no pattern is kept per segment.
 bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu);
+// Last-position gradient passes: segments per GPU unembedding and its backward product, or 1 for the
+// original per-segment CPU path. The two products share the same vocabulary-sized workspace.
+int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments);
 // Whether GPU attention uses the tiled kernels (set_gpu_attention_tiled).
 bool gpu_attention_tiled();
 

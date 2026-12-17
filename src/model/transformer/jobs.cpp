@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 
 #include "backend/backend.h"
@@ -9,6 +10,7 @@
 #include "model/transformer/impl.h"
 #include "model/transformer/placement.h"
 #include "support/parallel.h"
+#include "support/settings.h"
 
 namespace tfi::detail {
 
@@ -95,6 +97,82 @@ bool run_weights_job(const TransformerModel& m, double work, const std::function
     const bool overflow = run(*gpu, half);
     if (half) gpu->count_half(overflow);
     return !overflow || !run(*gpu, false);
+}
+
+// Bound the FP32 input and projected rows of one submission to 64 MiB, or one wider row.
+static int64_t projection_rows(int64_t rows, int64_t width) {
+    return std::min({rows, knob_int(Knob::batch_max_rows), std::max<int64_t>(1, (1 << 24) / width)});
+}
+
+void run_layer_projections(const TransformerModel& m, int64_t rows, std::span<const Weight* const> weights,
+                           const std::function<void(int64_t, Tensor&)>& prepare,
+                           const std::function<void(int64_t, const Tensor&, std::span<const float>)>& done) {
+    const int64_t d = m.cfg().d_model, layers = std::ssize(weights);
+    int64_t columns = 0;
+    for (const Weight* w : weights) {
+        if (!w) continue;
+        if (w->dim() != 2 || w->shape[0] != d) throw std::invalid_argument("layer projection needs d_model rows");
+        columns += w->shape[1];
+    }
+    const int64_t batch = projection_rows(rows, d + columns);
+    Gpu* gpu = batch >= gpu_rows(m, false) ? plan_work(m, double(rows) * d * columns) : nullptr;
+    std::optional<Gpu::Seq> seq;
+    for (int64_t first = 0; first < rows; first += batch) {
+        const int64_t count = std::min(rows - first, batch);
+        Tensor x({count, d});
+        prepare(first, x);
+        if (gpu) {
+            try {
+                if (!seq) seq.emplace(*gpu);
+                std::ranges::copy(x.data, seq->reserve(0, x.numel()));
+                for (int64_t l = 0; l < layers; ++l) {
+                    if (!weights[l]) continue;
+                    seq->reserve(l + 1, count * weights[l]->shape[1]);
+                    seq->linear_t(0, l + 1, count, *weights[l]);
+                }
+                seq->run(false);
+            } catch (const std::runtime_error&) {
+                if (gpu_only()) throw;
+                seq.reset();
+                gpu = nullptr;  // replay this chunk on the CPU before handing back any results
+            }
+        }
+        for (int64_t l = 0; l < layers; ++l) {
+            if (!weights[l]) done(l, x, {});
+            else if (seq) done(l, x, {seq->data(l + 1), static_cast<size_t>(count * weights[l]->shape[1])});
+            else done(l, x, matmul(x, *weights[l]).data);
+        }
+    }
+}
+
+Tensor project_external(const TransformerModel& m, const Tensor& x, const Weight& w) {
+    if (x.dim() != 2 || w.dim() != 2 || x.shape[1] != w.shape[0])
+        throw std::invalid_argument("project_external: incompatible matrix shapes");
+    const int64_t n = x.shape[0], d = x.shape[1], k = w.shape[1];
+    if (!n || !d || !k) return matmul(x, w);
+    const int64_t rows = projection_rows(n, d + k);
+    Gpu* gpu = staged_product_on_gpu(rows, w.numel(), w.is_fp16()) ? plan_work(m, double(n) * w.numel()) : nullptr;
+    if (!gpu) return matmul(x, w);
+    try {
+        // Stage once per call. The model's GPU weight cache would keep the caller's matrix alive.
+        Gpu::Batch batch(*gpu);
+        const int b = batch.buffer(w.numel(), w.is_fp16());
+        if (w.is_fp16()) std::copy_n(w.f16(), w.numel(), batch.halves(b));
+        else std::copy_n(w.f32_data(), w.numel(), batch.floats(b));
+        const int a = batch.buffer(rows * d), c = batch.buffer(rows * k);
+        Tensor out({n, k});
+        for (int64_t i = 0; i < n; i += rows) {
+            const int64_t count = std::min(rows, n - i);
+            std::copy_n(x.ptr() + i * d, count * d, batch.floats(a));
+            batch.matmul({a, 0, d}, {b, 0, k}, {c, 0, k}, count, k, d, false);
+            batch.run();
+            std::copy_n(batch.floats(c), count * k, out.ptr() + i * k);
+        }
+        return out;
+    } catch (const std::runtime_error&) {
+        if (gpu_only()) throw;
+        return matmul(x, w);
+    }
 }
 
 }  // namespace tfi::detail

@@ -73,8 +73,7 @@ void check_token(const TransformerModel& m, int64_t t, const char* what) {
 // Unembedding direction for the metric: W_U[target] - W_U[other] (or W_U[target]).
 std::vector<float> logit_direction(const TransformerModel& m, int64_t target, int64_t other) {
     const Weight& U = m.unembed();
-    const Tensor ut = U.row(target);
-    std::vector<float> u(ut.data);
+    std::vector<float> u = U.row(target).data;
     if (other >= 0) {
         const Tensor uo = U.row(other);
         for (size_t j = 0; j < u.size(); ++j) u[j] -= uo.data[j];
@@ -246,80 +245,115 @@ std::vector<std::string> dla_hook_points(const TransformerModel& m) {
     return out;
 }
 
+namespace {
+
+struct DlaRow {
+    const ActivationCache& cache;
+    int64_t row;
+    DLAResult& result;
+    float bias = 0;
+
+    std::span<const float> at(const std::string& name, int64_t width) const {
+        const Tensor& a = cache.at(name);
+        if (a.dim() < 2 || row < 0 || row >= a.shape[0] || a.numel() / a.shape[0] != width)
+            throw std::out_of_range(std::format("direct logit attribution: row {} is outside {}", row, name));
+        return {a.ptr() + row * width, static_cast<size_t>(width)};
+    }
+
+    void push(std::string label, float value) {
+        result.labels.push_back(std::move(label));
+        result.values.push_back(value);
+        result.sum += value;
+    }
+
+    // Each prompt has its own target and final norm. Fold the latter into the direction
+    // once, so that every head can use the same row of w.
+    void prepare(const TransformerModel& m, int64_t target, int64_t other, std::span<float> w) {
+        const auto& cfg = m.cfg();
+        const int64_t d = cfg.d_model;
+        const auto u = logit_direction(m, target, other);
+        result.actual = dot(u, at("hook_final", d));
+        const auto resid = at(lp(cfg.n_layers - 1) + "hook_resid_post", d);
+        if (cfg.has_norm()) {
+            const Tensor& gamma = m.weight("ln_final.weight").f32();
+            double mean = 0, sq = 0;
+            if (cfg.layernorm()) {
+                for (float v : resid) mean += v;
+                mean /= d;
+            }
+            for (float v : resid) sq += (v - mean) * (v - mean);
+            const float inv = 1.f / std::sqrt(static_cast<float>(sq / d) + static_cast<float>(cfg.norm_eps));
+            for (int64_t j = 0; j < d; ++j) w[j] = u[j] * gamma.data[j] * inv;
+            if (const Weight* beta = m.weight_or_null("ln_final.bias")) bias = dot(u, beta->f32().data);
+            if (cfg.layernorm()) {
+                double wm = 0;
+                for (float v : w) wm += v;
+                wm /= d;
+                for (float& v : w) v -= static_cast<float>(wm);
+            }
+        } else std::ranges::copy(u, w.begin());
+        push("embed", dot(w, at("hook_embed", d)));
+        if (cache.contains("hook_pos_embed")) push("pos_embed", dot(w, at("hook_pos_embed", d)));
+    }
+};
+
+using DlaTokens = std::pair<int64_t, int64_t>;  // target, other
+
+// Stack the metric directions across prompts. Each layer reads W_O once per batch.
+// On the GPU one submission projects all layers, with FP32 inputs even for half weights.
+std::vector<DLAResult> attribute_rows(const TransformerModel& m, std::span<const ActivationCache> caches, int64_t row,
+                                      std::span<const DlaTokens> tokens) {
+    const int64_t n = std::ssize(caches), d = m.cfg().d_model, L = m.cfg().n_layers;
+    std::vector<DLAResult> result(n);
+    if (!n) return result;
+    std::vector<const Weight*> projections(L);
+    for (int64_t l = 0; l < L; ++l)
+        if (!m.layer_cfg(l).sandwich_norm()) projections[l] = &m.weight(lp(l) + "attn.o_proj.weight");
+    std::vector<DlaRow> rows;
+    auto prepare = [&](int64_t first, Tensor& w) {
+        rows.clear();
+        rows.reserve(w.shape[0]);
+        for (int64_t i = 0; i < w.shape[0]; ++i) {
+            auto [target, other] = tokens[first + i];
+            rows.push_back({caches[first + i], row, result[first + i]});
+            rows.back().prepare(m, target, other, w.row_view(i));
+        }
+    };
+    auto attribute = [&](int64_t l, const Tensor& w, std::span<const float> projected) {
+        const ModelConfig& c = m.layer_cfg(l);
+        const std::string prefix = lp(l);
+        const int64_t H = c.n_heads, D = c.head_dim();
+        const Weight* bo = m.weight_or_null(prefix + "attn.o_proj.bias");
+        for (int64_t i = 0; i < w.shape[0]; ++i) {
+            auto& r = rows[i];
+            const auto dir = w.row_view(i);
+            if (projected.empty()) {  // sandwich norm: only the whole attention output is additive
+                r.push(std::format("L{}.attn", l), dot(dir, r.at(prefix + "hook_attn_out", d)));
+            } else {
+                const auto z = r.at(prefix + "attn.hook_z", H * D);
+                const auto g = projected.subspan(i * H * D, H * D);
+                for (int64_t h = 0; h < H; ++h)
+                    r.push(head_label(l, h), dot(g.subspan(h * D, D), z.subspan(h * D, D)));
+                if (bo) r.push(std::format("L{}.attn_bias", l), dot(dir, bo->f32().data));
+            }
+            if (c.has_mlp()) r.push(std::format("L{}.mlp", l), dot(dir, r.at(prefix + "hook_mlp_out", d)));
+            if (l + 1 == L && r.bias != 0) r.push("final_norm_bias", r.bias);
+        }
+    };
+    detail::run_layer_projections(m, n, projections, prepare, attribute);
+    return result;
+}
+
+}  // namespace
+
 DLAResult direct_logit_attribution_from(const TransformerModel& m, const ActivationCache& cache, int64_t row,
                                         int64_t target, int64_t other) {
     check_dla_model(m);
     check_token(m, target, "target");
     if (other >= 0) check_token(m, other, "other");
-    const ModelConfig& cfg = m.cfg();
-    const int64_t d = cfg.d_model, L = cfg.n_layers;
-    auto at_row = [&](const std::string& name, int64_t width) {  // row `row` of a (rows, width...) activation
-        const Tensor& a = cache.at(name);
-        if (a.dim() < 2 || row < 0 || row >= a.shape[0] || a.numel() / a.shape[0] != width)
-            throw std::out_of_range(std::format("direct logit attribution: row {} is outside {}", row, name));
-        return std::span<const float>(a.ptr() + row * width, static_cast<size_t>(width));
-    };
-    const std::vector<float> u = logit_direction(m, target, other);
-
-    // Final norm as a fixed linear map: f(c) = gamma * (c - mean(c)) / sigma for LayerNorm,
-    // gamma * c / rms for RMSNorm, with sigma / rms taken from the real final residual.
-    const std::span<const float> resid = at_row(lp(L - 1) + "hook_resid_post", d);
-    std::vector<float> w(u);  // u * gamma / scale
-    bool center = false;
-    float bias_term = 0;
-    if (cfg.has_norm()) {
-        const Tensor& gamma = m.weight("ln_final.weight").f32();
-        double mean = 0, sq = 0;
-        for (int64_t j = 0; j < d; ++j) mean += resid[j];
-        mean /= d;
-        if (cfg.layernorm()) {
-            for (int64_t j = 0; j < d; ++j) sq += (resid[j] - mean) * (resid[j] - mean);
-            center = true;
-        } else {
-            for (int64_t j = 0; j < d; ++j) sq += double(resid[j]) * resid[j];
-        }
-        const float inv = 1.0f / std::sqrt(static_cast<float>(sq / d) + static_cast<float>(cfg.norm_eps));
-        for (int64_t j = 0; j < d; ++j) w[j] = u[j] * gamma.data[j] * inv;
-        if (const Weight* beta = m.weight_or_null("ln_final.bias")) bias_term = dot(u, beta->f32().data);
-    }
-    // LayerNorm's centring is linear too: w . (c - mean(c)) = (w - mean(w)) . c.
-    if (center) {
-        double wm = 0;
-        for (float v : w) wm += v;
-        wm /= d;
-        for (float& v : w) v -= static_cast<float>(wm);
-    }
-    auto contribution = [&](std::span<const float> c) { return dot(w, c); };
-
-    DLAResult res;
-    auto push = [&](const std::string& label, float v) {
-        res.labels.push_back(label);
-        res.values.push_back(v);
-        res.sum += v;
-    };
-    push("embed", contribution(at_row("hook_embed", d)));
-    if (cache.contains("hook_pos_embed")) push("pos_embed", contribution(at_row("hook_pos_embed", d)));
-    const Tensor wrow({1, d}, w);
-    for (int64_t i = 0; i < L; ++i) {
-        const ModelConfig& c = m.layer_cfg(i);
-        if (c.sandwich_norm()) {  // per-head outputs pass through a norm; attribute the layer
-            push(std::format("L{}.attn", i), contribution(at_row(lp(i) + "hook_attn_out", d)));
-        } else {
-            // Head h writes o_proj's columns h*D..(h+1)*D times z_h, so its part is (w W_O)[h*D..] . z_h:
-            // one pass over W_O for the layer, then a dot of D per head.
-            const int64_t H = c.n_heads, D = c.head_dim();
-            const std::span<const float> z = at_row(lp(i) + "attn.hook_z", H * D);  // (H, D) at this row
-            const Tensor g = matmul(wrow, m.weight(lp(i) + "attn.o_proj.weight"));  // (1, H*D)
-            for (int64_t h = 0; h < H; ++h)
-                push(head_label(i, h), dot(std::span(g.data).subspan(h * D, D), z.subspan(h * D)));
-            if (const Weight* bo = m.weight_or_null(lp(i) + "attn.o_proj.bias"))
-                push(std::format("L{}.attn_bias", i), contribution(bo->f32().data));
-        }
-        if (c.has_mlp()) push(std::format("L{}.mlp", i), contribution(at_row(lp(i) + "hook_mlp_out", d)));
-    }
-    if (bias_term != 0) push("final_norm_bias", bias_term);
-    res.actual = dot(u, at_row("hook_final", d));
-    return res;
+    const DlaTokens pair{target, other};
+    auto results = attribute_rows(m, {&cache, 1}, row, {&pair, 1});
+    return std::move(results.front());
 }
 
 DLAResult direct_logit_attribution(const TransformerModel& m, const Tokens& tokens, int64_t pos, int64_t target,
@@ -383,19 +417,16 @@ std::vector<DLAResult> direct_logit_attribution_batch(const TransformerModel& m,
     check_dla_model(m);
     const size_t n = prompts.size();
     if (target.empty()) throw std::invalid_argument("direct_logit_attribution_batch: no target");
+    std::vector<DlaTokens> tokens(n);
     for (size_t i = 0; i < n; ++i) {
-        check_token(m, per_prompt(target, i, n, -1, "direct_logit_attribution_batch"), "target");
-        if (const int64_t o = per_prompt(other, i, n, -1, "direct_logit_attribution_batch"); o >= 0)
-            check_token(m, o, "other");
+        auto& [t, o] = tokens[i];
+        t = per_prompt(target, i, n, -1, "direct_logit_attribution_batch");
+        o = per_prompt(other, i, n, -1, "direct_logit_attribution_batch");
+        check_token(m, t, "target");
+        if (o >= 0) check_token(m, o, "other");
     }
-    const std::vector<ActivationCache> acts =
-        rows_at(m, prompts, pos, dla_hook_points(m), "direct_logit_attribution_batch");
-    std::vector<DLAResult> out;
-    for (size_t i = 0; i < n; ++i)
-        out.push_back(direct_logit_attribution_from(m, acts[i], 0,
-                                                    per_prompt(target, i, n, -1, "direct_logit_attribution_batch"),
-                                                    per_prompt(other, i, n, -1, "direct_logit_attribution_batch")));
-    return out;
+    const auto acts = rows_at(m, prompts, pos, dla_hook_points(m), "direct_logit_attribution_batch");
+    return attribute_rows(m, acts, 0, tokens);
 }
 
 // --- head pattern scores --------------------------------------------------------------

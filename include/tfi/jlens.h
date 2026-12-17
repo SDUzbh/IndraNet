@@ -37,6 +37,8 @@ struct JacobianLens {
     Tensor transport(int64_t layer, const Tensor& h) const;
     // Row `token` of W_U J_l: the direction at `layer` that raises this token's logit (its J-lens vector), (d_model).
     Tensor token_vector(const TransformerModel& model, int64_t layer, int64_t token) const;
+    // Selected rows of W_U J_l in input order, including repeated IDs. Shape (tokens, d_model).
+    Tensor token_vectors(const TransformerModel& model, int64_t layer, const Tokens& tokens) const;
     // Throws std::invalid_argument unless the lens fits the model (width, layers).
     void check(const TransformerModel& model) const;
     // The prompt-weighted mean of lenses fitted on different prompts (same layers).

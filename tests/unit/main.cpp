@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
     run("core", "settings: files, precedence, bad keys and values", test_settings);
     run("core", "planner: batches of one layer's items, or of several layers' (each joining at its own)", test_planner_batches);
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
+    run("analysis", "batched DLA and fitted token vectors across chunks on CPU and GPU", test_batched_directions);
     for (const auto& [name, cfg] : configs()) {
         const TransformerModel m = random_model(cfg, 42);
         run("analysis", "cache/hooks/causality: " + name, [&] { test_cache_and_hooks(name, m); });
@@ -296,6 +297,10 @@ int main(int argc, char** argv) {
             for (const auto& [name, cfg] : long_attention_configs()) test_gpu_pull_back(random_model(cfg, 62), 48);
         });
         run("gpu", "fp16 back-multiplies on the GPU", test_gpu_half_linear_t);
+        run("gpu", "last-position gradient batches = CPU, softcap and post-norm", [] {
+            test_gpu_last_unembed(WeightFormat::fp16, false);
+            test_gpu_last_unembed(WeightFormat::fp32, true);
+        });
         run("gpu", "fp16 runs done in float32 are counted", test_gpu_half_counts);
         run("gpu", "run_with_gradients on the GPU = CPU: long sequences, editing hooks", [&] {
             for (const auto& [name, cfg] : long_attention_configs()) test_gpu_run_with_gradients(random_model(cfg, 59), 48);

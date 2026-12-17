@@ -80,6 +80,48 @@ void test_dla(const TransformerModel& m) {
     CHECK_NEAR(single.sum, single.actual, 1e-3 * std::max(1.f, std::fabs(single.actual)));
 }
 
+void test_batched_directions() {
+    const auto m = random_model(tiny([](ModelConfig& c) { c.tie_embeddings = false; }), 42);
+    const auto previous = device();
+    const bool have_gpu = m.gpu() != nullptr;
+    set_device(Device::Cpu);
+    const std::vector<Tokens> prompts{{2, 1}, {3}, {4, 5, 6}, {9, 8}, {1, 2, 3}};
+    const Tokens pos{-1, 0, 1, -2, -1}, target{7, 2, 7, 8, 1}, other{3, -1, 7, 2, -1};
+    std::vector<DLAResult> ref;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        const auto p = pos[i] < 0 ? pos[i] + std::ssize(prompts[i]) : pos[i];
+        ref.push_back(direct_logit_attribution(m, prompts[i], p, target[i], other[i]));
+    }
+    const int64_t d = m.cfg().d_model;
+    Tensor j({d, d}), u({std::ssize(target), d});
+    for (int64_t i = 0; i < d * d; ++i) j.data[i] = std::sin(0.342f * i);
+    for (size_t i = 0; i < target.size(); ++i) std::ranges::copy(m.unembed().row(target[i]).data, u.ptr() + i * d);
+    set_setting("batching.max_rows", 3);
+    for (auto dev : {Device::Cpu, Device::Gpu}) {
+        if (dev == Device::Gpu && !have_gpu) continue;
+        set_device(dev);
+        const auto got = direct_logit_attribution_batch(m, prompts, pos, target, other);
+        CHECK(got.size() == ref.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+            CHECK(got[i].labels == ref[i].labels);
+            CHECK_NEAR(got[i].actual, ref[i].actual, 1e-4);
+            CHECK_NEAR(got[i].sum, ref[i].sum, 1e-4);
+            CHECK(got[i].values.size() == ref[i].values.size());
+            for (size_t k = 0; k < got[i].values.size(); ++k) CHECK_NEAR(got[i].values[k], ref[i].values[k], 1e-4);
+        }
+        for (bool half : {false, true}) {
+            JacobianLens lens;
+            lens.layers = {0};
+            lens.J.push_back(half ? Weight::fp16(j) : Weight(j));
+            const auto expected = matmul(u, lens.at(0).to_tensor());
+            check_close(lens.token_vectors(m, 0, target), expected);
+            CHECK(lens.token_vectors(m, 0, {}).shape == Shape({0, d}));
+        }
+    }
+    reset_setting("batching.max_rows");
+    set_device(previous);
+}
+
 void test_patching(const TransformerModel& m) {
     const HalfTolerance half_tolerance(m);  // fp16 weights: the GPU rounds its multiplies' inputs
     const Tokens clean = seq(8, 6);

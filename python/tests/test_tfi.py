@@ -866,6 +866,16 @@ def test_jacobian_lens(tfi, tmp_path):
     assert v.shape == (2, 2, 32)
     np.testing.assert_allclose(v[1, 0], lens.token_vector(m, 1, 7), atol=1e-5)
     np.testing.assert_allclose(v[1, 0], m.weight("embed.weight")[7] @ want[1], atol=1e-4)
+    ids = [7, 3, 7]
+    vectors = lens.token_vectors(m, 1, token_ids=ids)
+    np.testing.assert_allclose(vectors, v[1, [0, 1, 0]], atol=1e-5)
+    np.testing.assert_allclose(vectors, m.weight("embed.weight")[ids] @ want[1], atol=1e-4)
+    assert lens.token_vectors(m, 1, []).shape == (0, m.d_model)
+    assert lens.token_vectors(m, 1, [3]).shape == (1, m.d_model)
+    with pytest.raises(IndexError):
+        lens.token_vectors(m, 1, [3, m.vocab_size])
+    with pytest.raises(IndexError):
+        lens.token_vectors(m, 2, ids)
 
     halves = [tfi.fit_jacobian_lens(m, p, layers=[1], skip_first=3, max_len=9) for p in (prompts[:2], prompts[2:])]
     merged = tfi.JacobianLens.merge(halves)

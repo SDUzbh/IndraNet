@@ -29,7 +29,9 @@
 - **GPU tests** compare resident passes with CPU and per-layer execution across
   [the GPU model configurations](../tests/unit/common.h), including post-norm
   and per-layer sizes. They compare batched gradients, attribution and mixed patching
-  with CPU results. Attention tests cover long sequences, tiled and split-key
+  with CPU results. Uneven chunks check DLA components, fitted token vectors,
+  last-position logits, gradient callback order and gradient values against
+  CPU references. Attention tests cover long sequences, tiled and split-key
   kernels, and neural accelerators where available. `run_with_gradients` checks
   every reported activation and gradient with and without editing hooks.
 - **Cache and generation tests** ([analysis.cpp](../tests/unit/analysis.cpp)) compare

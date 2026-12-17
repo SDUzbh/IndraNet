@@ -78,6 +78,12 @@ int64_t gpu_rows(const TransformerModel& m, bool fp16) {
     return std::clamp<int64_t>(static_cast<int64_t>(std::min(rows, 1e18)), 1, most);
 }
 
+bool staged_product_on_gpu(int64_t rows, int64_t weights, bool half) {
+    // The cost depends on this matrix alone. With half weights the CPU also pays for conversion.
+    return gpu_only() || (rows >= 2 && (double(rows) * weights >= knob(Knob::gpu_row_work_fp32) ||
+                                       (half && weights >= knob(Knob::single_pass_layer_weights))));
+}
+
 Gpu* gpu_for_work(const TransformerModel& m, double work) {
     if (!may_use_gpu() || work <= 0 || (!m.has_gpu() && work < gpu_min_work())) return nullptr;
     return m.gpu();
@@ -137,6 +143,18 @@ bool gradient_attention_on_gpu(const TransformerModel& m, Gpu& gpu) {
     for (int64_t l = 0; accelerated && l < m.cfg().n_layers; ++l)
         accelerated = gpu_attention_backward_accelerated(gpu, m.layer_cfg(l).head_dim());
     return gpu_only() || ((g_gpu_attention.load() || accelerated) && gpu_attention_fits(m, 0));
+}
+
+int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments) {
+    if (segments < 2) return 1;
+    const double weights = static_cast<double>(m.unembed().numel());
+    const int64_t bytes = knob_int(Knob::batch_logits_bytes);
+    int64_t rows = std::min(segments, bytes / (4 * m.cfg().vocab_size));
+    const double by_work = gpu_chunk_flops() / (2 * weights);
+    if (by_work < rows) rows = static_cast<int64_t>(by_work);
+    // Two extra GPU submissions: on M5 Pro, worthwhile at 64 rows of 2048 x 128 or two rows of
+    // 32768 x 256, but slower at 16 rows of 2048 x 128. Keep the single-row path regardless of size.
+    return rows > 1 && rows * weights >= (1 << 24) ? rows : 1;
 }
 
 bool gradients_go_to_gpu(const TransformerModel& m, int64_t T) { return T > 0 && single_pass_gpu(m, 0, T) != nullptr; }

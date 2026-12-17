@@ -232,6 +232,22 @@ Attention patterns use the separate query-row operation described below.
 
 `run_gradient_batches` reuses the layout and input preparation, then calls
 `gradients_rows` with the activations needed for backward computation.
+For last-position metrics, large GPU batches gather one final residual per
+segment and run the unembedding and its backward product in chunks bounded by
+`batching.logits_bytes` and `gpu.chunk_flops`. They reuse the logits buffer
+for derivatives. Callbacks still see one row at a time in segment order.
+Small products and single segments keep the per-segment CPU calculation.
+
+Direct logit attribution stacks the directions after applying each prompt's
+own final norm scale. `run_layer_projections` in the job executor reads each
+layer's output projection once per chunk,
+using CPU matrix multiplication or `Gpu::Seq::linear_t` for all layers in one
+submission. The fitted Jacobian lens also batches selected token directions.
+Its matrix can have a shorter lifetime than the model, so `project_external`
+stages it once per GPU call in a `Gpu::Batch` outside the model's weight cache.
+Both projections keep
+FP32 inputs and outputs with either FP16 or FP32 weights.
+
 `run_weights_job` handles independent weight products and repeats a pass in
 float32 on fp16 overflow. `tools/check_layers.py` keeps row-level execution out
 of `src/analysis/`.

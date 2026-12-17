@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #include "analysis/lens.h"
+#include "model/transformer/jobs.h"
 #include "model/transformer/ops.h"
 #include "support/half.h"
 #include "tfi/safetensors.h"
@@ -208,11 +209,32 @@ const Weight& JacobianLens::at(int64_t layer) const {
 
 Tensor JacobianLens::transport(int64_t layer, const Tensor& h) const { return linear(h, at(layer)); }
 
+namespace {
+
+// Both a fitted lens and direct pullbacks start from the selected unembedding rows.
+Tensor token_directions(const TransformerModel& m, const Tokens& ids) {
+    const int64_t d = m.cfg().d_model;
+    const Weight& unembed = m.unembed();
+    Tensor u({std::ssize(ids), d});
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const int64_t id = ids[i];
+        if (id < 0 || id >= m.cfg().vocab_size) throw std::out_of_range("token is outside the vocabulary");
+        unembed.read_rows(id, id + 1, u.ptr() + i * d);
+    }
+    return u;
+}
+
+}  // namespace
+
 Tensor JacobianLens::token_vector(const TransformerModel& model, int64_t layer, int64_t token) const {
+    return token_vectors(model, layer, {token}).reshape({d_model()});
+}
+
+Tensor JacobianLens::token_vectors(const TransformerModel& model, int64_t layer, const Tokens& tokens) const {
     check(model);
-    if (token < 0 || token >= model.cfg().vocab_size) throw std::out_of_range("token is outside the vocabulary");
-    const int64_t d = d_model();
-    return matmul(model.unembed().row(token).reshape({1, d}), at(layer)).reshape({d});
+    const Weight& j = at(layer);
+    if (j.shape != Shape{d_model(), d_model()}) throw std::invalid_argument("J must be a square d_model matrix");
+    return detail::project_external(model, token_directions(model, tokens), j);
 }
 
 void JacobianLens::check(const TransformerModel& m) const {
@@ -362,12 +384,7 @@ Tensor jacobian_token_vectors(const TransformerModel& m, const std::vector<Token
     check_options(o);
     const std::vector<int64_t> layers = layers_of(m, o);
     const int64_t d = m.cfg().d_model, N = std::ssize(ids);
-    Tensor U({N, d});
-    for (int64_t i = 0; i < N; ++i) {
-        const int64_t id = ids[static_cast<size_t>(i)];
-        if (id < 0 || id >= m.cfg().vocab_size) throw std::out_of_range("token is outside the vocabulary");
-        std::ranges::copy(m.unembed().row(id).data, U.ptr() + i * d);
-    }
+    const Tensor U = token_directions(m, ids);
     std::vector<Tensor> sum(layers.size(), Tensor({N, d})), one = sum;
     JacobianLensReport report;
     int64_t used = 0, done = 0;

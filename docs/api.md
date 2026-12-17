@@ -357,7 +357,8 @@ print(result["effect"][measured])
 | Attribute a logit or gap | `direct_logit_attribution`, `direct_logit_attribution_batch` |
 | Inspect heads | `head_scores`, `head_weights`, `head_ablation`. Mean ablation needs reference sequences. |
 | Inspect weight paths | `composition_scores`, `composition_random_baseline`, `ov_copying_scores` |
-| Fit and read a [Jacobian lens](methods.md#jacobian-lens) | `fit_jacobian_lens`, `JacobianLens.load`, `jacobian_lens`, `jacobian_token_vectors` |
+| Fit and read a [Jacobian lens](methods.md#jacobian-lens) | `fit_jacobian_lens`, `JacobianLens.load`, `jacobian_lens` |
+| Get token directions | `lens.token_vector(model, layer, token)` or `lens.token_vectors(model, layer, token_ids)` from a fitted lens, `jacobian_token_vectors` directly from prompts |
 | Inspect files and text | `read_metadata`, `Tokenizer.from_json` |
 | Configure execution | `device`, `set_device`, `num_threads`, `set_num_threads` and the [settings API](settings.md) |
 

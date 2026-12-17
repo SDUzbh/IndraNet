@@ -214,9 +214,11 @@ python -m indranet_hf.jlens lens.pt lens.safetensors                            
   Jacobian has a NaN or an infinity is left out. `jlens-fit` reports all three. In Python, `save`
   returns the layers kept in float32 and left-out prompts give a `RuntimeWarning`; in C++ they are counted in
   `JacobianLensReport`. Gradients too small for fp16 round towards 0 with no warning.
-- **Some tokens only.** `jacobian_token_vectors` gives chosen tokens' J-lens vectors (rows of
-  `W_U J_l`, for probing or steering) at one backward pass per token and prompt, without the whole
-  lens. `JacobianLens::token_vector` reads them from a fitted one.
+- **Some tokens only.** `jacobian_token_vectors` computes selected rows of `W_U J_l` from
+  prompts by batching backward passes across directions. With a fitted lens,
+  `lens.token_vectors(model, layer, token_ids)` multiplies the selected unembedding rows
+  by the stored Jacobian in one batch. Its shape is `(len(token_ids), d_model)`, preserving
+  order and repeated IDs. `lens.token_vector(model, layer, token)` returns one flat vector.
 - **Limits.** J is one linear map per layer, averaged over contexts, and a Jacobian only describes small
   changes. The tests check that it is the average Jacobian, against PyTorch's autograd. They don't
   check that its readout is meaningful on your model: compare it with the logit lens. Published

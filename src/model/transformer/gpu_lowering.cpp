@@ -1433,6 +1433,34 @@ std::vector<ActivationCache> TransformerModel::gradients_rows(const Tensor& x0, 
         gb.report("hook_final", fgrad, d);
         const int t = post ? fgrad : gb.norm_bwd("ln_final", cfg_, final_resid, fgrad, kTop);
         if (t != kTop) s.copy(t, kTop, R * d);
+    } else if (const int64_t chunk = detail::gradient_unembed_rows(*this, S); chunk > 1) {
+        // Each segment seeds just one row. Reuse one bounded vocabulary slot for logits and their
+        // derivatives. The callbacks still see individual (1, V) tensors, in segment order.
+        const int fin = next_slot++, lg = next_slot++;
+        auto last = [&](int64_t g) { return batch.offset[g] + batch.len[g] - 1; };
+        for (int64_t first = 0; first < S; first += chunk) {
+            const int64_t n = std::min(chunk, S - first);
+            Tensor x({n, d});
+            for (int64_t i = 0; i < n; ++i)
+                std::copy_n(s.data(final_resid) + last(first + i) * d, d, x.ptr() + i * d);
+            std::ranges::copy(final_norm(x).data, s.reserve(fin, n * d));
+            float* lp = s.reserve(lg, n * V);
+            s.linear(fin, lg, n, unembed(), nullptr);
+            gb.run();  // gradient passes always keep float32 inputs, including with fp16 weights
+            detail::final_softcap_(cfg_, lp, n * V);
+            for (int64_t i = 0; i < n; ++i) {
+                Tensor logits({1, V}, std::vector<float>(lp + i * V, lp + (i + 1) * V));
+                Tensor dl = dmetric(first + i, logits);
+                detail::final_softcap_grad_(cfg_, logits, dl);
+                std::copy_n(dl.ptr(), V, lp + i * V);
+                if (opt.logits) (*opt.logits)[first + i] = std::move(logits);
+            }
+            s.linear_t(lg, fin, n, unembed());
+            gb.run();
+            Tensor gr({n, d}, std::vector<float>(s.data(fin), s.data(fin) + n * d));
+            if (!cfg_.post_norm()) gr = detail::norm_backward(*this, "ln_final", cfg_, x, gr);
+            for (int64_t i = 0; i < n; ++i) std::copy_n(gr.ptr() + i * d, d, top + last(first + i) * d);
+        }
     } else {  // only each segment's last row, from the CPU
         for (int64_t g = 0; g < S; ++g) {
             const int64_t r = batch.offset[g] + batch.len[g] - 1;

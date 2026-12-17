@@ -1272,7 +1272,18 @@ NB_MODULE(_tfi, mod) {
             [](const JacobianLens& l, const TransformerModel& m, int64_t layer, int64_t token) {
                 return to_numpy(l.token_vector(m, layer, token));
             },
-            "model"_a, "layer"_a, "token"_a, "The token's J-lens vector at a layer: row `token` of W_U J_l.");
+            "model"_a, "layer"_a, "token"_a, "The token's J-lens vector at a layer: row `token` of W_U J_l.")
+        .def(
+            "token_vectors",
+            [](const JacobianLens& l, const TransformerModel& m, int64_t layer, const Tokens& ids) {
+                Tensor out;
+                {
+                    nb::gil_scoped_release release;
+                    out = l.token_vectors(m, layer, ids);
+                }
+                return to_numpy(std::move(out));
+            },
+            "model"_a, "layer"_a, "token_ids"_a, "Selected token vectors from this fitted lens, (tokens, d_model).");
 
     mod.def(
         "fit_jacobian_lens",

@@ -1192,6 +1192,83 @@ void test_gpu_half_counts() {
     set_device(Device::Both);
 }
 
+// A batch large enough to move the last-row unembedding and linear_t onto the GPU, split into
+// two unequal chunks. Compare with one CPU backward pass over all positions of each segment.
+void test_gpu_last_unembed(WeightFormat format, bool post) {
+    constexpr int64_t S = 19, V = 8192, d = 128;
+    const auto cfg = tiny([&](ModelConfig& c) {
+        c.n_layers = 1;
+        c.d_model = d;
+        c.vocab_size = V;
+        c.mlp = "none";
+        c.tie_embeddings = false;
+        if (post) c.norm_position = "post";
+        else c.final_logit_softcap = 2.5;
+    });
+    const auto m = random_model(cfg, 117, format);
+    set_setting("gpu.chunk_flops", 2 * V * d * 17);
+    CHECK(detail::gradient_unembed_rows(m, S) == 17);
+    CHECK(detail::gradient_unembed_rows(m, 1) == 1);
+    CHECK(detail::gradient_unembed_rows(m, 15) == 1);
+    reset_setting("gpu.chunk_flops");
+    detail::RowBatch batch;
+    batch.gpu = m.gpu();
+    if (!batch.gpu) {
+        std::printf("     (no GPU device: GPU path not tested)\n");
+        return;
+    }
+    std::vector<Tokens> prompts;
+    for (int64_t g = 0; g < S; ++g) {
+        batch.add(0, 1 + g % 4);
+        prompts.push_back(seq(batch.len[g], 32 + g, V));
+    }
+    Tensor x({batch.rows(), d});
+    for (int64_t g = 0; g < S; ++g) std::ranges::copy(m.embed(prompts[g]).data, x.ptr() + d * batch.offset[g]);
+    auto metric = [](int64_t g, const Tensor& logits) {
+        Tensor dl(logits.shape);
+        const int64_t start = logits.numel() - V;
+        dl.data[start + g] = 0.123456f + 0.01f * logits.data[start + g];
+        dl.data[start + V - 1] = -0.345678f;
+        return dl;
+    };
+    auto keep = [](const std::string& n) { return n == "blocks.0.hook_resid_post" || n == "hook_embed"; };
+    set_setting("batching.logits_bytes", 16 * V * 4);
+    CHECK(detail::gradient_unembed_rows(m, S) == 16);
+    int64_t calls = 0;
+    std::vector<Tensor> logits;
+    const auto got = m.gradients_rows(x, batch,
+                                      [&](int64_t g, const Tensor& l) {
+                                          CHECK(g == calls);
+                                          ++calls;
+                                          CHECK(l.shape == Shape({1, V}));
+                                          return metric(g, l);
+                                      },
+                                      keep, {.logits = &logits});
+    CHECK(calls == S && std::ssize(logits) == S && m.half_counts().runs == 0);
+    calls = 0;
+    CHECK_THROWS(m.gradients_rows(
+        x, batch,
+        [&](int64_t g, const Tensor& l) {
+            ++calls;
+            return g == 16 ? Tensor({V}) : metric(g, l);
+        },
+        keep));
+    CHECK(calls == 17);  // wrong shape on the first row of the second chunk
+    reset_setting("batching.logits_bytes");
+    const auto previous = device();
+    set_device(Device::Cpu);
+    for (int64_t g = 0; g < S; ++g) {
+        ActivationCache want;
+        const auto full = m.run_with_gradients(prompts[g], [&](const Tensor& l) { return metric(g, l); }, want, keep);
+        const auto last = rows(full, batch.len[g] - 1, batch.len[g]);
+        CHECK(max_abs_diff(last, logits[g]) <= 1e-4f * std::max(1.f, max_abs(last)));
+        CHECK(got[g].size() == 2);
+        for (const auto& [name, grad] : want)
+            CHECK(max_abs_diff(grad, got[g].at(name)) <= 1e-4f * std::max(1.f, max_abs(grad)));
+    }
+    set_device(previous);
+}
+
 // Gpu::Seq's linear_t in an fp16 run: the product with the inputs rounded to fp16, or in float32 when a value is
 // beyond fp16's range. Then a whole pull_back so: each attention backward pass's dq, dk and dv are multiplied as they
 // are now, not from an earlier layer's fp16 copies.
