@@ -25,6 +25,7 @@ void test_patching(const Model& m);
 void test_patching_edge_cases(const Model& m);
 void test_optimized_patching_matches_naive(const Model& m, bool cpu_parts = true);
 void test_patch_gap_threshold();
+void test_sparse_models();
 void test_mean_ablation(const Model& m);
 void test_ablation_and_scores(const Model& m);
 void test_composition_matches_direct(const Model& m);

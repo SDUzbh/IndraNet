@@ -324,6 +324,7 @@ int main(int argc, char** argv) {
     }
     run("analysis", "NaN never matches", test_nan_never_matches);
     run("analysis", "patch gap threshold", test_patch_gap_threshold);
+    run("analysis", "sparse autoencoders and transcoders", test_sparse_models);
     run("analysis", "per-layer head counts", test_heterogeneous_heads);
     run("grad", "Jacobian lens: several layers",
         [] { test_jacobian_lens(random_model(tiny([](ModelConfig& c) { c.n_layers = 4; }), 64)); });

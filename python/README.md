@@ -151,6 +151,13 @@ compare against.
 `indranet.training` has an optimizer and learning-rate schedule helper, enough for the small models
 in [examples/](../examples/). There is no production training loop.
 
+### Sparse autoencoders and transcoders
+
+`indranet.sparse.SAE` reconstructs a named activation. A
+`Transcoder` predicts a block's MLP output from its input. Both train on
+streamed activation rows or precomputed pairs and export standalone weights
+for `tfi.SparseModel`. See the [training and intervention walkthrough](../docs/sparse.md).
+
 ## Tests
 
 ```bash

@@ -29,6 +29,7 @@ PUBLIC_OWNER = {
     "batch.h": "model",
     "analysis.h": "analysis",
     "jlens.h": "analysis",
+    "sparse.h": "analysis",
     "generate.h": "generation",
     "runtime.h": "generation",
 }

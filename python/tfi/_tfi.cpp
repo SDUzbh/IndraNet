@@ -33,6 +33,7 @@
 #include "tfi/model.h"
 #include "tfi/safetensors.h"
 #include "tfi/settings.h"
+#include "tfi/sparse.h"
 #include "tfi/tokenizer.h"
 
 namespace nb = nanobind;
@@ -1182,6 +1183,43 @@ NB_MODULE(_tfi, mod) {
         "Activation patching clean -> corrupted. site: resid_pre, resid_mid, resid_post, attn_out, mlp_out (rows "
         "layers, "
         "columns positions) or heads (rows layers, columns heads). method: exact, attribution or mixed.");
+
+    auto sparse_rows = [](Tensor (SparseModel::*method)(const Tensor&) const) {
+        return [method](const SparseModel& m, const FloatIn& input) {
+            Tensor result;
+            {
+                nb::gil_scoped_release release;
+                result = (m.*method)(from_numpy(input));
+            }
+            return to_numpy(std::move(result));
+        };
+    };
+    nb::class_<SparseModel>(mod, "SparseModel", "A top-k sparse autoencoder or transcoder. Runs on CPU in float32.")
+        .def_static("load", &SparseModel::load, "path"_a, nb::call_guard<nb::gil_scoped_release>(),
+                    "Load a version 1 sparse safetensors file, expanding any fp16 matrices to float32.")
+        .def_prop_ro("kind", &SparseModel::kind)
+        .def_prop_ro("input_hook", &SparseModel::input_hook)
+        .def_prop_ro("output_hook", &SparseModel::output_hook)
+        .def_prop_ro("d_in", &SparseModel::d_in)
+        .def_prop_ro("d_out", &SparseModel::d_out)
+        .def_prop_ro("width", &SparseModel::width)
+        .def_prop_ro("k", &SparseModel::k)
+        .def("encode", sparse_rows(&SparseModel::encode), "x"_a,
+             "(rows, d_in) to (rows, width). Keep the k largest positive activations, lower indices first on ties.")
+        .def("decode", sparse_rows(&SparseModel::decode), "z"_a, "Map (rows, width) features to (rows, d_out).")
+        .def("reconstruct", sparse_rows(&SparseModel::reconstruct), "x"_a,
+             "Map (rows, d_in) to (rows, d_out), decoding only active features.")
+        .def(
+            "feature_delta",
+            [](const SparseModel& m, int64_t index, float amount) {
+                Tensor delta;
+                {
+                    nb::gil_scoped_release release;
+                    delta = m.feature_delta(index, amount);
+                }
+                return to_numpy(std::move(delta));
+            },
+            "index"_a, "amount"_a, "The (d_out,) vector to add at output_hook to shift one feature by amount.");
 
     nb::class_<JacobianLens>(mod, "JacobianLens",
                              "A fitted Jacobian lens: for each layer l of `layers`, J_l (d_model, d_model), the "

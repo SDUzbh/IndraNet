@@ -45,6 +45,11 @@
   and GPU results with CPU results. They verify checkpoint resumption, merging,
   handling of NaNs, counted fp16 fallbacks and agreement with the logit lens when
   the Jacobian is the identity.
+- **Sparse model tests** check feature selection and ties, frozen-source
+  training, calibration, activation row alignment and reconstruction metrics
+  in [PyTorch](../python/tests/test_sparse.py). The bindings compare both
+  export precisions and single-feature edits. [C++ tests](../tests/unit/sparse.cpp)
+  exercise the file format and both sparse and dense decoding.
 - **Layer checks** run [check_layers.py](../tools/check_layers.py) as the CTest test `layers`
   when CMake finds Python. CI also links each layer on its own to enforce the
   [dependency rules](architecture.md#how-the-layers-are-checked).

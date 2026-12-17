@@ -35,6 +35,6 @@ Run `build/indra --help` for the full command list.
 ## Documentation
 
 - **API** · [Build and install](docs/api.md#build) · [Hooks](docs/api.md#hook-shapes) · [Batching and prefix reuse](docs/api.md#batches-and-prefixes)
-- **Models** · [Train and export with PyTorch](python/README.md) · [File formats and tokenizers](docs/models.md)
+- **Models** · [Train and export with PyTorch](python/README.md) · [Sparse autoencoders and transcoders](docs/sparse.md) · [File formats and tokenizers](docs/models.md)
 - **Examples** · [Interpretability methods](docs/methods.md) · [Arithmetic](examples/arithmetic/README.md) · [Text generation](docs/generation.md)
 - **Engine** · [Architecture](docs/architecture.md) · [Settings](docs/settings.md) · [Benchmarks](tools/bench/README.md) · [Testing](docs/testing.md)

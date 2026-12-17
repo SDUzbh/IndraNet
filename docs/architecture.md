@@ -17,7 +17,7 @@ the model config in its metadata, written by `indranet.export` or the Hugging Fa
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
 | model | `src/model/` | Model math and named hooks (`model.cpp`), forward requests and row mapping (`execution.cpp`), KV storage (`kv.cpp`), backward math (`grad.cpp`), GPU lowering (`gpu_lowering.cpp`), prompt and analysis adapters (`batch.cpp`, `jobs.cpp`), planning and placement | backend, core, text, support |
-| analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
+| analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits, sparse autoencoders and transcoders | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
 `PUBLIC_OWNER` in [check_layers.py](../tools/check_layers.py) assigns each
@@ -25,6 +25,12 @@ public header to a layer. For example, `device.h` belongs to support because
 it declares `set_num_threads`. The backend implements its `set_device` function.
 Internal headers live next to their sources and are included by path (`"model/ops.h"`). Those
 paths are never part of the public API.
+
+[Sparse models](sparse.md) train in `python/indranet/sparse/` on rows captured
+from either transformer implementation. The analysis layer loads their
+standalone weights and computes features and output deltas. Callers apply
+deltas through the model's existing intervention API. The transformer
+remains independent of the sparse model and its training code.
 
 ## How the layers are checked
 

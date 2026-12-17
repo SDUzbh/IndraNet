@@ -892,3 +892,78 @@ def test_jacobian_lens(tfi, tmp_path):
     assert (runs, fell_back) == (0, 0)
     with pytest.raises(ValueError):
         tfi.fit_jacobian_lens(m, [[1, 2]], skip_first=3)
+
+
+@pytest.mark.parametrize("kind", ["sae", "transcoder"])
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+def test_sparse_training_export_and_feature_edit(tfi, tmp_path, kind, dtype):
+    from indranet.sparse import SAE, Transcoder, activation_batches
+
+    torch_model, path = exported(tmp_path, n_kv_heads=2)
+    m = tfi.Model.load(str(path))
+    prompts = [TOKENS, CORRUPT[:5], CORRUPT]
+    learner = (SAE(32, 48, 5, hook="blocks.0.hook_resid_mid") if kind == "sae"
+               else Transcoder(32, 48, 5, layer=0))
+    x, y = next(activation_batches(m, prompts, learner))
+    px, py = next(activation_batches(torch_model, prompts, learner))
+    torch.testing.assert_close(x, px, rtol=1e-4, atol=2e-6)
+    torch.testing.assert_close(y, py, rtol=1e-4, atol=2e-6)
+    learner.fit(m, prompts, calibrate=True)
+    sparse_path = tmp_path / "features.safetensors"
+    learner.export(sparse_path, dtype=dtype)
+    sparse = tfi.SparseModel.load(str(sparse_path))
+    assert (sparse.kind, sparse.input_hook, sparse.output_hook) == (kind, learner.input_hook, learner.output_hook)
+    assert (sparse.d_in, sparse.d_out, sparse.width, sparse.k) == (32, 32, 48, 5)
+
+    # Compare to the exact storage precision. Rounding can change the top-k boundary.
+    def stored(w):
+        return w.half().float() if dtype == "float16" else w
+
+    with torch.no_grad():
+        enc = learner.encoder.weight / learner.input_scale
+        bias = learner.encoder.bias - enc @ learner.input_center
+        v, i = (x @ stored(enc).T + bias).topk(learner.k)
+        ref = torch.zeros(len(x), learner.width).scatter(1, i, v.relu())
+        W = stored(learner.decoder.weight * learner.output_scale)
+        expected = ref @ W.T + (learner.decoder.bias * learner.output_scale + learner.output_center)
+        if dtype == "float32":
+            torch.testing.assert_close(learner(x), expected)
+    z = sparse.encode(x.numpy())
+    np.testing.assert_allclose(z, ref.numpy(), atol=2e-6, rtol=1e-5)
+    np.testing.assert_allclose(sparse.decode(z), expected.numpy(), atol=2e-6, rtol=1e-5)
+    np.testing.assert_allclose(sparse.reconstruct(x.numpy()), expected.numpy(), atol=2e-6, rtol=1e-5)
+
+    # A feature ablation retains the original reconstruction error.
+    last = len(TOKENS) - 1
+    j = int(z[last].argmax())
+    delta = sparse.feature_delta(j, -float(z[last, j]))
+    edited = z[last:last+1].copy()
+    edited[0, j] = 0
+    baseline_error = y[last].numpy() - sparse.decode(z[last:last+1])[0]
+    out = sparse.output_hook
+    got = {}
+    m.forward(TOKENS, hooks={out: tfi.Intervention("add", delta, rows=[-1])},
+              captures={out: lambda a, name: got.setdefault(name, a.copy())})
+    np.testing.assert_allclose(got[out][:-1], y[:last].numpy(), rtol=1e-4, atol=2e-6)
+    np.testing.assert_allclose(got[out][-1], sparse.decode(edited)[0] + baseline_error, atol=2e-6, rtol=1e-4)
+
+
+def test_sparse_tie_breaking_and_attention_layout(tfi, tmp_path):
+    from indranet.sparse import SAE, activation_batches
+
+    reference, path = exported(tmp_path, n_kv_heads=2)
+    native = tfi.Model.load(str(path))
+    for hook, d in [("attn.hook_k", 16), ("attn.hook_z", 32)]:
+        s = SAE(d, 8, 3, hook="blocks.0." + hook)
+        for rows in ("all", "last"):
+            prompts = [TOKENS, CORRUPT[:4]]
+            a, _ = next(activation_batches(reference, prompts, s, rows=rows))
+            b, _ = next(activation_batches(native, prompts, s, rows=rows))
+            torch.testing.assert_close(a, b, rtol=1e-4, atol=2e-6)
+    with torch.no_grad():
+        s.encoder.weight.zero_()
+        s.encoder.bias.fill_(1)
+    f = tmp_path / "ties.safetensors"
+    s.export(f)
+    loaded = tfi.SparseModel.load(str(f))
+    np.testing.assert_array_equal(loaded.encode(a.numpy()), s.encode(a).detach().numpy())

@@ -137,6 +137,7 @@ With `make install` and `pkg-config` installed, compile directly with
 | [batch.h](../include/tfi/batch.h) | `BatchOptions`, `BatchRows`, `run_batch` and `prefill` |
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |
+| [sparse.h](../include/tfi/sparse.h) | `SparseModel`, [sparse autoencoder and transcoder inference](#sparse-models) |
 | [generate.h](../include/tfi/generate.h) and [runtime.h](../include/tfi/runtime.h) | `generate`, `generate_batch`, `PromptCache`, traces and stepwise `DecodeRuntime::next` |
 | [weight.h](../include/tfi/weight.h) | `Model::weight` returns a `Weight`. Read matrices as FP32 with `rows`, `cols` or `to_tensor` and FP32 norm scales and biases with `f32`. |
 | [numerics.h](../include/tfi/numerics.h) | `NumericReport` and `numeric_messages` describe precision warnings and fallbacks. |
@@ -358,6 +359,24 @@ print(result["effect"][measured])
 | Fit and read a [Jacobian lens](methods.md#jacobian-lens) | `fit_jacobian_lens`, `JacobianLens.load`, `jacobian_lens`, `jacobian_token_vectors` |
 | Inspect files and text | `read_metadata`, `Tokenizer.from_json` |
 | Configure execution | `device`, `set_device`, `num_threads`, `set_num_threads` and the [settings API](settings.md) |
+
+### Sparse models
+
+Load an [exported dictionary](sparse.md) with `tfi.SparseModel.load(path)`
+or `tfi::SparseModel::load(path)`. Both APIs expose `kind`, `input_hook`,
+`output_hook`, `d_in`, `d_out`, `width` and `k` as Python properties or
+C++ getters. Native inference uses CPU FP32. Python accepts NumPy matrices
+and C++ accepts `Tensor` values.
+
+| Method | Input | Output |
+|---|---|---|
+| `encode(x)` | `(N, d_in)` | `(N, width)` with at most k positive features per row |
+| `decode(z)` | `(N, width)` including edited codes | `(N, d_out)` |
+| `reconstruct(x)` | `(N, d_in)` | `(N, d_out)` using only selected decoder directions |
+| `feature_delta(index, amount)` | Zero-based feature and signed change | `(d_out,)` to add at `output_hook` |
+
+See [training and feature editing](sparse.md#edit-a-feature-in-the-original-transformer)
+for an end-to-end example.
 
 ## Generation
 
