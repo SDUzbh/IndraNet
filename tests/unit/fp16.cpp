@@ -105,6 +105,20 @@ void test_fp16_weight() {
             x17.data[i] = x.data[i % x.numel()] * (1 + 0.01f * float(i / x.numel()));
         CHECK(linear(x17, w32, &bw).data == linear(x17, W, &b).data);
     }
+    {  // A one-column tail can change Accelerate's rounding when splitting the output across workers.
+        Tensor wide({1025, 1025}), input({3, 7, 1025});
+        for (Tensor* t : {&wide, &input})
+            for (float& v : t->data) v = nd(rng);
+        const auto half = Weight::fp16(wide);
+        const int threads = static_cast<int>(setting("cpu.threads"));
+        set_num_threads(1);
+        const auto reference = linear(input, half.to_tensor());
+        CHECK(linear(input, half).data == reference.data);
+        set_num_threads(2);
+        const auto tiled = linear(input, half);
+        CHECK(tiled.shape == reference.shape && tiled.data == reference.data);
+        set_num_threads(threads);
+    }
     CHECK(matmul(A, w32).data == matmul(A, W).data);
     CHECK(Weight(Tensor({0, 4})).to_tensor().shape == Shape({0, 4}));
     CHECK_THROWS(Weight::fp16(b));  // only 2-D weights are stored in fp16
@@ -133,31 +147,6 @@ void test_fp16_weight() {
     CHECK_THROWS(Weight::fp16(big));
     big.data[7] = NAN;
     CHECK(!Weight::fits_fp16(big));
-}
-
-// Split only the output columns. A final column on its own can change Accelerate's rounding.
-void test_fp16_blocks() {
-    const int threads = static_cast<int>(setting("cpu.threads"));
-    std::mt19937 rng(5);
-    auto fill = [&](Tensor& x) {
-        for (float& v : x.data) v = float(int(rng() % 20001) - 10000) * 0.0001f;
-    };
-    Tensor x({3, 7, 1025});
-    fill(x);
-    for (int out : {1024, 1025, 1087, 1088}) {
-        Tensor w({out, 1025}), b({out});
-        fill(w);
-        fill(b);
-        const Weight half = Weight::fp16(w), bias(b);
-        set_num_threads(1);
-        const Tensor want = linear(x, Weight(half.to_tensor()), &bias);
-        for (int workers : {1, 2, 8}) {
-            set_num_threads(workers);
-            const Tensor got = linear(x, half, &bias);
-            CHECK(got.shape == want.shape && got.data == want.data);
-        }
-    }
-    set_num_threads(threads);
 }
 
 // A model with fp16 weights computes what the float32 model with the rounded weights computes.

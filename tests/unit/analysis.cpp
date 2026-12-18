@@ -173,54 +173,100 @@ void test_lens_readouts() {
     }
 }
 
-// A group has five GEMM rows and a two-row direct tail. A three-row workspace
-// leaves a one-row GEMM chunk after the two groups are stacked.
-void test_vocabulary_rows() {
+// Two groups of five GEMM rows and two direct rows. A three-row workspace splits
+// the GEMM into chunks of 3, 3, 3 and 1, followed by the two direct tails.
+void test_vocabulary_rows(Device dev) {
+    if (dev == Device::Gpu && !detail::Gpu::create()) return;
     const auto before = device();
+    const int threads = static_cast<int>(setting("cpu.threads"));
     const auto cfg = tiny([](ModelConfig& c) { c.final_logit_softcap = 1.5f; });
+    const int64_t two_buffers = 6 * cfg.vocab_size * 4;
+    set_num_threads(2);
     set_setting("cpu.direct_max_rows", 2);
-    set_setting("batching.logits_bytes", 3 * cfg.vocab_size * 4);
+    set_setting("batching.max_rows", 3);
     for (const auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        set_device(dev);
         const auto m = random_model(cfg, 61, format);
         const Tensor input = m.embed(seq(14, 13));
-        for (const auto dev : {Device::Cpu, Device::Gpu}) {
-            if (dev == Device::Gpu && !m.gpu()) continue;
-            set_device(dev);
-            const detail::VocabularyRows layout{.groups = 2, .rows = 7, .block = 5};
-            const auto plan = detail::plan_vocabulary(m, layout);
-            CHECK(plan.tail == 2 && plan.direct_batch == 2 && plan.batch == 3);
-            CHECK((plan.gpu != nullptr) == (dev == Device::Gpu));
+        const detail::VocabularyRows layout{.groups = 2, .rows = 7, .block = 5, .independent = true};
+        set_setting("batching.logits_bytes", two_buffers - 1);
+        const auto plan = detail::plan_vocabulary(m, layout);
+        CHECK(plan.buffers == 1 && plan.tail == 2 && plan.direct_batch == 2 && plan.batch == 3);
+        CHECK((plan.gpu != nullptr) == (dev == Device::Gpu));
+
+        enum class Fail { none, submit, consume, prepare };
+        std::vector<int> outputs;
+        auto run = [&](bool expect_overlap, Fail fail = Fail::none) {
+            std::vector<int> fills(14);
+            outputs.assign(14, 0);
             Tensor got({14, cfg.vocab_size});
-            std::vector<int> fills(14), outputs(14);
+            std::promise<void> second;
+            auto ready = second.get_future();
             auto fill = [&](int64_t i, float* dst) {
                 ++fills.at(i);
+                if (i == 3) {
+                    second.set_value();
+                    if (fail == Fail::submit) detail::set_gpu_fail_chunks(1);
+                    if (fail == Fail::prepare) throw std::runtime_error("prepare");
+                }
                 std::ranges::copy(input.row_view(i), dst);
             };
             detail::run_vocabulary(m, layout, fill, [&](int64_t i, std::span<float> logits) {
                 ++outputs.at(i);
+                // Hold the first readout open until the next input starts.
+                if (i == 0 && expect_overlap && ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                    throw std::logic_error("second fill did not overlap the first readout");
+                if (i == 0 && fail == Fail::consume) throw std::runtime_error("consume");
                 std::ranges::copy(logits, got.row_view(i).begin());
             });
-            CHECK(fills == std::vector<int>(14, 1));
-            CHECK(outputs == fills);
-            for (int64_t first : {0, 7}) {
-                const auto normed = m.final_norm(rows(input, first, first + 7));
-                check_close(rows(got, first, first + 5), m.logits_from_final(rows(normed, 0, 5)));
-                check_close(rows(got, first + 5, first + 7), m.logits_from_final(rows(normed, 5, 7)));
-            }
-            // A consumer failure is never a device failure eligible for replay.
-            int calls = 0;
-            set_setting("batching.logits_bytes", 1);
-            CHECK_THROWS(detail::run_vocabulary(m, {1, 5}, fill, [&](int64_t, std::span<float>) {
-                ++calls;
-                throw std::runtime_error("consumer");
-            }));
-            CHECK(calls == 1);
-            set_setting("batching.logits_bytes", 3 * cfg.vocab_size * 4);
-            set_device(before);
+            CHECK(fills == std::vector<int>(14, 1) && outputs == fills);
+            return got;
+        };
+        const auto single = run(false);
+        for (int64_t first : {0, 7}) {
+            const auto normed = m.final_norm(rows(input, first, first + 7));
+            check_close(rows(single, first, first + 5), m.logits_from_final(rows(normed, 0, 5)));
+            check_close(rows(single, first + 5, first + 7), m.logits_from_final(rows(normed, 5, 7)));
         }
+        if (dev == Device::Gpu) {
+            set_setting("batching.logits_bytes", two_buffers);
+            CHECK(run(true).data == single.data);
+        }
+        // Scheduling and failure handling are independent of weight precision.
+        if (format == WeightFormat::fp32) continue;
+        if (dev == Device::Cpu) {
+            set_setting("batching.logits_bytes", 1);
+            CHECK_THROWS(run(false, Fail::consume));
+            CHECK(outputs[0] == 1 && std::all_of(outputs.begin() + 1, outputs.end(), [](int n) { return n == 0; }));
+            continue;
+        }
+
+        CHECK(detail::plan_vocabulary(m, {2, 7, 5}).buffers == 1);
+        CHECK(detail::plan_vocabulary(m, {.groups = 1, .rows = 3, .independent = true}).buffers == 1);
+        set_num_threads(1);
+        CHECK(detail::plan_vocabulary(m, layout).buffers == 1);
+        set_num_threads(2);
+        for (auto fail : {Fail::submit, Fail::prepare}) {
+            CHECK_THROWS(run(true, fail));
+            CHECK(outputs == std::vector<int>({1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+        }
+        set_device(Device::Cpu);
+        const auto cpu = run(false);
+        set_device(Device::Both);
+        detail::set_gpu_min_rows(1);
+        const auto replay = run(true, Fail::submit);
+        CHECK(rows(replay, 0, 3).data == rows(single, 0, 3).data);
+        CHECK(rows(replay, 3, 14).data == rows(cpu, 3, 14).data);
+        CHECK_THROWS(run(true, Fail::consume));
+        CHECK(outputs[0] == 1 && std::all_of(outputs.begin() + 3, outputs.end(), [](int n) { return n == 0; }));
+        detail::set_gpu_fail_chunks(0);
+        detail::set_gpu_min_rows(0);
     }
+    reset_setting("batching.max_rows");
     reset_setting("batching.logits_bytes");
     reset_setting("cpu.direct_max_rows");
+    set_num_threads(threads);
+    set_device(before);
 }
 
 void test_dla(const TransformerModel& m) {

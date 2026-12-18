@@ -75,7 +75,8 @@ int main(int argc, char** argv) {
     run("core", "capture memory given back: kept for its size, within memory.capture_pool_bytes", test_buffer_pool);
     run("analysis", "batched DLA and fitted token vectors across chunks on CPU and GPU", test_batched_directions);
     run("analysis", "lens readouts across vocabulary chunks and short tails", test_lens_readouts);
-    run("analysis", "vocabulary projections keep row identities, direct tails and callback counts", test_vocabulary_rows);
+    run("analysis", "vocabulary projections keep row identities, direct tails and callback counts",
+        [] { test_vocabulary_rows(Device::Cpu); });
     run("analysis", "sequence capture: edited full store, patterns and selected rows", test_sequence_capture);
     run("analysis", "generation stops and edited traces with staggered streams", test_generation_stops);
     run("analysis", "two-hop head scores = explicit attention paths, including tied scores", test_two_hop_scores);
@@ -146,7 +147,6 @@ int main(int argc, char** argv) {
         test_linear_few_rows);
     run("fp16", "fp16 conversion", test_half_conversion);
     run("fp16", "fp16 weights: reads, linear, matmul", test_fp16_weight);
-    run("fp16", "fp16 blocks: one and many workers agree with rounded float32", test_fp16_blocks);
     run("fp16", "fp16 weights: loading converts as it reads", test_fp16_load);
     for (const auto& [name, cfg] : configs()) {
         const TransformerModel m16 = random_model(cfg, 42, WeightFormat::fp16);
@@ -185,7 +185,8 @@ int main(int argc, char** argv) {
     run("gpu", "GPU rows scale with the layers' weights", test_gpu_rows_rule);
     if (detail::Gpu::any_built()) {  // the GPU tests, with a GPU backend built
         run("gpu", "GPU linear layer", test_gpu_linear);
-        run("gpu", "GPU vocabulary: overlapping readout, logits budget, failure recovery", test_gpu_vocabulary);
+        run("gpu", "GPU vocabulary: overlapping readout, logits budget, failure recovery",
+            [] { test_vocabulary_rows(Device::Gpu); });
         run("gpu", "sparse model GPU placement, concurrency and fp16 fallback", test_sparse_gpu);
         run("gpu", "memory-mapped weights on the GPU = CPU", test_gpu_mapped_weights);
         run("gpu", "heads too wide for GPU attention stay on the CPU in both mode", test_gpu_wide_heads);
