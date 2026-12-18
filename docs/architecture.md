@@ -296,9 +296,9 @@ pass with `record_unembed`. The enclosing pass controls input precision,
 submission and when to apply the logit softcap.
 
 `run_vocabulary` and `run_layer_projections` use `projection_chunks` to prepare
-rows, reuse GPU buffers and submit FP32 products. If a submission fails in
-CPU + GPU mode, the prepared chunk runs on the CPU before any results are
-delivered. Later chunks stay on the CPU. GPU-only mode propagates the error.
+rows, reuse GPU buffers and submit FP32 products. A single `Gpu::Seq` stays on
+the submitting thread. Slot 0 holds the input. Layer projections consume
+their outputs in order before the next chunk starts.
 
 All lens readouts use `run_vocabulary`. Single-prompt and generation trace
 readouts stay serial on the CPU. Batch and grid readouts can stack groups
@@ -307,6 +307,19 @@ and process independent rows in parallel. The chunk size respects 256 rows,
 row. GPU vocabulary products also respect `gpu.chunk_flops`. `VocabularyRows`
 keeps each group's original multiply size separate from these limits so a
 short chunk cannot switch between direct dots and GEMM and change token ranks.
+
+Lens Grid and batched Logit Lens can prepare the next input independently of
+the previous readout. When multiple GPU chunks are needed, more than one CPU
+worker is available and two full chunks fit in `batching.logits_bytes`, the
+planner selects two output slots. While the GPU writes one, the CPU reads
+the other for softcap, softmax, token selection and ranks. The executor waits
+for that readout before starting the next one or reusing its slot. Otherwise
+it uses one output slot and keeps the same chunk size.
+
+If a GPU submission fails, the previous readout finishes before the buffers
+are released. Mixed mode computes the failed chunk from its prepared input
+on the CPU and keeps later chunks on the CPU. GPU-only mode propagates the
+error. Neither mode retries a callback.
 
 Direct logit attribution stacks the directions after applying each prompt's
 own final norm scale. `run_layer_projections` reads each

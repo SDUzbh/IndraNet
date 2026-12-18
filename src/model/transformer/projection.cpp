@@ -1,8 +1,10 @@
 #include "model/transformer/projection.h"
 
 #include <algorithm>
+#include <future>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 #include "backend/backend.h"
 #include "model/transformer/impl.h"
@@ -14,28 +16,38 @@ namespace tfi::detail {
 
 namespace {
 
-// A submission owns the input in slot 0 until all projections finish. On a GPU failure
-// replay the prepared chunk on the CPU before delivering any outputs. Never retry callbacks.
+// Slot 0 holds the input. With two output slots the CPU can finish the previous chunk
+// while this thread submits the next one. Only a completed logits pointer crosses threads.
 void projection_chunks(int64_t rows, int64_t width, int64_t batch, Gpu* gpu,
-                       const auto& prepare, const auto& record, const auto& finish) {
+                       const auto& prepare, const auto& record, const auto& finish, int buffers = 1) {
     std::optional<Gpu::Seq> seq;
+    std::future<void> pending;  // destroyed before seq, including on a preparation error
     for (int64_t first = 0; first < rows; first += batch) {
         const int64_t n = std::min(rows - first, batch);
         Tensor x({n, width});
         prepare(first, x);
+        const int slot = 1 + (first / batch) % buffers;
+        decltype(record(*seq, n, slot)) output = nullptr;
         if (gpu) {
             try {
                 if (!seq) seq.emplace(*gpu);
                 std::ranges::copy(x.data, seq->reserve(0, x.numel()));
-                record(*seq, n);
+                output = record(*seq, n, slot);
                 seq->run(false);  // FP32 inputs even with FP16 weights
             } catch (const std::runtime_error&) {
+                // Finish the previous output before releasing its storage. Only the failed
+                // product is replayed on the CPU, never its prepare or finish callbacks.
+                if (pending.valid()) pending.get();
                 if (gpu_only()) throw;
                 seq.reset();
                 gpu = nullptr;
+                output = nullptr;
             }
         }
-        finish(first, x, seq ? &*seq : nullptr);
+        if (pending.valid()) pending.get();
+        if (gpu && buffers == 2 && first + n < rows)
+            pending = std::async(std::launch::async, finish, first, std::move(x), output);
+        else finish(first, x, output);
     }
 }
 
@@ -55,11 +67,13 @@ void run_vocabulary(const TransformerModel& m, VocabularyRows layout,
             for (int64_t i = 0; i < x.shape[0]; ++i) fill(index(first + i), x.ptr() + i * d);
             x = m.final_norm(x);
         };
-        auto record = [&](Gpu::Seq& seq, int64_t n) { record_unembed(seq, 0, 1, n, m.unembed()); };
-        auto finish = [&](int64_t first, const Tensor& x, Gpu::Seq* seq) {
+        auto record = [&](Gpu::Seq& seq, int64_t n, int slot) { return record_unembed(seq, 0, slot, n, m.unembed()); };
+        auto finish = [&](int64_t first, const Tensor& x, float* logits) {
             Tensor cpu;
-            if (!seq) cpu = unembed_cpu(x, m.unembed(), mode);
-            float* logits = seq ? seq->data(1) : cpu.ptr();
+            if (!logits) {
+                cpu = unembed_cpu(x, m.unembed(), mode);
+                logits = cpu.ptr();
+            }
             auto consume = [&](int64_t i) {
                 float* p = logits + i * V;
                 final_softcap_(m.cfg(), p, V);
@@ -69,7 +83,7 @@ void run_vocabulary(const TransformerModel& m, VocabularyRows layout,
                 for (int64_t i = 0; i < x.shape[0]; ++i) consume(i);
             } else parallel_for(x.shape[0], consume);
         };
-        projection_chunks(total, d, batch, gpu, prepare, record, finish);
+        projection_chunks(total, d, batch, gpu, prepare, record, finish, plan.buffers);
     };
     project(0, rows - plan.tail, plan.batch, plan.gpu, Unembed::gemm);
     project(rows - plan.tail, plan.tail, plan.direct_batch, nullptr, Unembed::automatic);
@@ -87,12 +101,13 @@ void run_layer_projections(const TransformerModel& m, int64_t rows, std::span<co
     }
     const int64_t batch = projection_rows(rows, d + columns);
     Gpu* gpu = projection_gpu(m, rows, batch, double(d) * columns);
-    auto record = [&](Gpu::Seq& seq, int64_t n) {
+    auto record = [&](Gpu::Seq& seq, int64_t n, int slot) {
         for (int64_t l = 0; l < layers; ++l) {
             if (!weights[l]) continue;
-            seq.reserve(l + 1, n * weights[l]->shape[1]);
-            seq.linear_t(0, l + 1, n, *weights[l]);
+            seq.reserve(l + slot, n * weights[l]->shape[1]);
+            seq.linear_t(0, l + slot, n, *weights[l]);
         }
+        return &seq;
     };
     auto finish = [&](int64_t, const Tensor& x, Gpu::Seq* seq) {
         for (int64_t l = 0; l < layers; ++l) {

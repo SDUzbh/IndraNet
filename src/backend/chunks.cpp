@@ -13,19 +13,18 @@ namespace {
 
 std::atomic<int> g_fail_chunks{0};
 
+bool finished_ok(ChunkBackend& backend, size_t ticket) {
+    return backend.wait(ticket) && !take_gpu_failure();
+}
+
+}  // namespace
+
 // Whether a test asked for this finished chunk to count as failed (using up one request).
-bool injected_failure() {
+bool take_gpu_failure() {
     for (int n = g_fail_chunks.load(); n > 0; n = g_fail_chunks.load())
         if (g_fail_chunks.compare_exchange_weak(n, n - 1)) return true;
     return false;
 }
-
-bool finished_ok(ChunkBackend& backend, size_t ticket) {
-    const bool ok = backend.wait(ticket);
-    return ok && !injected_failure();
-}
-
-}  // namespace
 
 double gpu_chunk_flops() { return knob(Knob::chunk_flops); }  // the setting gpu.chunk_flops
 void set_gpu_chunk_flops(double flops) {

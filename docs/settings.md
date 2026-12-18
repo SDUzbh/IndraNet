@@ -103,7 +103,7 @@ settings. Each patch or ablation still runs all its rows together.
 | Key | Default | Range | What it does |
 |---|---|---|---|
 | `batching.max_rows` | 1024 | 1 to 1e+09 | Default rows per pass for `run_batch` and `prefill`. A longer prompt runs alone. Also limits the rows projected at once for lenses and direct logit attribution. |
-| `batching.logits_bytes` | 335544320 | 1 to 1e+15 | Limits the default row count when `run_batch` keeps all logits and the projection chunk size for lens readouts and last-position GPU gradients. Each row costs vocabulary size × 4 bytes. A chunk always allows at least one row. |
+| `batching.logits_bytes` | 335544320 | 1 to 1e+15 | Limits logits storage for `run_batch` with all logits, lens readouts and last-position GPU gradients. Each row costs vocabulary size × 4 bytes. At least one row is allowed. Grid and batched lens readouts can overlap CPU and GPU work when two full chunks fit within this limit. |
 
 For prompt batches a positive `max_rows` argument overrides both settings. With a prefix, only new
 rows count toward the budget.

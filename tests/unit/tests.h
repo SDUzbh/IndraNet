@@ -54,6 +54,7 @@ void test_d_mlp_zero_is_default();
 void test_safetensors_bad_shapes();
 void test_vector_math();
 void test_gpu_linear();
+void test_gpu_vocabulary();
 void test_gpu_seq();
 void test_gpu_attention_long();
 void test_gpu_attention_tiled();

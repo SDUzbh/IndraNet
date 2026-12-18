@@ -374,6 +374,7 @@ void Gpu::Seq::run(bool fp16) {
         ~Clear() { ops.clear(); }
     } clear{ops_};
     impl_->run(ops_, fp16);
+    if (take_gpu_failure()) throw GpuFailure("GPU: simulated submission failure");
 }
 
 // --- Gpu::Batch ---------------------------------------------------------------------------------

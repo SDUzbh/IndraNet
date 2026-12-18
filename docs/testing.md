@@ -39,7 +39,10 @@
   and per-layer sizes. They compare batched gradients, attribution and mixed patching
   with CPU results. Uneven chunks check DLA components, fitted token vectors,
   last-position logits, gradient callback order and gradient values against
-  CPU references. Attention tests cover long sequences, tiled and split-key
+  CPU references. Vocabulary tests hold a readout open until the next fill,
+  compare all logits with one and two output buffers, and check callback
+  counts after preparation, submission and readout failures. Attention tests
+  cover long sequences, tiled and split-key
   kernels, and neural accelerators where available. `run_with_gradients` checks
   every reported activation and gradient with and without editing hooks.
 - **Cache and generation tests** ([analysis.cpp](../tests/unit/analysis.cpp)) compare

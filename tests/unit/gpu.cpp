@@ -1,7 +1,98 @@
 // Unit tests, group "gpu": the GPU paths (with a GPU backend) and the placement rules.
 #include "tests.h"
 
+#include <chrono>
+#include <future>
+
 #include "model/transformer/execution.h"
+#include "model/transformer/projection.h"
+
+// Four GPU chunks (3, 3, 3, 1) followed by two direct CPU tails. Hold the first
+// readout until the next fill so this checks actual overlap as well as its results.
+void test_gpu_vocabulary() {
+    if (!detail::Gpu::create()) return;
+    const auto before = device();
+    const int threads = static_cast<int>(setting("cpu.threads"));
+    const auto cfg = tiny([](ModelConfig& c) { c.final_logit_softcap = 1.5f; });
+    set_setting("cpu.direct_max_rows", 2);
+    set_setting("batching.max_rows", 3);
+    detail::set_gpu_min_rows(1);
+    for (const auto format : {WeightFormat::fp32, WeightFormat::fp16}) {
+        const auto m = random_model(cfg, 61, format);
+        const Tensor input = m.embed(seq(14, 13));
+        const detail::VocabularyRows layout{.groups = 2, .rows = 7, .block = 5, .independent = true};
+        set_device(Device::Gpu);
+        set_num_threads(2);
+        set_setting("batching.logits_bytes", 6 * cfg.vocab_size * 4 - 1);
+        const auto tight = detail::plan_vocabulary(m, layout);
+        CHECK(tight.buffers == 1 && tight.batch == 3);
+        set_setting("batching.logits_bytes", 6 * cfg.vocab_size * 4);
+        CHECK(detail::plan_vocabulary(m, {2, 7, 5}).buffers == 1);
+        CHECK(detail::plan_vocabulary(m, {.groups = 1, .rows = 3, .independent = true}).buffers == 1);
+        set_num_threads(1);
+        CHECK(detail::plan_vocabulary(m, layout).buffers == 1);
+        set_num_threads(2);
+        const auto plan = detail::plan_vocabulary(m, layout);
+        CHECK(plan.buffers == 2 && plan.batch == 3 && plan.tail == 2);
+
+        enum class Fail { none, submit, consume, prepare };
+        std::vector<int> fills, outputs;
+        auto run = [&](bool independent, Fail fail = Fail::none) {
+            fills.assign(14, 0);
+            outputs.assign(14, 0);
+            Tensor got({14, cfg.vocab_size});
+            std::promise<void> second;
+            auto ready = second.get_future();
+            auto fill = [&](int64_t i, float* dst) {
+                ++fills.at(i);
+                if (i == 3) {
+                    second.set_value();
+                    if (fail == Fail::submit) detail::set_gpu_fail_chunks(1);
+                    if (fail == Fail::prepare) throw std::runtime_error("prepare");
+                }
+                std::ranges::copy(input.row_view(i), dst);
+            };
+            auto request = layout;
+            request.independent = independent;
+            detail::run_vocabulary(m, request, fill, [&](int64_t i, std::span<float> logits) {
+                ++outputs.at(i);
+                if (i == 0 && independent) {
+                    if (ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                        throw std::logic_error("second fill did not overlap the first readout");
+                    if (fail == Fail::consume) throw std::runtime_error("consume");
+                }
+                std::ranges::copy(logits, got.row_view(i).begin());
+            });
+            CHECK(fills == std::vector<int>(14, 1));
+            CHECK(outputs == fills);
+            return got;
+        };
+        const auto gpu = run(false);
+        CHECK(run(true).data == gpu.data);
+        const std::vector<int> first{1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        CHECK_THROWS(run(true, Fail::submit));
+        CHECK(outputs == first);
+        CHECK_THROWS(run(true, Fail::prepare));
+        CHECK(outputs == first);
+        set_device(Device::Cpu);
+        CHECK(detail::plan_vocabulary(m, layout).buffers == 1);
+        const auto cpu = run(false);
+        set_device(Device::Both);
+        CHECK(detail::plan_vocabulary(m, layout).buffers == 2);
+        const auto replay = run(true, Fail::submit);
+        CHECK(rows(replay, 0, 3).data == rows(gpu, 0, 3).data);
+        CHECK(rows(replay, 3, 14).data == rows(cpu, 3, 14).data);
+        CHECK_THROWS(run(true, Fail::consume));
+        CHECK(outputs[0] == 1 && std::all_of(outputs.begin() + 3, outputs.end(), [](int n) { return n == 0; }));
+    }
+    detail::set_gpu_fail_chunks(0);
+    detail::set_gpu_min_rows(0);
+    reset_setting("batching.max_rows");
+    reset_setting("batching.logits_bytes");
+    reset_setting("cpu.direct_max_rows");
+    set_num_threads(threads);
+    set_device(before);
+}
 
 // Gpu::create picks a backend: TFI_BACKEND=none gives none, an unknown name is an error, a backend's own name
 // gives that backend, and none is found in a build without one. What a backend says it offers is sane.

@@ -110,7 +110,8 @@ LensGrid lens_grid(const TransformerModel& m, const Tokens& tokens, int64_t k) {
         std::ranges::copy(cache.at(stages[i / T].second).row_view(i % T), dst);
     };
     // Each stage originally decoded at most 64 positions per multiply.
-    detail::run_vocabulary(m, {S, T, 64}, fill, [&](int64_t i, std::span<float> p) {
+    const detail::VocabularyRows layout{.groups = S, .rows = T, .block = 64, .independent = true};
+    detail::run_vocabulary(m, layout, fill, [&](int64_t i, std::span<float> p) {
         softmax_(p);
         const auto best = topk(p, k);
         for (int64_t j = 0; j < k; ++j) {
@@ -139,7 +140,8 @@ std::vector<std::vector<LensEntry>> logit_lens_batch(const TransformerModel& m, 
     auto fill = [&](int64_t i, float* dst) {
         std::copy_n(acts[i / S].at(stages[i % S].second).ptr(), m.cfg().d_model, dst);
     };
-    detail::run_vocabulary(m, {std::ssize(acts), S}, fill, [&](int64_t i, std::span<float> p) {
+    const detail::VocabularyRows layout{.groups = std::ssize(acts), .rows = S, .independent = true};
+    detail::run_vocabulary(m, layout, fill, [&](int64_t i, std::span<float> p) {
         const int64_t t = per_prompt(target, i / S, n, -1, "logit_lens_batch");
         out[i / S][i % S] = decode_stage(stages[i % S].first, p, t, k);
     });

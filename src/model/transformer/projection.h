@@ -15,6 +15,7 @@ struct VocabularyRows {
     int64_t groups, rows;
     int64_t block = 0;
     bool serial = false;  // keep individual lens and generation trace readouts on the CPU
+    bool independent = false;  // fill for the next chunk may run concurrently with done for this one
 };
 
 // Fill one d_model row at a time. Independent done callbacks can run in parallel.

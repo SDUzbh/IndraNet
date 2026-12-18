@@ -53,9 +53,9 @@ void run_chunks(ChunkBackend& backend, const std::vector<Chunk>& chunks, int ret
 double gpu_chunk_flops();
 // For tests: 0 restores the default.
 void set_gpu_chunk_flops(double flops);
-// For tests: the next `n` chunks to finish report a failure after running, as if the GPU had
-// stopped them.
+// For tests: report failure after the next n completed Batch chunks or Seq runs.
 void set_gpu_fail_chunks(int n);
+bool take_gpu_failure();
 
 }  // namespace detail
 }  // namespace tfi

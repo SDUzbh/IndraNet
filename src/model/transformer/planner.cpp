@@ -9,6 +9,7 @@
 #include "model/transformer/placement.h"
 #include "model/transformer/projection.h"
 #include "support/settings.h"
+#include "tfi/device.h"
 #include "tfi/transformer.h"
 
 namespace tfi::detail {
@@ -186,7 +187,8 @@ int64_t gradient_unembed_rows(const TransformerModel& m, int64_t segments) {
 
 VocabularyPlan plan_vocabulary(const TransformerModel& m, const VocabularyRows& layout) {
     const int64_t rows = layout.rows, block = layout.block ? layout.block : rows;
-    const int64_t limit = std::min<int64_t>({256, knob_int(Knob::batch_max_rows), logits_row_limit(m)});
+    const int64_t capacity = logits_row_limit(m);
+    const int64_t limit = std::min<int64_t>({256, knob_int(Knob::batch_max_rows), capacity});
     // Direct dots and GEMM round differently. Separate short tails before stacking like rows.
     const int64_t direct = knob_int(Knob::direct_max_rows);
     VocabularyPlan plan;
@@ -196,7 +198,12 @@ VocabularyPlan plan_vocabulary(const TransformerModel& m, const VocabularyRows& 
     plan.batch = std::min(total, limit);
     if (total && !layout.serial) {
         plan.gpu = projection_gpu(m, total, plan.batch, m.unembed().numel());
-        if (plan.gpu) plan.batch = gpu_unembed_rows(m, plan.batch);
+        if (plan.gpu) {
+            plan.batch = gpu_unembed_rows(m, plan.batch);
+            // Keep the full multiply size even when only one logits buffer fits.
+            if (layout.independent && total > plan.batch && 2 * plan.batch <= capacity && num_threads() > 1)
+                plan.buffers = 2;
+        }
     }
     return plan;
 }

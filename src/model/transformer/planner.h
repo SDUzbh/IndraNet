@@ -103,6 +103,7 @@ struct VocabularyRows;
 struct VocabularyPlan {
     int64_t tail, direct_batch, batch;
     Gpu* gpu = nullptr;
+    int buffers = 1;  // GPU output slots, alternating when the CPU can read the previous chunk
 };
 VocabularyPlan plan_vocabulary(const TransformerModel& m, const VocabularyRows& layout);
 
