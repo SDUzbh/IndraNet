@@ -1,6 +1,8 @@
 // Unit tests, group "core": tensors, weights, configs, files, tokenizers, the CPU forward pass, generation.
 #include "tests.h"
 
+#include <numeric>
+
 // RoPE scaling: what the config accepts, and the length limit of "dynamic" and "longrope", on the CPU
 // and (with a GPU) the GPU. The frequencies themselves are checked against PyTorch and transformers by the
 // golden tests (python/tests/test_golden.py, test_hf.py).
@@ -80,6 +82,46 @@ void test_reshape_and_linear() {
             }
     CHECK(linear(x, W).shape == (Shape{2, 3, 5}));
     CHECK_THROWS(linear(x, Tensor({5, 3})));
+}
+
+// A stable full sort keeps lower indices first, even across the cutoff of a skipped block.
+void test_topk() {
+    CHECK_THROWS(topk({}, -1));
+    CHECK(topk({}, 5).empty());
+    const std::vector<float> special = {NAN, -0.f, INFINITY, 0.f, -INFINITY, NAN, INFINITY};
+    CHECK(topk(special, 9) == Tokens({2, 6, 1, 3, 4, 0, 5}));
+    CHECK(rank_of(special, 3) == 2);
+
+    // The initial fifth place is in the tail. Equal scores earlier in the row must displace it.
+    std::vector<float> tied(138, 0.f);
+    std::fill(tied.end() - 5, tied.end(), 1.f);
+    tied[68] = tied[69] = 1.f;
+    CHECK(topk(tied, 5) == Tokens({68, 69, 133, 134, 135}));
+    // A signaling NaN must not hide a larger value in the same SIMD lane.
+    tied[81] = std::numeric_limits<float>::signaling_NaN();
+    tied[97] = 2.f;
+    CHECK(topk(tied, 5) == Tokens({97, 68, 69, 133, 134}));
+
+    std::mt19937 rng(748);
+    for (int n : {1, 10, 73, 74, 75, 138, 513, 4097}) {
+        std::vector<float> v(n);
+        for (int mode = 0; mode < 5; ++mode) {
+            for (int i = 0; i < n; ++i) {
+                if (mode == 0) v[i] = float(i);
+                if (mode == 1) v[i] = float(-i);
+                if (mode == 2) v[i] = float(rng() % 7);
+                if (mode == 3) v[i] = special[rng() % special.size()];
+                if (mode == 4) v[i] = NAN;
+            }
+            Tokens order(n);
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+                return !std::isnan(v[a]) && (std::isnan(v[b]) || v[a] > v[b]);
+            });
+            for (int k : {0, 1, 2, 5, 17, 64, n / 2, n - 1, n, n + 1})
+                CHECK(topk(v, k) == Tokens(order.begin(), order.begin() + std::min(n, k)));
+        }
+    }
 }
 
 void test_matmul() {

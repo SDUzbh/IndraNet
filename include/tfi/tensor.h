@@ -78,7 +78,9 @@ float max_abs(const Tensor& a);
 
 void softmax_(std::span<float> v);
 float log_softmax_at(std::span<const float> v, int64_t idx);
-std::vector<int64_t> topk(std::span<const float> v, int64_t k);  // indices, largest first
-int64_t rank_of(std::span<const float> v, int64_t idx);          // 0 = largest
+// Up to k indices, largest first. Lower indices win ties, including among NaNs, which come last.
+// k must be nonnegative.
+std::vector<int64_t> topk(std::span<const float> v, int64_t k);
+int64_t rank_of(std::span<const float> v, int64_t idx);  // Number of strictly larger values.
 
 }  // namespace tfi

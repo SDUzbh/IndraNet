@@ -6,6 +6,7 @@
 void test_rope_scaling();
 void test_json();
 void test_reshape_and_linear();
+void test_topk();
 void test_matmul();
 void test_symmetric_eigen();
 void test_settings();

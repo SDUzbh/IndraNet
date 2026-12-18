@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
     run("core", "safetensors written = read back", test_save_safetensors);
     run("core", "messages about limited precision", test_numeric_messages);
     run("core", "reshape + linear", test_reshape_and_linear);
+    run("core", "topk: arbitrary k, tied cutoffs and nonfinite scores", test_topk);
     run("core", "matmul", test_matmul);
     run("core", "symmetric eigen-decomposition", test_symmetric_eigen);
     run("core", "settings: files, precedence, bad keys and values", test_settings);

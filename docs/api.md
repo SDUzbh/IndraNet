@@ -366,7 +366,9 @@ print(result["effect"][measured])
 Python returns a dictionary. C++ returns a `tfi::LensGrid` with flat arrays in
 stage-major order. For `S` stage labels in `stages` and `T` input tokens,
 `top_tokens` and `top_probs` have shape `(S, T, k)`, with `k` clamped to
-`[1, vocab_size]`. The `(S, T)` arrays `next_prob` and `next_rank` describe
+`[1, vocab_size]`. Lens results list tokens by decreasing probability, with
+lower token IDs first on ties. Tokens tied in probability share the same rank.
+The `(S, T)` arrays `next_prob` and `next_rank` describe
 the next input token. The final column has no target and contains NaN and
 −1 respectively.
 

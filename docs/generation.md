@@ -32,7 +32,9 @@ is the row that predicted `token`. `prob` and `logprob` refer to the model's
 distribution before sampling filters. `trace_top_k` controls alternatives
 independently of the sampler's `top_k`. The optional `lens` and `dla` records
 describe the chosen token. For one sequence, `trace_attention=k` also gives
-the top k key positions and weights for each head.
+the top k key positions and weights for each head. Trace alternatives with
+equal probabilities use lower token IDs first. Equal attention weights use
+earlier key positions first.
 
 `generate_batch` stacks the active sequences at every step. Sequence i uses
 seed + i and stops independently. Rounding can differ from a separate call.

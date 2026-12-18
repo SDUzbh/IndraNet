@@ -36,7 +36,7 @@ int64_t batch_rows(const Weight& w, Gpu* gpu) {
     return std::max<int64_t>(1, rows);
 }
 
-// Unlike the core topk, tied features at the cutoff have a prescribed order.
+// Keep only positive features. Lower indices win ties, as in topk. No final sort is needed.
 void select(std::span<float> row, int64_t k, std::vector<int>& active, bool in_place) {
     active.clear();
     for (int i = 0; i < std::ssize(row); ++i) {

@@ -411,12 +411,49 @@ float log_softmax_at(std::span<const float> v, int64_t idx) {
 }
 
 std::vector<int64_t> topk(std::span<const float> v, int64_t k) {
+    if (k < 0) throw std::invalid_argument("topk: k must be nonnegative");
     const int64_t n = std::ssize(v);
     k = std::min(k, n);
-    std::vector<int64_t> idx(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::ranges::partial_sort(idx, idx.begin() + k, std::ranges::greater{}, [&](int64_t i) { return v[i]; });
-    idx.resize(k);
+    if (!k) return {};
+    auto better = [&](int64_t a, int64_t b) {
+        const float x = v[a], y = v[b];
+        if (std::isnan(y)) return !std::isnan(x) || a < b;
+        return x == y ? a < b : x > y;
+    };
+
+    // Seed from both ends so ascending and descending inputs start with the correct cutoff.
+    // Keep the best k of up to 2k indices. Only the kth needs to be in place during the scan.
+    const int64_t tail = std::max(k, n - k);
+    std::vector<int64_t> idx(k + (n - tail));
+    std::iota(idx.begin(), idx.begin() + k, int64_t{0});
+    std::iota(idx.begin() + k, idx.end(), tail);
+    auto trim = [&] {
+        if (std::ssize(idx) <= k) return;
+        std::nth_element(idx.begin(), idx.begin() + k - 1, idx.end(), better);
+        idx.resize(k);
+    };
+    trim();
+    constexpr int64_t block = 64;
+    for (int64_t first = k; first < tail; first += block) {
+        const int64_t end = std::min(first + block, tail);
+        const int64_t cutoff = idx[k - 1];
+        const float score = v[cutoff];
+        if (end - first == block) {
+            // Vectorizable block test. The cutoff lies outside this block, so a tie wins
+            // everywhere or nowhere. Inspect unordered comparisons in the scalar loop.
+            int rejected = 0;
+            for (int64_t j = 0; j < block; ++j)
+                rejected += first < cutoff ? v[first + j] < score : v[first + j] <= score;
+            if (rejected == block) continue;
+        }
+        for (int64_t i = first; i < end; ++i) {
+            if (!better(i, idx[k - 1])) continue;
+            idx.push_back(i);
+            if (std::ssize(idx) == 2 * k) trim();
+        }
+    }
+    trim();
+    std::sort(idx.begin(), idx.end(), better);
     return idx;
 }
 
