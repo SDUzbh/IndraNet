@@ -67,4 +67,26 @@ void side_by_side(int64_t n, F&& f) {
     for (int64_t i = 0; i < n; ++i) f(i);
 }
 
+// rows(j0, j1) over [0, total), split into chunks of rows run side by side (macOS: libdispatch's
+// threads, which stay alive between calls, so a call costs microseconds, not a thread start each).
+// At least 512K weights (of `in` columns) per chunk: smaller ones cost more in waking and joining
+// threads than they save (measured on an M5 Pro); with several threads allowed, 4 chunks per thread,
+// so that faster cores take more of them instead of waiting for the slower ones. One thread allowed:
+// no others.
+template <std::invocable<int64_t, int64_t> F>
+void run_row_chunks(int64_t total, int64_t in, F&& rows) {
+    const int64_t min_rows = std::max<int64_t>(1, (int64_t(1) << 19) / std::max<int64_t>(in, 1));
+    const int64_t threads = num_threads();
+    const int64_t chunks = threads <= 1 ? 1 : std::max<int64_t>(1, std::min<int64_t>(4 * threads, total / min_rows));
+#if defined(__APPLE__)
+    if (chunks > 1) {
+        side_by_side(chunks, [&](int64_t i) { rows(total * i / chunks, total * (i + 1) / chunks); });
+        return;
+    }
+#else
+    (void)chunks;  // elsewhere one thread: the chunks run in order, as one
+#endif
+    rows(0, total);
+}
+
 }  // namespace tfi::detail

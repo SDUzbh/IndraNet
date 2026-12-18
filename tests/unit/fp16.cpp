@@ -135,6 +135,31 @@ void test_fp16_weight() {
     CHECK(!Weight::fits_fp16(big));
 }
 
+// Split only the output columns. A final column on its own can change Accelerate's rounding.
+void test_fp16_blocks() {
+    const int threads = static_cast<int>(setting("cpu.threads"));
+    std::mt19937 rng(5);
+    auto fill = [&](Tensor& x) {
+        for (float& v : x.data) v = float(int(rng() % 20001) - 10000) * 0.0001f;
+    };
+    Tensor x({3, 7, 1025});
+    fill(x);
+    for (int out : {1024, 1025, 1087, 1088}) {
+        Tensor w({out, 1025}), b({out});
+        fill(w);
+        fill(b);
+        const Weight half = Weight::fp16(w), bias(b);
+        set_num_threads(1);
+        const Tensor want = linear(x, Weight(half.to_tensor()), &bias);
+        for (int workers : {1, 2, 8}) {
+            set_num_threads(workers);
+            const Tensor got = linear(x, half, &bias);
+            CHECK(got.shape == want.shape && got.data == want.data);
+        }
+    }
+    set_num_threads(threads);
+}
+
 // A model with fp16 weights computes what the float32 model with the rounded weights computes.
 void test_fp16_model(const TransformerModel& m16) {
     CHECK(m16.weight_format() == WeightFormat::fp16);

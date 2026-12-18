@@ -145,6 +145,7 @@ int main(int argc, char** argv) {
         test_linear_few_rows);
     run("fp16", "fp16 conversion", test_half_conversion);
     run("fp16", "fp16 weights: reads, linear, matmul", test_fp16_weight);
+    run("fp16", "fp16 blocks: one and many workers agree with rounded float32", test_fp16_blocks);
     run("fp16", "fp16 weights: loading converts as it reads", test_fp16_load);
     for (const auto& [name, cfg] : configs()) {
         const TransformerModel m16 = random_model(cfg, 42, WeightFormat::fp16);

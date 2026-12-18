@@ -1,7 +1,6 @@
 #include "tfi/weight.h"
 
 #include <algorithm>
-#include <concepts>
 #include <cstdlib>
 #include <format>
 #include <new>
@@ -19,13 +18,6 @@
 namespace tfi {
 
 namespace {
-
-// A half-precision weight multiplied by many rows (a prompt) is converted to float32 in blocks of up to
-// this many floats (64 MB, kept per thread), each block then one library multiply. The blocks are this
-// large because the library is slow on narrow ones: on an M5 Pro with 4096 rows, 32-row blocks of a
-// 2048x8192 weight took 2.9 times as long as float32 weights, 1024-row ones 1.01. Most weights fit
-// whole; the conversion costs about as much as reading the weights once more.
-constexpr int64_t kBlockFloats = int64_t(1) << 24;
 
 // Up to this many rows, a linear layer multiplies straight from the weights (direct_rows): for one row
 // (a generated token) converting fp16 weights to float32 first would cost more than the multiply, and
@@ -138,39 +130,6 @@ void direct_range(const float* x, int64_t n_rows, const Weight& W, int64_t j0, i
     else run(W.f32_data());
 }
 
-// rows(j0, j1) over [0, total), split into chunks of rows run side by side (macOS: libdispatch's
-// threads, which stay alive between calls, so a call costs microseconds, not a thread start each).
-// At least 512K weights (of `in` columns) per chunk: smaller ones cost more in waking and joining
-// threads than they save (measured on an M5 Pro); with several threads allowed, 4 chunks per thread,
-// so that faster cores take more of them instead of waiting for the slower ones. One thread allowed:
-// no others.
-template <std::invocable<int64_t, int64_t> F>
-void run_row_chunks(int64_t total, int64_t in, F&& rows) {
-    const int64_t min_rows = std::max<int64_t>(1, (int64_t(1) << 19) / std::max<int64_t>(in, 1));
-    const int64_t threads = num_threads();
-    const int64_t chunks = threads <= 1 ? 1 : std::max<int64_t>(1, std::min<int64_t>(4 * threads, total / min_rows));
-#if defined(__APPLE__)
-    if (chunks > 1) {
-        detail::side_by_side(chunks, [&](int64_t i) { rows(total * i / chunks, total * (i + 1) / chunks); });
-        return;
-    }
-#else
-    (void)chunks;  // elsewhere one thread: the chunks run in order, as one
-#endif
-    rows(0, total);
-}
-
-// Rows j..j+n-1 of the fp16 weight W as float32, in a per-thread buffer (valid until the next call on
-// this thread), converted side by side.
-const float* converted_rows(const Weight& W, int64_t j, int64_t n) {
-    thread_local std::vector<float> buf;
-    const int64_t in = W.shape[1];
-    if (std::ssize(buf) < n * in) buf.resize(static_cast<size_t>(n * in));
-    float* dst = buf.data();
-    run_row_chunks(n, in, [&](int64_t a, int64_t b) { W.read_rows(j + a, j + b, dst + a * in); });
-    return dst;
-}
-
 // Several weights reading the same x rows (1..direct_max_rows()): their rows taken as one range, so that a
 // single run_row_chunks (one wake of the threads) covers them all. y[i] receives W[i]'s output.
 void linear_direct_many(const float* x, int64_t n_rows, const std::vector<const Weight*>& Ws,
@@ -178,7 +137,7 @@ void linear_direct_many(const float* x, int64_t n_rows, const std::vector<const 
     std::vector<int64_t> first(Ws.size() + 1, 0);
     for (size_t i = 0; i < Ws.size(); ++i) first[i + 1] = first[i] + Ws[i]->shape[0];
     const int64_t in = Ws.empty() ? 1 : Ws[0]->shape[1];
-    run_row_chunks(first.back(), in, [&](int64_t a, int64_t b) {
+    detail::run_row_chunks(first.back(), in, [&](int64_t a, int64_t b) {
         for (size_t i = 0; i < Ws.size(); ++i) {
             const int64_t lo = std::max(a, first[i]), hi = std::min(b, first[i + 1]), out = Ws[i]->shape[0];
             for (int64_t r = 0; lo < hi && r < n_rows; r += kDirectRows)
@@ -340,12 +299,7 @@ static Tensor linear_impl(const Tensor& x, const Weight& W, const Weight* b, boo
         } else if (!W.is_fp16()) {
             detail::gemm(/*trans_b=*/true, n_rows, out, in, x.ptr(), in, W.f32_data(), in, y.ptr(), out);
         } else {
-            const int64_t block = std::min(out, std::max<int64_t>(1, kBlockFloats / in));
-            for (int64_t j = 0; j < out; j += block) {
-                const int64_t nb = std::min(block, out - j);
-                detail::gemm(/*trans_b=*/true, n_rows, nb, in, x.ptr(), in, converted_rows(W, j, nb), in, y.ptr() + j,
-                             out);
-            }
+            detail::gemm_half(/*trans_b=*/true, n_rows, out, in, x.ptr(), W.f16(), y.ptr());
         }
     }
     if (b) {
@@ -404,12 +358,7 @@ Tensor matmul(const Tensor& A, const Weight& W) {
         detail::gemm(/*trans_b=*/false, m, k, n, A.ptr(), n, W.f32_data(), k, C.ptr(), k);
         return C;
     }
-    const int64_t block = std::min(n, std::max<int64_t>(1, kBlockFloats / k));
-    for (int64_t j = 0; j < n; j += block) {
-        const int64_t nb = std::min(block, n - j);
-        detail::gemm(/*trans_b=*/false, m, k, nb, A.ptr() + j, n, converted_rows(W, j, nb), k, C.ptr(), k,
-                     /*accumulate=*/j > 0);
-    }
+    detail::gemm_half(/*trans_b=*/false, m, k, n, A.ptr(), W.f16(), C.ptr());
     return C;
 }
 

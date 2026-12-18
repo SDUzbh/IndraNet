@@ -133,6 +133,12 @@ rows count toward the budget.
 | `cpu.causal_block_rows` | 128 | 1 to 1e+09 | Query rows per causal attention block. Each block scores only keys through its last row. |
 | `cpu.kv_side_by_side` | 524288 | 1 to 1e+15 | Cached values per layer at which a single fp16 continuation can parallelize CPU attention across KV heads. This path needs no mask edits or full pattern hooks. |
 
+`cpu.threads` controls TFI workers. With one worker, FP16 matrix products keep
+the caller's BLAS threading policy, so Accelerate may still use multiple cores.
+On Apple silicon, eligible FP16 linear layers can use up to eight TFI workers.
+Each worker converts and multiplies its own output columns and requests
+single-threaded BLAS for that work.
+
 When adding a setting, update [the registry](../src/support/settings.h),
 [the defaults](../config/tfi.json) and this table.
 [`test_settings`](../python/tests/test_tfi.py) compares the registered defaults

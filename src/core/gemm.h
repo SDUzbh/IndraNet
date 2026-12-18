@@ -16,6 +16,9 @@ namespace tfi::detail {
 void gemm(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, int64_t lda, const float* B, int64_t ldb,
           float* C, int64_t ldc, bool accumulate = false);
 
+// As above with contiguous matrices and fp16 B. Convert blocks of B and multiply in float32.
+void gemm_half(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, const uint16_t* B, float* C);
+
 // C(m,n) = A(m,k) @ B(n,k)^T in double precision, contiguous rows.
 void gemm_abt(int64_t m, int64_t n, int64_t k, const double* a, const double* b, double* c, bool accumulate);
 

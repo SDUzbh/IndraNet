@@ -1,15 +1,19 @@
 #include "tfi/tensor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <format>
 #include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "core/gemm.h"
+#include "support/half.h"
+#include "support/parallel.h"
 #include "support/vmath.h"
 
 #ifdef TFI_USE_ACCELERATE
@@ -108,6 +112,65 @@ void gemm(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, int64_t
             }
         }
     }
+#endif
+}
+
+void gemm_half(bool trans_b, int64_t m, int64_t n, int64_t k, const float* A, const uint16_t* B, float* C) {
+    if (!m || !n || !k) return;
+    const int64_t rows = trans_b ? n : k, width = trans_b ? k : n;
+    constexpr int64_t budget = int64_t(1) << 24;  // 64 MiB of float32 scratch per caller
+    int64_t block = std::min(rows, std::max<int64_t>(1, budget / width));
+    int64_t count = 1 + (rows - 1) / block, stride = block * width, workers = 1;
+#if defined(TFI_USE_ACCELERATE) && defined(__aarch64__)
+    // With B transposed each worker can convert and immediately multiply independent output
+    // columns. Accelerate sums a single column differently. Keep existing singleton blocks
+    // and fold tails shorter than half a tile into the preceding tile to avoid creating one.
+    if (trans_b && m >= 17 && m <= 512 && n >= 1024 && k >= 1024 && n % block != 1) {
+        constexpr int64_t tile = 128;
+        const int64_t tiles = (n + tile / 2) / tile;
+        const int64_t space = std::max(tile, n - (tiles - 1) * tile) * k;
+        const int64_t limit = std::min<int64_t>({num_threads(), 8, budget / space});
+        if (limit > 1) {
+            block = tile;
+            count = tiles;
+            stride = space;
+            workers = limit;
+        }
+    }
+#endif
+    thread_local std::vector<float> scratch;
+    if (std::ssize(scratch) < workers * stride) scratch.resize(workers * stride);
+    float* data = scratch.data();
+    std::atomic<int64_t> next{0};
+    auto work = [&](int64_t worker) noexcept {
+        float* w = data + worker * stride;
+        for (int64_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < count;) {
+            const int64_t j = i * block, size = i + 1 == count ? rows - j : block;
+            auto convert = [&](int64_t a, int64_t b) {
+                halves_to_floats(B + (j + a) * width, w + a * width, (b - a) * width);
+            };
+            if (workers == 1) run_row_chunks(size, width, convert);
+            else convert(0, size);
+            if (trans_b) {
+                gemm(true, m, size, k, A, k, w, k, C + j, n);
+            } else {
+                // Blocks split the reduction. Accumulate in order on one worker.
+                gemm(false, m, n, size, A + j, k, w, n, C, n, /*accumulate=*/j > 0);
+            }
+        }
+    };
+    if (workers == 1) return work(0);  // Leave the caller's BLAS threading policy alone.
+#if defined(TFI_USE_ACCELERATE) && defined(__aarch64__)
+    auto run = [&](int64_t worker) noexcept {
+        const auto previous = BLASGetThreading();
+        const bool restore = previous != BLAS_THREADING_SINGLE_THREADED &&
+                             BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) == 0;
+        work(worker);
+        if (restore) BLASSetThreading(previous);
+    };
+    // Keep long vocabulary projections off the dispatch queue used by short multiplies.
+    if (n >= 32768) parallel_for(workers, run);
+    else side_by_side(workers, std::move(run));
 #endif
 }
 

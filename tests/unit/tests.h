@@ -41,6 +41,7 @@ void test_copying_and_positional();
 void test_post_norm_dla_refused();
 void test_half_conversion();
 void test_fp16_weight();
+void test_fp16_blocks();
 void test_fp16_model(const TransformerModel& m16);
 void test_fp16_load();
 void test_bias_parts();
