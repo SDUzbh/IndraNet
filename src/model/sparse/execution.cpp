@@ -2,15 +2,39 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
+#include <limits>
 #include <stdexcept>
 
 #include "support/parallel.h"
+#include "support/settings.h"
 #include "tfi/device.h"
 
 namespace tfi {
 namespace {
 
 using detail::Gpu;
+using detail::Knob;
+
+void check_input(const Tensor& t, int64_t cols, const char* name) {
+    if (t.dim() != 2 || t.shape[1] != cols || t.shape[0] < 0 || t.shape[0] > std::numeric_limits<int>::max() ||
+        t.numel() != shape_numel(t.shape))
+        throw std::invalid_argument(std::format("{} expects (rows, {}), got {}", name, cols, shape_str(t.shape)));
+    if (!std::ranges::all_of(t.data, [](float x) { return std::isfinite(x); }))
+        throw std::invalid_argument(std::format("{} contains a NaN or an infinity", name));
+}
+
+// Cap temporary scores and GPU input/output slots at 64 MiB each, or one wider row.
+int64_t batch_rows(const Weight& w, Gpu* gpu) {
+    constexpr int64_t max_floats = (64 << 20) / sizeof(float);
+    const int64_t cols = std::max(w.shape[0], w.shape[1]);
+    int64_t rows = std::min(detail::knob_int(Knob::batch_max_rows), max_floats / cols);
+    if (gpu) {
+        const double work = detail::gpu_chunk_flops() / (2.0 * w.numel());
+        if (work < rows) rows = static_cast<int64_t>(work);
+    }
+    return std::max<int64_t>(1, rows);
+}
 
 // Keep only positive features. Lower indices win ties, as in topk. No final sort is needed.
 void select(std::span<float> row, int64_t k, std::vector<int>& active, bool in_place) {
@@ -42,7 +66,7 @@ Tensor dense_gpu(Gpu& gpu, const Tensor& z, const Weight& decoder) {
     const int64_t n = z.shape[0], width = z.shape[1], out = decoder.shape[1];
     Tensor y({n, out});
     Gpu::Seq seq(gpu);
-    const int64_t batch = detail::affine_batch_rows(decoder, &gpu);
+    const int64_t batch = batch_rows(decoder, &gpu);
     for (int64_t first = 0; first < n; first += batch) {
         const int64_t count = std::min(batch, n - first);
         std::copy_n(z.ptr() + first * width, count * width, seq.reserve(0, count * width));
@@ -56,18 +80,50 @@ Tensor dense_gpu(Gpu& gpu, const Tensor& z, const Weight& decoder) {
 
 }  // namespace
 
-HalfCounts SparseModel::half_counts() const { return impl_->device.half_counts(); }
+// Choose once per input, before splitting it into memory-bounded chunks.
+Gpu* SparseModel::Impl::place(const Weight& w, int64_t count) {
+    const auto mode = device();
+    if (mode == Device::Cpu || !count) return nullptr;
+    const auto work = w.is_fp16() ? Knob::gpu_row_work_fp16 : Knob::gpu_row_work_fp32;
+    if (mode == Device::Both && count < detail::knob_int(Knob::gpu_min_rows) &&
+        static_cast<double>(count) * w.numel() < detail::knob(work))
+        return nullptr;
+    std::scoped_lock lock(mutex);
+    if (!checked) {
+        gpu = Gpu::create();
+        checked = true;
+    }
+    if (!gpu && mode == Device::Gpu) throw std::runtime_error("GPU-only: no GPU for sparse inference");
+    return gpu.get();
+}
+
+HalfCounts SparseModel::half_counts() const {
+    std::scoped_lock lock(impl_->mutex);
+    return impl_->gpu ? impl_->gpu->half_counts() : HalfCounts{};
+}
 
 Tensor SparseModel::Impl::encode(const Tensor& x, int64_t k, bool reconstruct) {
     const int64_t n = x.shape[0], width = encoder.shape[0], out = decoder.shape[1];
-    auto* backend = device.place(encoder, n, "sparse");
-    const int64_t batch = detail::affine_batch_rows(encoder, backend);
+    auto* backend = place(encoder, n);
+    const int64_t batch = batch_rows(encoder, backend);
     // A single encode batch can return the projection's buffer directly.
     const bool in_place = !reconstruct && n > 0 && n <= batch;
     Tensor y = in_place ? Tensor() : Tensor({n, reconstruct ? out : width});
     for (int64_t first = 0; first < n; first += batch) {
         const int64_t count = std::min(batch, n - first);
-        Tensor z = detail::affine_chunk(x, first, count, encoder, encoder_bias, backend);
+        Tensor part;
+        if (count != n) part = rows(x, first, first + count);
+        const Tensor& input = count == n ? x : part;
+        Tensor z;
+        if (backend) {
+            try {
+                z = backend->linear(input, encoder, &encoder_bias, encoder.is_fp16());
+            } catch (const std::runtime_error&) {
+                if (device() == Device::Gpu) throw;
+                backend = nullptr;
+            }
+        }
+        if (!backend) z = linear(input, encoder, &encoder_bias);
         // Amortize thread and scratch setup across groups of rows. Each worker only widens
         // one selected decoder direction at a time, and each output row has a single writer.
         const int64_t work = width + (reconstruct ? k * out : 0);
@@ -103,18 +159,18 @@ Tensor SparseModel::Impl::encode(const Tensor& x, int64_t k, bool reconstruct) {
 }
 
 Tensor SparseModel::encode(const Tensor& x) const {
-    detail::check_input(x, d_in(), "encode");
+    check_input(x, d_in(), "encode");
     return impl_->encode(x, k_, false);
 }
 
 Tensor SparseModel::reconstruct(const Tensor& x) const {
-    detail::check_input(x, d_in(), "reconstruct");
+    check_input(x, d_in(), "reconstruct");
     return impl_->encode(x, k_, true);
 }
 
 Tensor SparseModel::decode(const Tensor& z) const {
-    detail::check_input(z, width(), "decode");
-    auto* gpu = impl_->device.place(impl_->decoder, z.shape[0], "sparse");
+    check_input(z, width(), "decode");
+    auto* gpu = impl_->place(impl_->decoder, z.shape[0]);
     Tensor y;
     if (gpu) {
         try {

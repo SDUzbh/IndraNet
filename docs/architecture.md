@@ -45,10 +45,10 @@ paths are never part of the public API.
   the caller. The model stores the hook name so callers can capture the same
   activation used for training.
 
-All three implementations use the core tensor and safetensors APIs. The
-sparse encoder and probe share [affine products](../src/model/affine.cpp),
-including input checks, file validation, batch sizing, device choice and
-GPU retries. The sparse model alone selects active features and decodes them.
+Each model directory owns its loader and execution code. Sparse and Probe
+each choose a device and batch size, then call the core CPU operations or
+the GPU backend directly. All three models use the core safetensors API.
+
 On the training side, [activation capture](../python/indranet/_activations.py)
 selects token rows and batches them for both learners. Each learner supplies
 its targets and loss.
