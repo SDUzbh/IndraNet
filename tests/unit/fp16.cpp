@@ -105,7 +105,7 @@ void test_fp16_weight() {
             x17.data[i] = x.data[i % x.numel()] * (1 + 0.01f * float(i / x.numel()));
         CHECK(linear(x17, w32, &bw).data == linear(x17, W, &b).data);
     }
-    {  // A one-column tail can change Accelerate's rounding when splitting the output across workers.
+    {  // Accelerate can round a full product and its column tiles differently.
         Tensor wide({1025, 1025}), input({3, 7, 1025});
         for (Tensor* t : {&wide, &input})
             for (float& v : t->data) v = nd(rng);
@@ -116,8 +116,17 @@ void test_fp16_weight() {
         CHECK(linear(input, half).data == reference.data);
         set_num_threads(2);
         const auto tiled = linear(input, half);
-        CHECK(tiled.shape == reference.shape && tiled.data == reference.data);
+
+        // Every partial sum is an integer of magnitude at most 1025 * 16 * 16, exact in float32.
+        std::uniform_int_distribution<int> small(-16, 16);
+        for (Tensor* t : {&wide, &input})
+            for (float& v : t->data) v = float(small(rng));
+        const auto tiled_int = linear(input, Weight::fp16(wide));
         set_num_threads(threads);
+
+        CHECK(tiled.shape == reference.shape);
+        CHECK_NEAR(max_abs_diff(tiled, reference), 0.f, 1e-5f * std::max(1.f, max_abs(reference)));
+        CHECK_NEAR(max_abs_diff(tiled_int, linear(input, wide)), 0.f, 0.f);
     }
     CHECK(matmul(A, w32).data == matmul(A, W).data);
     CHECK(Weight(Tensor({0, 4})).to_tensor().shape == Shape({0, 4}));
