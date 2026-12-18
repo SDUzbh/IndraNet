@@ -151,6 +151,13 @@ compare against.
 `indranet.training` has an optimizer and learning-rate schedule helper, enough for the small models
 in [examples/](../examples/). There is no production training loop.
 
+### Probes
+
+`indranet.probe` fits classifiers, regressors and nearest-centroid probes on
+labeled activations. Train on a stream of prompts from a frozen transformer or
+on saved rows, then export the learned map for `tfi.ProbeModel`. See the
+[probe walkthrough](../docs/probes.md) for label shapes and evaluation.
+
 ### Sparse autoencoders and transcoders
 
 `indranet.sparse.SAE` reconstructs a named activation. A

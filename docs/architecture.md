@@ -16,7 +16,7 @@ the model config in its metadata, written by `indranet.export` or the Hugging Fa
 | text | `src/text/` | UTF-8, Unicode tables, the split-pattern regex, tokenizers | support |
 | core | `src/core/` | tensors, the float32 matrix multiply and symmetric eigen-decomposition (`gemm.h`), the memory kept for captures (`buffers.h`), weights (fp32 and fp16, memory mapping), configs, safetensors files | support |
 | backend | `src/backend/` | GPU interface (`backend.h`), shared operations (`backend.cpp`), Metal implementation (`metal/`), chunked GPU work, device selection (`device.cpp`) | core, support |
-| model | `src/model/` | Transformer inference and gradients (`transformer/`), sparse autoencoders and transcoders (`sparse/`) | backend, core, text, support |
+| model | `src/model/` | Transformer inference and gradients (`transformer/`), sparse autoencoders and transcoders (`sparse/`), linear probes (`probe/`) | backend, core, text, support |
 | analysis | `src/analysis/` | logit lens, Jacobian lens (`jlens.cpp`), DLA, patching, attribution and mixed patching, ablation, circuits | model and below |
 | generation | `src/generation/` | sampling, `generate`, speculative decoding, the prompt-cache runtime | analysis and below |
 
@@ -39,9 +39,19 @@ paths are never part of the public API.
   One feature-major decoder supports dense products, parallel CPU sparse
   reconstruction and individual feature deltas for transformer hooks.
   [Training](sparse.md) stays in `python/indranet/sparse/`.
+- [ProbeModel](../include/tfi/probe.h) maps activation rows to class scores or
+  regression values. [Probe training](probes.md) fits one affine map in Python.
+  [Native inference](../src/model/probe/) applies that map to rows supplied by
+  the caller. The model stores the hook name so callers can capture the same
+  activation used for training.
 
-Both implementations use the core tensor and safetensors APIs. Neither depends on
-the other. The directories share the model layer's build target and dependency rules.
+All three implementations use the core tensor and safetensors APIs. The
+sparse encoder and probe share [affine products](../src/model/affine.cpp),
+including input checks, file validation, batch sizing, device choice and
+GPU retries. The sparse model alone selects active features and decodes them.
+On the training side, [activation capture](../python/indranet/_activations.py)
+selects token rows and batches them for both learners. Each learner supplies
+its targets and loss.
 
 ### How callers reach the transformer
 

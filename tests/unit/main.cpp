@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
         run("gpu", "GPU linear layer", test_gpu_linear);
         run("gpu", "GPU vocabulary: overlapping readout, logits budget, failure recovery",
             [] { test_vocabulary_rows(Device::Gpu); });
+        run("gpu", "probe GPU placement, concurrency and fp16 fallback", test_probe_gpu);
         run("gpu", "sparse model GPU placement, concurrency and fp16 fallback", test_sparse_gpu);
         run("gpu", "memory-mapped weights on the GPU = CPU", test_gpu_mapped_weights);
         run("gpu", "heads too wide for GPU attention stay on the CPU in both mode", test_gpu_wide_heads);
@@ -340,6 +341,7 @@ int main(int argc, char** argv) {
     }
     run("analysis", "NaN never matches", test_nan_never_matches);
     run("analysis", "patch gap threshold", test_patch_gap_threshold);
+    run("analysis", "probe load, validation and affine predictions", test_probes);
     run("analysis", "sparse autoencoders and transcoders", test_sparse_models);
     run("analysis", "per-layer head counts", test_heterogeneous_heads);
     run("grad", "Jacobian lens: several layers",

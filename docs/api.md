@@ -139,6 +139,7 @@ With `make install` and `pkg-config` installed, compile directly with
 | [analysis.h](../include/tfi/analysis.h) | Lenses, attribution, patching, head scores, ablation and weight analysis |
 | [jlens.h](../include/tfi/jlens.h) | `JacobianLens`, fit and merge operations and token vectors |
 | [sparse.h](../include/tfi/sparse.h) | `SparseModel`, [sparse autoencoder and transcoder inference](#sparse-models) |
+| [probe.h](../include/tfi/probe.h) | `ProbeModel`, [classification and regression on activation rows](#probes) |
 | [generate.h](../include/tfi/generate.h) and [runtime.h](../include/tfi/runtime.h) | `generate`, `generate_batch`, `PromptCache`, traces and stepwise `DecodeRuntime::next` |
 | [weight.h](../include/tfi/weight.h) | `TransformerModel::weight` returns a `Weight`. Read matrices as FP32 with `rows`, `cols` or `to_tensor` and FP32 norm scales and biases with `f32`. |
 | [numerics.h](../include/tfi/numerics.h) | `NumericReport` and `numeric_messages` describe precision warnings and fallbacks. |
@@ -391,6 +392,15 @@ weights, GPU fallback counts and CPU sparse reconstruction.
 
 See [training and feature editing](sparse.md#edit-a-feature-in-the-original-transformer)
 for an end-to-end example.
+
+### Probes
+
+Load a [trained probe](probes.md) with `tfi.ProbeModel.load(path, fp16=False)`
+or `tfi::ProbeModel::load(path, tfi::WeightFormat::fp32)`. The model exposes
+`kind`, `input_hook`, `d_in` and `d_out` as Python properties or C++ getters.
+`predict(x)` takes an `(N, d_in)` NumPy array or C++ `Tensor` and returns
+`(N, d_out)`. For `linear` and `centroid`, use the largest score in each row
+to pick a class. For `regression`, read the values directly.
 
 ## Generation
 

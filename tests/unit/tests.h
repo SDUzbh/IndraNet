@@ -32,6 +32,8 @@ void test_patching(const TransformerModel& m);
 void test_patching_edge_cases(const TransformerModel& m);
 void test_optimized_patching_matches_naive(const TransformerModel& m, bool cpu_parts = true);
 void test_patch_gap_threshold();
+void test_probes();
+void test_probe_gpu();
 void test_sparse_models();
 void test_sparse_gpu();
 void test_mean_ablation(const TransformerModel& m);

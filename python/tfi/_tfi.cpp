@@ -33,6 +33,7 @@
 #include "tfi/transformer.h"
 #include "tfi/safetensors.h"
 #include "tfi/settings.h"
+#include "tfi/probe.h"
 #include "tfi/sparse.h"
 #include "tfi/tokenizer.h"
 
@@ -1144,8 +1145,8 @@ NB_MODULE(_tfi, mod) {
         "layers, "
         "columns positions) or heads (rows layers, columns heads). method: exact, attribution or mixed.");
 
-    auto sparse_rows = [](Tensor (SparseModel::*method)(const Tensor&) const) {
-        return [method](const SparseModel& m, const FloatIn& input) {
+    auto activation_rows = []<class Model>(Tensor (Model::*method)(const Tensor&) const) {
+        return [method](const Model& m, const FloatIn& input) {
             Tensor result;
             {
                 nb::gil_scoped_release release;
@@ -1154,6 +1155,27 @@ NB_MODULE(_tfi, mod) {
             return to_numpy(std::move(result));
         };
     };
+    nb::class_<ProbeModel>(mod, "ProbeModel", "An affine classifier, nearest-centroid probe or regressor.")
+        .def_static(
+            "load",
+            [](const std::string& path, bool fp16) {
+                nb::gil_scoped_release release;
+                return ProbeModel::load(path, fp16 ? WeightFormat::fp16 : WeightFormat::fp32);
+            },
+            "path"_a, "fp16"_a = false, "Load a probe v1 file, optionally keeping the matrix in fp16 if it fits.")
+        .def_prop_ro("fp16", [](const ProbeModel& m) { return m.weight_format() == WeightFormat::fp16; })
+        .def_prop_ro("weight_bytes", &ProbeModel::weight_bytes)
+        .def_prop_ro("half_counts", [](const ProbeModel& m) {
+            const HalfCounts c = m.half_counts();
+            return nb::make_tuple(c.runs, c.fell_back);
+        })
+        .def_prop_ro("kind", &ProbeModel::kind)
+        .def_prop_ro("input_hook", &ProbeModel::input_hook)
+        .def_prop_ro("d_in", &ProbeModel::d_in)
+        .def_prop_ro("d_out", &ProbeModel::d_out)
+        .def("predict", activation_rows(&ProbeModel::predict), "x"_a,
+             "Map (rows, d_in) activations to (rows, d_out) raw class scores or regression values.");
+
     nb::class_<SparseModel>(mod, "SparseModel", "A top-k sparse autoencoder or transcoder.")
         .def_static(
             "load",
@@ -1175,10 +1197,10 @@ NB_MODULE(_tfi, mod) {
         .def_prop_ro("d_out", &SparseModel::d_out)
         .def_prop_ro("width", &SparseModel::width)
         .def_prop_ro("k", &SparseModel::k)
-        .def("encode", sparse_rows(&SparseModel::encode), "x"_a,
+        .def("encode", activation_rows(&SparseModel::encode), "x"_a,
              "(rows, d_in) to (rows, width). Keep the k largest positive activations, lower indices first on ties.")
-        .def("decode", sparse_rows(&SparseModel::decode), "z"_a, "Map (rows, width) features to (rows, d_out).")
-        .def("reconstruct", sparse_rows(&SparseModel::reconstruct), "x"_a,
+        .def("decode", activation_rows(&SparseModel::decode), "z"_a, "Map (rows, width) features to (rows, d_out).")
+        .def("reconstruct", activation_rows(&SparseModel::reconstruct), "x"_a,
              "Map (rows, d_in) to (rows, d_out), decoding only active features.")
         .def(
             "feature_delta",

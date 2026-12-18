@@ -27,6 +27,7 @@ PUBLIC_OWNER = {
     "safetensors.h": "core",
     "transformer.h": "model",
     "sparse.h": "model",
+    "probe.h": "model",
     "batch.h": "model",
     "analysis.h": "analysis",
     "jlens.h": "analysis",

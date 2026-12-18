@@ -65,6 +65,11 @@
   in [PyTorch](../python/tests/test_sparse.py). The bindings compare both
   export precisions and single-feature edits. [C++ tests](../tests/unit/sparse.cpp)
   exercise the file format and both sparse and dense decoding.
+- **Probe tests** check classification and regression metrics, centroid fitting
+  and label alignment for unequal prompt lengths in [PyTorch](../python/tests/test_probe.py).
+  The [bindings tests](../python/tests/test_tfi.py) compare captured rows and exported
+  predictions with PyTorch. [C++ tests](../tests/unit/probe.cpp) cover malformed
+  files, chunked prediction, concurrent calls and GPU half-precision fallback.
 - **Layer checks** run [check_layers.py](../tools/check_layers.py) as the CTest test `layers`
   when CMake finds Python. CI also links each layer on its own to enforce the
   [dependency rules](architecture.md#how-the-layers-are-checked).

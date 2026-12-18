@@ -943,6 +943,43 @@ def test_jacobian_lens(tfi, tmp_path):
         tfi.fit_jacobian_lens(m, [[1, 2]], skip_first=3)
 
 
+@pytest.mark.parametrize("kind", ["linear", "centroid", "regression"])
+@pytest.mark.parametrize("dtype,fp16", [("float32", False), ("float16", False), ("float32", True)])
+def test_probe_export_and_native_capture(tfi, tmp_path, kind, dtype, fp16):
+    from indranet.probe import CentroidProbe, LinearProbe, RegressionProbe, activation_batches, fit_batches
+
+    source, path = exported(tmp_path, n_kv_heads=2)
+    native = tfi.TransformerModel.load(str(path))
+    hook = "blocks.0.attn.hook_k"
+    cls = {"linear": LinearProbe, "centroid": CentroidProbe, "regression": RegressionProbe}[kind]
+    probe = cls(16, 2, input_hook=hook)
+    prompts = [[4, 1, 2], [2], [1, 5]]
+    for rows in ("all", "last"):
+        labels = [torch.tensor(seq) % 2 for seq in prompts]
+        if kind == "regression":
+            labels = [torch.stack([y, 2 * y], 1).float() for y in labels]
+        if rows == "last":
+            labels = [y[-1] for y in labels]
+        x, y = next(activation_batches(native, prompts, labels, probe, rows=rows))
+        ref, targets = next(activation_batches(source, prompts, labels, probe, rows=rows))
+        torch.testing.assert_close(x, ref, rtol=1e-4, atol=2e-6)
+        torch.testing.assert_close(y, targets)
+    fit_batches(probe, [(x, y)])
+    path = tmp_path / "probe.safetensors"
+    probe.export(path, dtype=dtype)
+    m = tfi.ProbeModel.load(str(path), fp16=fp16)
+    assert (m.kind, m.input_hook, m.d_in, m.d_out, m.fp16) == (kind, hook, 16, 2, fp16)
+    assert m.weight_bytes == 32 * (2 if fp16 else 4) + 8
+    w = probe.linear.weight.detach()
+    if dtype == "float16" or fp16:
+        w = w.half().float()
+    expected = torch.nn.functional.linear(x, w, probe.linear.bias.detach())
+    np.testing.assert_allclose(m.predict(x.numpy()), expected.numpy(), atol=2e-6, rtol=1e-5)
+    assert m.predict(np.empty((0, 16), np.float32)).shape == (0, 2)
+    with pytest.raises(ValueError):
+        m.predict(np.ones((1, 15), np.float32))
+
+
 @pytest.mark.parametrize("kind", ["sae", "transcoder"])
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
 @pytest.mark.parametrize("fp16", [False, True])
